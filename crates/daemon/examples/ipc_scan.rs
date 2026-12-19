@@ -125,12 +125,21 @@ fn main() -> anyhow::Result<()> {
             let sha256 = heimdall_core::Sha256(bytes.try_into().map_err(|_| anyhow::anyhow!("нужно 64 hex-символа"))?);
             println!("{:?}", body(call(&mut pipe, 2, ClientRequest::VtCheckHash { sha256 })?));
         }
+        Some("alerts") => {
+            if let ResponseBody::Alerts(list) = body(call(&mut pipe, 2, ClientRequest::ListAlerts { since: None, limit: 5 })?)? {
+                for a in list {
+                    println!("[{:?}] {} (PID {:?}) {:?} @{}\n  {}", a.severity, a.title, a.pid, a.actions, a.last_seen.0, a.details.replace('\n', "\n  "));
+                }
+            }
+        }
         Some("status") => {
             if let ResponseBody::Status(st) = body(call(&mut pipe, 2, ClientRequest::GetStatus)?)? {
                 println!("карантин: {}, VT: {:?}", st.quarantine_items, st.vt);
+                println!("защита активна: {}, на лету: {:?}", st.protection_active, st.realtime);
+                println!("изменений автозагрузки: {}, служба запущена: {}", st.baseline_changes, st.started_at.0);
             }
         }
-        _ => anyhow::bail!("команды: info | update-feeds | file | folder | quick | quarantine | qlist | restore | delete | vt | status"),
+        _ => anyhow::bail!("команды: info | update-feeds | file | folder | quick | quarantine | qlist | restore | delete | vt | status | alerts"),
     }
     Ok(())
 }

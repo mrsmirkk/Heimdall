@@ -5,6 +5,10 @@
 //!   переживают перезапуск демона); «Принять изменения» делает текущий снимок эталоном.
 //! * Новые/изменённые записи передаются в мониторинг как `AutorunWrite` для правила
 //!   «записал себя в автозагрузку сразу после запуска».
+//! * Обновление самого Heimdall (новый хеш `heimdalld.exe`/`heimdall.exe` при той же
+//!   команде) или добавление его записи установщиком молча входит в эталон. Изменённая
+//!   команда и удаление записи Heimdall по-прежнему тревога: так выглядит попытка
+//!   отключить защиту.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -36,6 +40,17 @@ pub struct BaselineService {
     autorun_writes: AutorunWrites,
     events: broadcast::Sender<DaemonEvent>,
     last: Option<AutorunSnapshot>,
+    /// Нормализованные пути собственных исполняемых файлов: служба и интерфейс рядом с ней.
+    own_images: Vec<String>,
+}
+
+fn own_images() -> Vec<String> {
+    let Ok(exe) = std::env::current_exe() else { return Vec::new() };
+    let mut v = vec![normalize_path(&exe.to_string_lossy())];
+    if let Some(dir) = exe.parent() {
+        v.push(normalize_path(&dir.join("heimdall.exe").to_string_lossy()));
+    }
+    v
 }
 
 fn location_label(l: &AutorunLocation) -> String {
@@ -110,7 +125,7 @@ impl BaselineService {
         autorun_writes: AutorunWrites,
         events: broadcast::Sender<DaemonEvent>,
     ) -> Self {
-        Self { source: Some(source), analyzer, storage, config, view, autorun_writes, events, last: None }
+        Self { source: Some(source), analyzer, storage, config, view, autorun_writes, events, last: None, own_images: own_images() }
     }
 
     /// Снимок + хеши и подписи образов (в blocking-пуле, по одному файлу под мьютексом).
@@ -215,7 +230,19 @@ impl BaselineService {
         let base: Vec<AutorunEntry> = base_entries.iter().filter(comparable).cloned().collect();
         let cur: Vec<AutorunEntry> = current.entries.iter().filter(comparable).cloned().collect();
 
-        let diffs = BaselineDiff::compute(&base, &cur, now);
+        let (own, diffs): (Vec<_>, Vec<_>) =
+            BaselineDiff::compute(&base, &cur, now).into_iter().partition(|d| self.is_own_update(d));
+        if !own.is_empty() {
+            for d in &own {
+                let (BaselineDiff::Added { entry, .. } | BaselineDiff::Modified { after: entry, .. }) = d else { continue };
+                base_entries.retain(|e| e.key() != entry.key());
+                base_entries.push(entry.clone());
+            }
+            self.storage
+                .save_baseline(base_entries.clone(), base_unavailable.clone(), Some("обновление Heimdall".into()), false)
+                .await?;
+            tracing::info!(entries = own.len(), "записи автозагрузки Heimdall обновлены в эталоне");
+        }
         let mut next = HashMap::with_capacity(diffs.len());
         let mut view = Vec::with_capacity(diffs.len());
         for d in diffs {
@@ -247,6 +274,17 @@ impl BaselineService {
         self.view.store(Arc::new(view));
         self.last = Some(current);
         Ok(())
+    }
+
+    /// Запись автозагрузки самого Heimdall, изменённая установщиком: добавлена или
+    /// сменила только хеш файла (обновление), а команда осталась прежней.
+    fn is_own_update(&self, d: &BaselineDiff) -> bool {
+        let entry = match d {
+            BaselineDiff::Added { entry, .. } => entry,
+            BaselineDiff::Modified { before, after, .. } if before.command == after.command => after,
+            _ => return false,
+        };
+        entry.image_path.as_deref().map(normalize_path).is_some_and(|p| self.own_images.contains(&p))
     }
 
     /// Передаёт мониторингу факт записи в автозагрузку для правила
@@ -401,6 +439,44 @@ mod tests {
         let a = rx.try_recv().unwrap();
         assert!(a.title.contains("evil"), "{}", a.title);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn own_update_is_folded_into_baseline() {
+        // Несуществующий путь: настоящий файл снимок перехешировал бы.
+        let daemon = r"C:\Program Files\Heimdall-test-absent\heimdalld.exe";
+        let own = |cmd: &str, sha: u8| AutorunEntry {
+            location: AutorunLocation::Service,
+            image_path: Some(daemon.into()),
+            sha256: Some(heimdall_core::Sha256([sha; 32])),
+            ..e("HeimdallDaemon", cmd)
+        };
+        let quoted = format!("\"{daemon}\"");
+        let storage = Storage::open_in_memory().unwrap();
+        let (mut svc, view) = service(
+            Script(vec![
+                snap(vec![e("a", "a.exe")], vec![]),
+                // установщик добавил службу
+                snap(vec![e("a", "a.exe"), own(&quoted, 1)], vec![]),
+                // обновление: тот же путь, новый хеш
+                snap(vec![e("a", "a.exe"), own(&quoted, 2)], vec![]),
+                // подмена команды — уже не обновление
+                snap(vec![e("a", "a.exe"), own(&format!("{quoted} --evil"), 2)], vec![]),
+            ]),
+            &storage,
+        );
+        svc.own_images = vec![normalize_path(daemon)];
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut reported = HashMap::new();
+        for _ in 0..3 {
+            svc.poll(&mut reported, &tx).await.unwrap();
+            assert!(rx.try_recv().is_err(), "установка и обновление Heimdall — без тревог");
+            assert!(view.load().is_empty());
+        }
+        let base = storage.active_baseline().await.unwrap().unwrap();
+        assert!(base.entries.iter().any(|x| x.sha256 == Some(heimdall_core::Sha256([2; 32]))));
+        svc.poll(&mut reported, &tx).await.unwrap();
+        assert_eq!(rx.try_recv().unwrap().kind, AlertKind::AutorunChanged);
     }
 
     #[test]

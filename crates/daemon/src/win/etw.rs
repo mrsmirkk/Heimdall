@@ -16,7 +16,8 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace as EtwProcessTrace, StartTraceW,
     CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
     EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE,
-    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
+    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR, TRACE_LEVEL_INFORMATION,
+    TdhGetProperty, TdhGetPropertySize, WNODE_FLAG_TRACED_GUID,
 };
 
 use super::{code_error, last_error, wide};
@@ -26,7 +27,11 @@ const PROVIDER: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
 /// `WINEVENT_KEYWORD_PROCESS`: только события процессов, без потоков и образов.
 const KEYWORD_PROCESS: u64 = 0x10;
 const EVENT_PROCESS_START: u16 = 1;
+#[cfg(not(test))]
 const SESSION: &str = "Heimdall-ProcessStart";
+/// Тесты не должны останавливать сессию работающей службы.
+#[cfg(test)]
+const SESSION: &str = "Heimdall-ProcessStart-Test";
 /// Место под имя сессии, которое ETW дописывает за структурой свойств.
 const NAME_SPACE: usize = 1024;
 
@@ -35,6 +40,9 @@ const NAME_SPACE: usize = 1024;
 pub struct ProcessStart {
     pub pid: u32,
     pub device_path: Option<String>,
+    /// Сырая нагрузка события — для диагностики в тестах.
+    #[cfg(test)]
+    pub raw: Vec<u8>,
 }
 
 struct Context {
@@ -184,27 +192,50 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     let pid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     // SAFETY: контекст — `Context`, живущий дольше потока ETW.
     let ctx = unsafe { &*rec.UserContext.cast::<Context>() };
-    let _ = ctx.tx.send(ProcessStart { pid, device_path: image_name(data) });
+    let _ = ctx.tx.send(ProcessStart {
+        pid,
+        device_path: image_name_tdh(rec).or_else(|| image_name(data)),
+        #[cfg(test)]
+        raw: data.to_vec(),
+    });
 }
 
 fn same_guid(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
 
-/// `ImageName` из полезной нагрузки `ProcessStart`. Набор полей перед ним зависит
-/// от версии события (`Flags` появилось не сразу), поэтому пробуем оба смещения
-/// и принимаем строку, похожую на путь устройства.
-fn image_name(data: &[u8]) -> Option<String> {
-    // ProcessID(4) CreateTime(8) ParentProcessID(4) SessionID(4) [Flags(4)] ImageName
-    for offset in [24usize, 20] {
-        let Some(tail) = data.get(offset..) else { continue };
-        let units: Vec<u16> = tail.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).take_while(|&c| c != 0).collect();
-        let s = String::from_utf16_lossy(&units);
-        if s.starts_with(r"\Device\") || s.starts_with(r"\??\") || s.get(1..3) == Some(r":\") {
-            return Some(s);
+/// `ImageName` по имени поля — через TDH, который читает схему события. Набор полей
+/// перед ним меняется между версиями Windows: в новых сборках там номера
+/// последовательности процессов и SID уровня целостности переменной длины.
+fn image_name_tdh(rec: &EVENT_RECORD) -> Option<String> {
+    let name = wide("ImageName");
+    let desc = PROPERTY_DATA_DESCRIPTOR { PropertyName: name.as_ptr() as u64, ArrayIndex: u32::MAX, Reserved: 0 };
+    let mut size = 0u32;
+    // SAFETY: запись валидна на время колбэка; имя живёт до конца функции; буфер нужного размера.
+    unsafe {
+        if TdhGetPropertySize(rec, 0, std::ptr::null(), 1, &desc, &mut size) != 0 || !(2..=64 * 1024).contains(&size) {
+            return None;
         }
+        let mut buf = vec![0u8; size as usize];
+        if TdhGetProperty(rec, 0, std::ptr::null(), 1, &desc, size, buf.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let units: Vec<u16> = buf.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).take_while(|&c| c != 0).collect();
+        Some(String::from_utf16_lossy(&units)).filter(|s| !s.is_empty())
     }
-    None
+}
+
+/// Запасной путь, если TDH не знает схему: первая строка UTF-16 в нагрузке, похожая
+/// на путь устройства (поля перед ней — числа и SID, такой подстроки в них нет).
+fn image_name(data: &[u8]) -> Option<String> {
+    let needle: Vec<u16> = r"\Device\".encode_utf16().collect();
+    // Строка UTF-16 может начинаться и с нечётного байта: проверяем оба выравнивания.
+    (0..2).find_map(|shift| {
+        let units: Vec<u16> = data.get(shift..)?.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        let start = units.windows(needle.len()).position(|w| w == needle.as_slice())?;
+        let s: Vec<u16> = units[start..].iter().copied().take_while(|&c| c != 0).collect();
+        Some(String::from_utf16_lossy(&s))
+    })
 }
 
 /// `\Device\HarddiskVolume3\Windows\x.exe` → `C:\Windows\x.exe`.
@@ -253,10 +284,26 @@ mod tests {
         if with_flags {
             v.extend_from_slice(&0u32.to_le_bytes());
         }
-        for u in image.encode_utf16().chain(Some(0)) {
+        push_utf16(&mut v, image);
+        v
+    }
+
+    fn push_utf16(v: &mut Vec<u8>, s: &str) {
+        for u in s.encode_utf16().chain(Some(0)) {
             v.extend_from_slice(&u.to_le_bytes());
         }
         v.extend_from_slice(&[0; 8]);
+    }
+
+    /// Нагрузка из Windows 11 26300 (снята живым тестом ниже): номера последовательности
+    /// и SID уровня целостности перед ImageName.
+    fn payload_26300(image: &str) -> Vec<u8> {
+        let mut v: Vec<u8> = [
+            0x34, 0x61, 0, 0, 0x5a, 0x50, 0, 0, 0, 0, 0, 0, 0xcf, 0x03, 0xfa, 0xf2, 0xe5, 0x8f, 0xdd, 0x01, 0x98, 0x46, 0, 0,
+            0x59, 0x50, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0x10, 0, 0x30, 0, 0,
+        ]
+        .to_vec();
+        push_utf16(&mut v, image);
         v
     }
 
@@ -265,7 +312,50 @@ mod tests {
         let img = r"\Device\HarddiskVolume3\Windows\notepad.exe";
         assert_eq!(image_name(&payload(true, img)).as_deref(), Some(img));
         assert_eq!(image_name(&payload(false, img)).as_deref(), Some(img));
+        assert_eq!(image_name(&payload_26300(img)).as_deref(), Some(img));
         assert_eq!(image_name(&[1, 2, 3, 4]), None);
+    }
+
+    /// Живая сессия ETW: нужны права администратора.
+    /// `cargo test -p heimdall-daemon live_process_start -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_process_start_has_image() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let trace = ProcessTrace::start(tx).expect("сессия ETW (нужны права администратора)");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut child = std::process::Command::new(r"C:\Windows\System32\cmd.exe").args(["/c", "exit"]).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let ev = loop {
+            match rx.try_recv() {
+                Ok(ev) if ev.pid == pid => break ev,
+                Ok(_) => {}
+                Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(_) => panic!("событие запуска PID {pid} не пришло"),
+            }
+        };
+        drop(trace);
+        let hex: Vec<String> = ev.raw.iter().take(96).map(|b| format!("{b:02x}")).collect();
+        println!("pid={pid} len={} device_path={:?}\nraw={}", ev.raw.len(), ev.device_path, hex.join(" "));
+        let path = dos_path(ev.device_path.as_deref().expect("ImageName не найден")).expect("путь устройства не переведён");
+        assert_eq!(path.to_string_lossy().to_lowercase(), r"c:\windows\system32\cmd.exe");
+    }
+
+    #[test]
+    fn real_device_path_maps_back() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT};
+        let exe = std::env::current_exe().unwrap();
+        let f = std::fs::File::open(&exe).unwrap();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: дескриптор открыт, буфер с длиной.
+        let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_NT) };
+        let device = String::from_utf16_lossy(&buf[..n as usize]);
+        assert!(device.starts_with(r"\Device\"), "{device}");
+        let back = dos_path(&device).unwrap();
+        assert_eq!(back.to_string_lossy().to_lowercase(), exe.to_string_lossy().to_lowercase());
     }
 
     #[test]
