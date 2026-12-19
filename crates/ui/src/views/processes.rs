@@ -62,6 +62,10 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
     let rows = Rc::new(visible_rows(&state.processes, &filter, view.process_sort));
     let selected = state.selected_pid;
     let total = state.processes.len();
+    // С открытой панелью деталей таблица узкая: в колонке риска остаётся
+    // только балл (уровень виден в панели и по цвету плашки).
+    let compact = selected.is_some();
+    let risk_w = if compact { RISK_W_COMPACT } else { RISK_W };
 
     let header = |label: &'static str, sort: Option<Sort>, w: Option<f32>| {
         let active = sort == Some(view.process_sort);
@@ -93,7 +97,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
             let scoring = scoring.clone();
             list_rows[range]
                 .iter()
-                .map(|r| process_row(c, r, selected == Some(r.info.pid), &scoring, cx))
+                .map(|r| process_row(c, r, selected == Some(r.info.pid), compact, &scoring, cx))
                 .collect::<Vec<_>>()
         }),
     )
@@ -121,7 +125,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
                 .pb_1()
                 .border_b_1()
                 .border_color(c.border_subtle)
-                .child(header("Риск", Some(Sort::Risk), Some(92.)))
+                .child(header("Риск", Some(Sort::Risk), Some(risk_w)))
                 .child(header("Процесс", Some(Sort::Name), None))
                 .child(header("PID", None, Some(60.)))
                 .child(header("CPU", Some(Sort::Cpu), Some(60.)))
@@ -141,7 +145,17 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
     layout.into_any_element()
 }
 
-fn process_row(c: &ThemeColors, r: &ProcessRow, selected: bool, scoring: &ScoringConfig, cx: &Context<MainView>) -> AnyElement {
+const RISK_W: f32 = 132.;
+const RISK_W_COMPACT: f32 = 56.;
+
+fn process_row(
+    c: &ThemeColors,
+    r: &ProcessRow,
+    selected: bool,
+    compact: bool,
+    scoring: &ScoringConfig,
+    cx: &Context<MainView>,
+) -> AnyElement {
     let pid = r.info.pid;
     let level = format::risk_level(r.risk_score, scoring);
     let hover = c.bg_hover();
@@ -160,8 +174,13 @@ fn process_row(c: &ThemeColors, r: &ProcessRow, selected: bool, scoring: &Scorin
         .on_click(cx.listener(move |this, _, _, cx| {
             this.state.update(cx, |s, cx| s.select_process(Some(pid), cx));
         }))
-        .child(div().w(px(92.)).flex_shrink_0().child(if r.risk_score > 0 {
-            widgets::badge(c, risk_tone(level), format!("{} · {}", r.risk_score, format::risk_label(level))).into_any_element()
+        .child(div().w(px(if compact { RISK_W_COMPACT } else { RISK_W })).flex_shrink_0().child(if r.risk_score > 0 {
+            let text = if compact {
+                r.risk_score.to_string()
+            } else {
+                format!("{} · {}", r.risk_score, format::risk_label(level))
+            };
+            widgets::badge(c, risk_tone(level), text).into_any_element()
         } else {
             div().text_xs().text_color(c.text_muted).child("—").into_any_element()
         }))

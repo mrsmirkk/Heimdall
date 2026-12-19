@@ -144,7 +144,7 @@ impl AppState {
                 while let Some(ev) = rx.next().await {
                     let _ = this.update(cx, |s, cx| match ev {
                         crate::tray::TrayEvent::Open => s.show_window(cx),
-                        crate::tray::TrayEvent::Quit => cx.quit(),
+                        crate::tray::TrayEvent::Quit => s.quit(cx),
                     });
                 }
             })
@@ -226,8 +226,15 @@ impl AppState {
     pub fn window_closed(&mut self, cx: &mut Context<Self>) {
         self.window = None;
         if !(self.ui_config.minimize_to_tray && self.has_tray()) {
-            cx.quit();
+            self.quit(cx);
         }
+    }
+
+    /// Выход: сначала убираем значок трея, потом завершаем приложение.
+    pub fn quit(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        drop(self.tray.take());
+        cx.quit();
     }
 
     fn window_open(&self) -> bool {

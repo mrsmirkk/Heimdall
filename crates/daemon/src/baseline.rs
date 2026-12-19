@@ -47,6 +47,9 @@ fn location_label(l: &AutorunLocation) -> String {
     }
 }
 
+/// Сколько помнить уже сообщённое изменение, которого сейчас нет в разнице.
+const REPORTED_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
 pub fn fingerprint(d: &BaselineDiff) -> String {
     let fp = |e: &AutorunEntry| {
         format!(
@@ -229,6 +232,14 @@ impl BaselineService {
             next.insert(fp, at);
             view.push(with_time(d, at));
         }
+        // Запись может на время выпасть из разницы (Windows сама переключает тип
+        // запуска служб вроде BITS) — чтобы не сообщать о ней снова, помним
+        // отпечаток ещё REPORTED_RETENTION после первого сообщения.
+        for (fp, at) in reported.iter() {
+            if !next.contains_key(fp) && now.0.saturating_sub(at.0) < REPORTED_RETENTION_MS {
+                next.insert(fp.clone(), *at);
+            }
+        }
         if next != *reported {
             self.storage.set_baseline_reported(next.iter().map(|(k, v)| (k.clone(), *v)).collect()).await?;
             *reported = next;
@@ -338,6 +349,28 @@ mod tests {
         let mut reported = HashMap::new();
         svc.poll(&mut reported, &tx).await.unwrap();
         assert!(rx.try_recv().is_err(), "после принятия изменений нет");
+    }
+
+    #[tokio::test]
+    async fn flapping_entry_is_reported_once() {
+        let storage = Storage::open_in_memory().unwrap();
+        let (mut svc, _view) = service(
+            Script(vec![
+                snap(vec![e("a", "a.exe")], vec![]),
+                snap(vec![e("a", "a.exe"), e("bits", "svchost.exe -k netsvcs")], vec![]),
+                // Windows переключила тип запуска — запись на время пропала.
+                snap(vec![e("a", "a.exe")], vec![]),
+                snap(vec![e("a", "a.exe"), e("bits", "svchost.exe -k netsvcs")], vec![]),
+            ]),
+            &storage,
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut reported = HashMap::new();
+        for _ in 0..4 {
+            svc.poll(&mut reported, &tx).await.unwrap();
+        }
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err(), "вернувшаяся запись — не новое изменение");
     }
 
     #[tokio::test]

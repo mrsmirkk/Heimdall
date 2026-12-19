@@ -103,10 +103,16 @@ impl FirewallService {
                 for k in &remove_keys {
                     self.installed.remove(k);
                 }
+                let added = add.len();
                 for ((k, _), h) in add.into_iter().zip(handles) {
                     self.installed.insert(k, h);
                 }
-                tracing::info!(added = self.installed.len(), removed = remove_keys.len(), "правила фаервола применены");
+                tracing::info!(
+                    added,
+                    removed = remove_keys.len(),
+                    installed = self.installed.len(),
+                    "правила фаервола применены"
+                );
                 Ok(())
             }
             Some(Err(e)) => Err(e.into()),

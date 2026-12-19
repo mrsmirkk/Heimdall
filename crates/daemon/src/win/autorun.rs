@@ -14,7 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use heimdall_core::platform::AutorunSource;
-use heimdall_core::{AutorunClass, AutorunEntry, AutorunLocation, AutorunSnapshot, SignatureStatus};
+use heimdall_core::{AutorunClass, AutorunEntry, AutorunLocation, AutorunSnapshot, SERVICE_DLL_MARK, SignatureStatus};
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
@@ -354,7 +354,7 @@ fn services(out: &mut Vec<AutorunEntry>, env: &Env) {
             .or_else(|| key.string("ServiceDll"));
         let (command, image_path) = match dll {
             // Общий svchost: полезная нагрузка — ServiceDll.
-            Some(dll) => (format!("{image} [ServiceDll: {dll}]"), image_from_command(&dll, env)),
+            Some(dll) => (format!("{image}{SERVICE_DLL_MARK}{dll}]"), image_from_command(&dll, env)),
             None => (image.clone(), image_from_command(&image, env)),
         };
         out.push(AutorunEntry {

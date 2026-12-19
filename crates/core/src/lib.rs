@@ -23,7 +23,7 @@ pub mod theme;
 pub mod time;
 
 pub use alert::{AlertAction, AlertKind, DedupKey, SecurityAlert, Severity};
-pub use baseline::{AutorunClass, AutorunEntry, AutorunLocation, AutorunSnapshot, BaselineDiff};
+pub use baseline::{AutorunClass, AutorunEntry, AutorunLocation, AutorunSnapshot, BaselineDiff, SERVICE_DLL_MARK};
 pub use hash::{HashParseError, Md5, Sha256};
 pub use network::{ConnectionState, NetworkEvent, Protocol};
 pub use process::{ProcessInfo, SignatureStatus};

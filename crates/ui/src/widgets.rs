@@ -76,6 +76,7 @@ pub fn badge(c: &ThemeColors, tone: Tone, text: impl Into<SharedString>) -> Div 
         .px_2()
         .rounded_md()
         .text_xs()
+        .whitespace_nowrap()
         .bg(color.with_alpha(0.16))
         .text_color(color)
         .child(text.into())

@@ -3,7 +3,9 @@
 //!
 //! Проверяет рукопожатие, статус, снимки процессов/сети/автозагрузки/фаервола
 //! и разграничение прав: обычному пользователю карантин недоступен, а действие
-//! над чужим процессом (PID 4 — System) отклоняется.
+//! над чужим процессом (PID 4 — System) отклоняется. Из повышенной консоли
+//! дополнительно проверяется путь администратора: блокировка и снятие блокировки
+//! документационной подсети 203.0.113.0/24 (TEST-NET-3, в интернете не маршрутизируется).
 
 use std::io::{Read, Write};
 
@@ -84,5 +86,16 @@ fn main() -> anyhow::Result<()> {
     println!("QuarantineFile → {:?}", call(&mut pipe, 7, quarantine)?);
     let freeze_system = ClientRequest::ProcessAction { pid: 4, action: ProcessAction::Freeze };
     println!("Freeze(PID 4)  → {:?}", call(&mut pipe, 8, freeze_system)?);
+
+    let net: std::net::IpAddr = "203.0.113.0".parse()?;
+    let block = ClientRequest::BlockRemote { ip: net, prefix: Some(24) };
+    println!("Block TEST-NET → {:?}", call(&mut pipe, 9, block)?);
+    if let Some(ResponseBody::FirewallRules(r)) = ok(call(&mut pipe, 10, ClientRequest::ListFirewallRules)?) {
+        for rule in r.iter().filter(|x| x.remote == net) {
+            println!("                 {}/{} активно в WFP: {}", rule.remote, rule.prefix, rule.active);
+        }
+    }
+    let unblock = ClientRequest::UnblockRemote { ip: net, prefix: Some(24) };
+    println!("Unblock        → {:?}", call(&mut pipe, 11, unblock)?);
     Ok(())
 }

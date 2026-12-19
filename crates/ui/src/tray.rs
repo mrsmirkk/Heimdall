@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
+    RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
     GWLP_USERDATA, IDI_SHIELD, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
@@ -74,8 +74,11 @@ impl Tray {
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        // SAFETY: WM_CLOSE удаляет значок и завершает поток трея.
-        unsafe { PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0) };
+        // Синхронно: иначе процесс может завершиться раньше, чем поток трея
+        // удалит значок, и в области уведомлений останется «призрак».
+        // SAFETY: WM_CLOSE удаляет значок и окно; поток трея не ждёт главный
+        // поток, поэтому взаимной блокировки нет.
+        unsafe { SendMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0) };
     }
 }
 
