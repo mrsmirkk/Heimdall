@@ -1,0 +1,390 @@
+//! IPC-протокол UI ⇄ демон поверх Named Pipe.
+//!
+//! Кадр: `u32` длина (little-endian) + тело в MessagePack (`rmp-serde`, с именами
+//! полей — чтобы UI и демон разных минорных версий переживали добавление полей).
+//! Транспорт и асинхронность — забота демона/UI; здесь только типы и кодек.
+//!
+//! Модель безопасности:
+//! * канал создаётся с `PIPE_REJECT_REMOTE_CLIENTS` и `FILE_FLAG_FIRST_PIPE_INSTANCE`
+//!   (защита от перехвата имени), DACL — `SYSTEM`/`Administrators` полный доступ,
+//!   интерактивные пользователи — чтение/запись;
+//! * демон определяет клиента (`GetNamedPipeClientProcessId` + токен) и сверяет
+//!   [`ClientRequest::required_privilege`] — по умолчанию запрещено всё, что выше `ReadOnly`;
+//! * пути к файлам из запросов демон открывает **под имперсонацией клиента**
+//!   (`ImpersonateNamedPipeClient`), иначе UI мог бы руками `SYSTEM` прочитать
+//!   или переместить чужой файл (confused deputy).
+
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::alert::{SecurityAlert, Severity};
+use crate::baseline::BaselineDiff;
+use crate::config::DaemonConfig;
+use crate::hash::Sha256;
+use crate::network::NetworkEvent;
+use crate::process::ProcessInfo;
+use crate::quarantine::QuarantineEntry;
+use crate::scan::MultiScanReport;
+use crate::scoring::RiskAssessment;
+use crate::time::Timestamp;
+
+pub const PIPE_NAME: &str = r"\\.\pipe\heimdall.ipc.v1";
+pub const PROTOCOL_VERSION: u16 = 1;
+/// Верхняя граница кадра: защищает демон от выделения гигабайт памяти по
+/// злонамеренному заголовку.
+pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+pub const FRAME_HEADER_LEN: usize = 4;
+
+// ───────────────────────────── Привилегии ─────────────────────────────
+
+/// Уровень, который нужен клиенту для выполнения запроса. `Ord`: `ReadOnly < User < Admin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Privilege {
+    /// Чтение состояния.
+    ReadOnly,
+    /// Действия над собственными процессами клиента, запросы к VT по хешу.
+    User,
+    /// Всё, что затрагивает систему целиком.
+    Admin,
+}
+
+// ───────────────────────────── Запросы ─────────────────────────────
+
+/// Строка-секрет: `Debug` не раскрывает значение, поэтому запрос можно
+/// безопасно логировать целиком.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretString(***)")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcessAction {
+    /// `NtSuspendProcess` — обратимо.
+    Freeze,
+    Resume,
+    Kill,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ClientRequest {
+    Hello { protocol_version: u16, client_version: String },
+    /// Подписаться на поток [`DaemonEvent`].
+    Subscribe,
+    GetStatus,
+
+    ListProcesses,
+    GetProcessDetails { pid: u32 },
+    ProcessAction { pid: u32, action: ProcessAction },
+
+    ListConnections,
+    BlockRemote { ip: IpAddr },
+    UnblockRemote { ip: IpAddr },
+    /// Добавить исполняемый файл в список доверенных (кнопка «Разрешить»).
+    AllowExecutable { path: PathBuf, sha256: Sha256 },
+
+    ListAlerts { since: Option<Timestamp>, limit: u32 },
+    AcknowledgeAlert { id: Uuid },
+
+    ScanFile { path: PathBuf },
+    QuickScan,
+
+    ListQuarantine,
+    QuarantineFile { path: PathBuf, alert_id: Option<Uuid> },
+    RestoreQuarantine { id: Uuid },
+    DeleteQuarantine { id: Uuid },
+
+    GetBaselineDiff,
+    /// Принять текущее состояние автозагрузки как новый эталон.
+    AcceptBaseline,
+
+    UpdateFeedsNow,
+    /// Офлайн-импорт архива баз (air-gapped).
+    ImportOfflineBundle { path: PathBuf },
+
+    VtCheckHash { sha256: Sha256 },
+    /// Поставить хеш в очередь до появления сети.
+    VtQueueHash { sha256: Sha256 },
+    /// Отправка файла — только с явным подтверждением в UI.
+    VtSubmitFile { path: PathBuf, user_confirmed: bool },
+    /// Ключ передаётся один раз; демон шифрует его DPAPI и никогда не отдаёт обратно.
+    VtSetApiKey { api_key: SecretString },
+
+    GetConfig,
+    SetConfig(Box<DaemonConfig>),
+}
+
+impl ClientRequest {
+    /// Минимальный уровень привилегий. Для `ProcessAction` демон дополнительно
+    /// проверяет, что процесс принадлежит клиенту, если тот не администратор.
+    pub fn required_privilege(&self) -> Privilege {
+        use ClientRequest::*;
+        match self {
+            Hello { .. }
+            | Subscribe
+            | GetStatus
+            | ListProcesses
+            | GetProcessDetails { .. }
+            | ListConnections
+            | ListAlerts { .. }
+            | ListQuarantine
+            | GetBaselineDiff
+            | GetConfig => Privilege::ReadOnly,
+
+            ProcessAction { .. }
+            | AcknowledgeAlert { .. }
+            | ScanFile { .. }
+            | QuickScan
+            | VtCheckHash { .. }
+            | VtQueueHash { .. }
+            | VtSubmitFile { .. }
+            | UpdateFeedsNow => Privilege::User,
+
+            BlockRemote { .. }
+            | UnblockRemote { .. }
+            | AllowExecutable { .. }
+            | QuarantineFile { .. }
+            | RestoreQuarantine { .. }
+            | DeleteQuarantine { .. }
+            | AcceptBaseline
+            | ImportOfflineBundle { .. }
+            | VtSetApiKey { .. }
+            | SetConfig(_) => Privilege::Admin,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestEnvelope {
+    /// Монотонный идентификатор от клиента; возвращается в ответе.
+    pub id: u64,
+    pub request: ClientRequest,
+}
+
+// ───────────────────────────── Ответы и события ─────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonResourceUsage {
+    pub cpu_percent: f32,
+    pub memory_bytes: u64,
+    pub disk_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedStatus {
+    pub source_id: String,
+    pub last_success: Option<Timestamp>,
+    pub last_checked: Option<Timestamp>,
+    pub item_count: u64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub daemon_version: String,
+    pub protection_active: bool,
+    pub started_at: Timestamp,
+    pub resources: DaemonResourceUsage,
+    pub feeds: Vec<FeedStatus>,
+    pub unacknowledged_alerts: u32,
+    pub baseline_changes: u32,
+    pub quarantine_items: u32,
+}
+
+/// Строка таблицы «Процессы» — облегчённая, без полного списка правил.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessRow {
+    pub info: ProcessInfo,
+    pub connection_count: u32,
+    pub risk_score: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessDetails {
+    pub info: ProcessInfo,
+    pub connections: Vec<NetworkEvent>,
+    pub assessment: RiskAssessment,
+    pub scan: Option<MultiScanReport>,
+    pub vt: Option<VtVerdict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VtVerdict {
+    pub sha256: Sha256,
+    pub malicious: u32,
+    pub suspicious: u32,
+    pub undetected: u32,
+    pub harmless: u32,
+    /// Когда VT анализировал файл.
+    pub analysis_date: Option<Timestamp>,
+    /// Когда ответ был получен (для показа «сохранённого вердикта» в офлайне).
+    pub fetched_at: Timestamp,
+    pub from_cache: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ResponseBody {
+    Hello { daemon_version: String, protocol_version: u16 },
+    Ack,
+    Status(DaemonStatus),
+    Processes(Vec<ProcessRow>),
+    ProcessDetails(Box<ProcessDetails>),
+    Connections(Vec<NetworkEvent>),
+    Alerts(Vec<SecurityAlert>),
+    ScanReport(Box<MultiScanReport>),
+    Quarantine(Vec<QuarantineEntry>),
+    Baseline(Vec<BaselineDiff>),
+    Vt(VtVerdict),
+    /// Хеш поставлен в очередь VT (сети нет).
+    VtQueued,
+    Config(Box<DaemonConfig>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum IpcError {
+    #[error("несовместимая версия протокола: клиент {client}, демон {daemon}")]
+    VersionMismatch { client: u16, daemon: u16 },
+    #[error("недостаточно прав: требуется {required:?}")]
+    PermissionDenied { required: Privilege },
+    #[error("не найдено")]
+    NotFound,
+    #[error("недоступно офлайн")]
+    Offline,
+    #[error("не реализовано")]
+    NotImplemented,
+    #[error("некорректный запрос: {0}")]
+    BadRequest(String),
+    #[error("внутренняя ошибка: {0}")]
+    Internal(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DaemonEvent {
+    Alert(Box<SecurityAlert>),
+    AlertUpdated {
+        id: Uuid,
+        count: u32,
+        last_seen: Timestamp,
+        /// Уровень вырос внутри окна дедупликации — UI заново показывает Toast.
+        escalated_to: Option<Severity>,
+    },
+    FeedUpdated(FeedStatus),
+    BaselineChanged(Box<BaselineDiff>),
+    ScanProgress { scanned: u64, total: Option<u64> },
+    Resources(DaemonResourceUsage),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DaemonMessage {
+    Response { id: u64, result: Result<ResponseBody, IpcError> },
+    Event(DaemonEvent),
+}
+
+// ───────────────────────────── Кодек ─────────────────────────────
+
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    #[error("кадр {0} байт превышает лимит {MAX_FRAME_LEN}")]
+    TooLarge(usize),
+    #[error("ошибка сериализации: {0}")]
+    Encode(#[from] rmp_serde::encode::Error),
+    #[error("ошибка десериализации: {0}")]
+    Decode(#[from] rmp_serde::decode::Error),
+}
+
+/// Кодирует сообщение в кадр «длина + тело».
+pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, FrameError> {
+    let mut buf = vec![0u8; FRAME_HEADER_LEN];
+    rmp_serde::encode::write_named(&mut buf, msg)?;
+    let body_len = buf.len() - FRAME_HEADER_LEN;
+    if body_len > MAX_FRAME_LEN {
+        return Err(FrameError::TooLarge(body_len));
+    }
+    buf[..FRAME_HEADER_LEN].copy_from_slice(&(body_len as u32).to_le_bytes());
+    Ok(buf)
+}
+
+/// Разбирает заголовок; транспорт затем читает ровно столько байт тела.
+pub fn decode_frame_len(header: [u8; FRAME_HEADER_LEN]) -> Result<usize, FrameError> {
+    let len = u32::from_le_bytes(header) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(FrameError::TooLarge(len));
+    }
+    Ok(len)
+}
+
+pub fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
+    Ok(rmp_serde::from_slice(body)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_frame_roundtrip() {
+        let env = RequestEnvelope {
+            id: 7,
+            request: ClientRequest::ProcessAction { pid: 1234, action: ProcessAction::Freeze },
+        };
+        let frame = encode_frame(&env).unwrap();
+        let len = decode_frame_len(frame[..4].try_into().unwrap()).unwrap();
+        assert_eq!(len, frame.len() - 4);
+        let back: RequestEnvelope = decode_body(&frame[4..]).unwrap();
+        assert_eq!(back, env);
+    }
+
+    #[test]
+    fn response_with_error_roundtrip() {
+        let msg = DaemonMessage::Response {
+            id: 1,
+            result: Err(IpcError::PermissionDenied { required: Privilege::Admin }),
+        };
+        let frame = encode_frame(&msg).unwrap();
+        let back: DaemonMessage = decode_body(&frame[4..]).unwrap();
+        assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn secrets_are_not_logged() {
+        let req = ClientRequest::VtSetApiKey { api_key: SecretString::new("super-secret") };
+        assert!(!format!("{req:?}").contains("super-secret"));
+    }
+
+    #[test]
+    fn oversized_header_rejected() {
+        let header = ((MAX_FRAME_LEN + 1) as u32).to_le_bytes();
+        assert!(matches!(decode_frame_len(header), Err(FrameError::TooLarge(_))));
+    }
+
+    #[test]
+    fn privileges_are_deny_by_default_for_system_changes() {
+        assert_eq!(ClientRequest::GetStatus.required_privilege(), Privilege::ReadOnly);
+        assert_eq!(
+            ClientRequest::QuarantineFile { path: "x".into(), alert_id: None }.required_privilege(),
+            Privilege::Admin
+        );
+        assert_eq!(
+            ClientRequest::VtSetApiKey { api_key: SecretString::new("k") }.required_privilege(),
+            Privilege::Admin
+        );
+    }
+}

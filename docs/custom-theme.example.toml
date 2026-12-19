@@ -1,0 +1,25 @@
+# Пример пользовательской темы Heimdall.
+# Положите файл в %APPDATA%\Heimdall\themes\ и выберите тему в «Настройках».
+# Поддерживается и JSON с теми же полями.
+#
+# Любой токен можно опустить: он возьмётся из `extends` (id встроенного варианта,
+# см. `heimdall --list-themes`) или из Default соответствующей яркости.
+# Опечатки в именах токенов — ошибка загрузки, а не тихое игнорирование.
+
+id = "soc-midnight"
+name = "SOC Midnight"
+
+[dark]
+extends = "catppuccin-mocha"
+accent = "#ff9e3b"
+status_danger = "#ff5d62"
+
+[light]
+extends = "catppuccin-latte"
+accent = "#cc6d00"
+
+# Полный список токенов:
+# bg_base, bg_surface, bg_elevated, border_subtle,
+# text_primary, text_muted, accent,
+# status_safe, status_warn, status_danger, status_info
+# Формат цвета: "#rrggbb" или "#rrggbbaa".

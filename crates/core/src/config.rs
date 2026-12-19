@@ -1,0 +1,459 @@
+//! Конфигурация. Две независимые части:
+//!
+//! * [`DaemonConfig`] — `%ProgramData%\Heimdall\daemon.toml`, пишет только демон
+//!   (изменения из UI приходят через IPC и проходят проверку привилегий);
+//! * [`UiConfig`] — `%APPDATA%\Heimdall\ui.toml`, личные настройки пользователя
+//!   (тема, трей, уведомления). Демону они не нужны.
+//!
+//! Секреты (API-ключ VirusTotal, Auth-Key abuse.ch) в TOML **не хранятся**:
+//! демон держит их в SQLite, зашифрованными DPAPI.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::alert::Severity;
+use crate::theme::{ThemeFamily, ThemeMode};
+
+// ───────────────────────────── Фиды ─────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HashAlgo {
+    Sha256,
+    /// Только для фидов, которые не публикуют SHA-256 (VirusShare).
+    Md5,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IndicatorCategory {
+    /// Командные серверы ботнетов (Feodo Tracker, ThreatFox).
+    C2,
+    /// Раздача малвари (URLhaus).
+    MalwareDistribution,
+    /// Общий блоклист (Emerging Threats).
+    Generic,
+    MiningPool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum FeedKind {
+    Hashes { algo: HashAlgo },
+    YaraRules,
+    NetIndicators { category: IndicatorCategory },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum FeedFormat {
+    /// Один индикатор в строке; строки с `#` и `;` — комментарии.
+    PlainLines,
+    /// hosts-файл: `0.0.0.0 example.com`.
+    HostsFile,
+    /// CSV: значение из колонки `column` (с нуля); `strip_port` для `ip:port`.
+    Csv { column: usize, strip_port: bool },
+    /// Zip-архив, каждый текстовый файл внутри разбирается форматом `inner`.
+    Zip { inner: Box<FeedFormat> },
+    /// Zip-архив репозитория с `.yar`/`.yara` файлами.
+    YaraZip {
+        /// Подкаталог внутри архива, откуда брать правила (например, `yara/rules`).
+        subdir: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FeedSchedule {
+    /// Лёгкие фиды: раз в `light_interval_secs`.
+    Light,
+    /// Тяжёлые (YARA-репозитории, полные дампы): раз в `heavy_interval_secs`.
+    Heavy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum UpdateMode {
+    /// Полный список: старые записи источника заменяются целиком.
+    Replace,
+    /// Инкрементальный фид (например, «за 48 часов»): записи добавляются,
+    /// устаревшие удаляются по `retention_days`.
+    Merge { retention_days: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedSource {
+    /// Стабильный идентификатор (ключ в SQLite).
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub kind: FeedKind,
+    pub format: FeedFormat,
+    pub schedule: FeedSchedule,
+    pub update_mode: UpdateMode,
+    pub enabled: bool,
+    /// Встроенный источник: можно отключить, но не удалить.
+    pub builtin: bool,
+    /// Имя HTTP-заголовка авторизации (например, `Auth-Key` для abuse.ch).
+    /// Значение хранится в секретах демона под ключом `feed-auth:<id>`.
+    pub auth_header: Option<String>,
+    /// Лимит размера ответа — защита от подмены фида гигантским файлом.
+    pub max_bytes: u64,
+}
+
+const MIB: u64 = 1024 * 1024;
+
+impl FeedSource {
+    #[allow(clippy::too_many_arguments)]
+    fn builtin(
+        id: &str,
+        name: &str,
+        url: &str,
+        kind: FeedKind,
+        format: FeedFormat,
+        schedule: FeedSchedule,
+        update_mode: UpdateMode,
+        enabled: bool,
+        max_mib: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            url: url.into(),
+            kind,
+            format,
+            schedule,
+            update_mode,
+            enabled,
+            builtin: true,
+            auth_header: None,
+            max_bytes: max_mib * MIB,
+        }
+    }
+
+    /// Встроенные источники.
+    ///
+    /// Проверено 19.12.2026:
+    /// * abuse.ch с 21.10.2026 отдаёт `410 Gone` на старые URL выгрузок MalwareBazaar,
+    ///   URLhaus и ThreatFox: нужен бесплатный Auth-Key (auth.abuse.ch) и новые URL
+    ///   выгрузок. Эти источники выключены и помечены `auth_header = "Auth-Key"`;
+    ///   URL нужно заменить на новые после получения ключа (шаг 2, вместе с DPAPI-секретами).
+    /// * Feodo Tracker и Emerging Threats отвечают без ключа.
+    /// * CoinBlockerLists (GitLab Pages) теперь требует авторизацию — выключен,
+    ///   источник списка пулов выбираем на шаге 2.
+    pub fn builtin_defaults() -> Vec<FeedSource> {
+        use FeedFormat::*;
+        use FeedSchedule::*;
+        let lines = || PlainLines;
+        let abuse_ch = |mut s: FeedSource| {
+            s.auth_header = Some("Auth-Key".into());
+            s.enabled = false;
+            s
+        };
+        vec![
+            // ── SHA-256 ──
+            abuse_ch(Self::builtin(
+                "malwarebazaar-recent",
+                "MalwareBazaar — SHA-256 за 48 ч",
+                "https://bazaar.abuse.ch/export/txt/sha256/recent/",
+                FeedKind::Hashes { algo: HashAlgo::Sha256 },
+                lines(),
+                Light,
+                UpdateMode::Merge { retention_days: 365 },
+                true,
+                16,
+            )),
+            abuse_ch(Self::builtin(
+                "malwarebazaar-full",
+                "MalwareBazaar — полный дамп SHA-256",
+                "https://bazaar.abuse.ch/export/txt/sha256/full/",
+                FeedKind::Hashes { algo: HashAlgo::Sha256 },
+                Zip { inner: Box::new(lines()) },
+                Heavy,
+                UpdateMode::Replace,
+                false, // ~100+ МБ: включается вручную или через офлайн-импорт
+                1024,
+            )),
+            // VirusShare публикует только MD5 — используется как вспомогательный слой.
+            Self::builtin(
+                "virusshare-md5",
+                "VirusShare — MD5 (пакет 00000)",
+                "https://virusshare.com/hashfiles/VirusShare_00000.md5",
+                FeedKind::Hashes { algo: HashAlgo::Md5 },
+                lines(),
+                Heavy,
+                UpdateMode::Merge { retention_days: 3650 },
+                false,
+                64,
+            ),
+            // ── YARA ──
+            Self::builtin(
+                "yara-signature-base",
+                "Neo23x0/signature-base",
+                "https://github.com/Neo23x0/signature-base/archive/refs/heads/master.zip",
+                FeedKind::YaraRules,
+                YaraZip { subdir: Some("yara".into()) },
+                Heavy,
+                UpdateMode::Replace,
+                true,
+                128,
+            ),
+            Self::builtin(
+                "yara-rules-community",
+                "Yara-Rules/rules",
+                "https://github.com/Yara-Rules/rules/archive/refs/heads/master.zip",
+                FeedKind::YaraRules,
+                YaraZip { subdir: None },
+                Heavy,
+                UpdateMode::Replace,
+                false,
+                128,
+            ),
+            Self::builtin(
+                "yara-elastic",
+                "Elastic protections-artifacts",
+                "https://github.com/elastic/protections-artifacts/archive/refs/heads/main.zip",
+                FeedKind::YaraRules,
+                YaraZip { subdir: Some("yara/rules".into()) },
+                Heavy,
+                UpdateMode::Replace,
+                true,
+                256,
+            ),
+            // ── IP / домены ──
+            Self::builtin(
+                "feodo-ip",
+                "Feodo Tracker — C2 IP (recommended)",
+                "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt",
+                FeedKind::NetIndicators { category: IndicatorCategory::C2 },
+                lines(),
+                Light,
+                UpdateMode::Replace,
+                true,
+                4,
+            ),
+            abuse_ch(Self::builtin(
+                "urlhaus-hosts",
+                "URLhaus — домены раздачи малвари",
+                "https://urlhaus.abuse.ch/downloads/hostfile/",
+                FeedKind::NetIndicators { category: IndicatorCategory::MalwareDistribution },
+                HostsFile,
+                Light,
+                UpdateMode::Replace,
+                true,
+                16,
+            )),
+            abuse_ch(Self::builtin(
+                "threatfox-ip-port",
+                "ThreatFox — IP:порт (последние)",
+                "https://threatfox.abuse.ch/export/csv/ip-port/recent/",
+                FeedKind::NetIndicators { category: IndicatorCategory::C2 },
+                Csv { column: 2, strip_port: true },
+                Light,
+                UpdateMode::Merge { retention_days: 30 },
+                true,
+                16,
+            )),
+            Self::builtin(
+                "et-block-ips",
+                "Emerging Threats — Block IPs",
+                "https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt",
+                FeedKind::NetIndicators { category: IndicatorCategory::Generic },
+                lines(),
+                Light,
+                UpdateMode::Replace,
+                true,
+                4,
+            ),
+            // ── Майнинг-пулы ──
+            Self::builtin(
+                "coinblocker-domains",
+                "CoinBlockerLists — домены пулов",
+                "https://zerodot1.gitlab.io/CoinBlockerLists/list.txt",
+                FeedKind::NetIndicators { category: IndicatorCategory::MiningPool },
+                lines(),
+                Light,
+                UpdateMode::Replace,
+                false, // GitLab Pages требует авторизацию (302 → projects.gitlab.io/auth)
+                16,
+            ),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FeedsConfig {
+    pub light_interval_secs: u64,
+    pub heavy_interval_secs: u64,
+    /// Встроенные + пользовательские источники.
+    pub sources: Vec<FeedSource>,
+}
+
+impl Default for FeedsConfig {
+    fn default() -> Self {
+        Self {
+            light_interval_secs: 90 * 60,
+            heavy_interval_secs: 24 * 60 * 60,
+            sources: FeedSource::builtin_defaults(),
+        }
+    }
+}
+
+// ───────────────────────────── Скоринг ─────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScoringConfig {
+    /// Порог «подозрительный» (жёлтый).
+    pub suspicious_threshold: u32,
+    /// Порог «опасный» (оранжевый) — порождает `Warning`.
+    pub dangerous_threshold: u32,
+    /// Порог «критический» (красный) — порождает `Critical`.
+    pub critical_threshold: u32,
+    /// Идентификаторы отключённых правил.
+    pub disabled_rules: Vec<String>,
+    /// Окно «старт → выход в сеть» для правила неподписанных бинарников.
+    pub unsigned_network_window_secs: u64,
+    /// Окно «старт → запись в автозагрузку».
+    pub autorun_after_start_window_secs: u64,
+    pub entropy_threshold: f64,
+    /// Типичные порты майнинг-пулов.
+    pub miner_pool_ports: Vec<u16>,
+    /// Устойчивая нагрузка CPU (в % от всей машины), характерная для майнера.
+    pub miner_cpu_percent: f32,
+    pub miner_cpu_sustained_secs: u64,
+}
+
+impl Default for ScoringConfig {
+    fn default() -> Self {
+        Self {
+            suspicious_threshold: 25,
+            dangerous_threshold: 50,
+            critical_threshold: 80,
+            disabled_rules: Vec::new(),
+            unsigned_network_window_secs: 15,
+            autorun_after_start_window_secs: 60,
+            entropy_threshold: 7.2,
+            miner_pool_ports: vec![3333, 4444, 5555, 7777, 8888, 9999, 14444, 14433],
+            miner_cpu_percent: 50.0,
+            miner_cpu_sustained_secs: 300,
+        }
+    }
+}
+
+// ───────────────────────────── Демон ─────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertConfig {
+    pub dedup_window_secs: u64,
+    pub retention_days: u32,
+}
+
+impl Default for AlertConfig {
+    fn default() -> Self {
+        Self { dedup_window_secs: 45, retention_days: 90 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VirusTotalConfig {
+    /// Строго opt-in. Даже при `true` файлы не отправляются без явного подтверждения.
+    pub enabled: bool,
+    /// Проверять отложенную очередь хешей при появлении сети.
+    pub process_queue_on_reconnect: bool,
+    /// Лимиты публичного API (4 запроса/мин, 500/сутки).
+    pub requests_per_minute: u32,
+    pub requests_per_day: u32,
+}
+
+impl Default for VirusTotalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            process_queue_on_reconnect: true,
+            requests_per_minute: 4,
+            requests_per_day: 500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IpcConfig {
+    /// Разрешить обычным (не-админ) пользователям действия над *своими* процессами
+    /// (заморозить/убить). Действия над чужими/системными процессами, карантин,
+    /// фаервол и смена конфигурации всегда требуют членства в Administrators.
+    pub allow_standard_user_actions: bool,
+}
+
+impl Default for IpcConfig {
+    fn default() -> Self {
+        Self { allow_standard_user_actions: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonConfig {
+    pub process_poll_interval_ms: u64,
+    pub feeds: FeedsConfig,
+    pub scoring: ScoringConfig,
+    pub alerts: AlertConfig,
+    pub virustotal: VirusTotalConfig,
+    pub ipc: IpcConfig,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            process_poll_interval_ms: 2_000,
+            feeds: FeedsConfig::default(),
+            scoring: ScoringConfig::default(),
+            alerts: AlertConfig::default(),
+            virustotal: VirusTotalConfig::default(),
+            ipc: IpcConfig::default(),
+        }
+    }
+}
+
+// ───────────────────────────── UI ─────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeSelection {
+    pub family: ThemeFamily,
+    pub mode: ThemeMode,
+    /// Альтернативный тёмный вариант, если он есть у семейства
+    /// (Rosé Pine → Moon, Tokyo Night → Storm).
+    pub dark_alternate: bool,
+    /// Идентификатор пользовательской темы; при `Some` имеет приоритет над `family`.
+    pub custom: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub theme: ThemeSelection,
+    /// Папка с пользовательскими темами (`*.toml` / `*.json`).
+    /// По умолчанию — `%APPDATA%\Heimdall\themes`.
+    pub custom_themes_dir: Option<PathBuf>,
+    pub minimize_to_tray: bool,
+    /// Toast показывает UI/трей-процесс в сессии пользователя: служба в Session 0
+    /// не может выводить уведомления на рабочий стол.
+    pub toast_min_severity: Severity,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemeSelection::default(),
+            custom_themes_dir: None,
+            minimize_to_tray: true,
+            toast_min_severity: Severity::Warning,
+        }
+    }
+}

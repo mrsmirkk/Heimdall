@@ -1,0 +1,344 @@
+//! Обновление баз угроз.
+//!
+//! Конвейер для каждого источника:
+//! 1. условный GET (`If-None-Match` / `If-Modified-Since`) — при `304` ничего не качаем;
+//! 2. потоковое скачивание во временный файл с лимитом размера;
+//! 3. валидация в blocking-пуле (формат хешей/IP/CIDR/доменов, доля мусора);
+//! 4. атомарное применение: одна транзакция SQLite (данные + `ETag`) и
+//!    подмена снимка разведки в памяти через `ArcSwap` — без перезапуска демона.
+//!
+//! Нет сети — источник тихо откладывается (лог уровня `debug`), без спама ошибками.
+
+pub mod parse;
+
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use arc_swap::ArcSwap;
+use heimdall_core::config::{DaemonConfig, FeedKind, FeedSchedule, FeedSource, UpdateMode};
+use heimdall_core::Timestamp;
+use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
+use reqwest::StatusCode;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, watch};
+
+use crate::intel::IntelStore;
+use crate::storage::{self, FeedPayload, Storage};
+use parse::{ParsedFeed, ValidationError};
+
+/// Как часто планировщик проверяет, не пора ли обновить какой-то источник.
+const SCHEDULER_TICK: Duration = Duration::from_secs(60);
+/// Повтор при отсутствии сети.
+const OFFLINE_RETRY: Duration = Duration::from_secs(5 * 60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone)]
+pub enum FeedTrigger {
+    /// Кнопка «Обновить сейчас» — все включённые источники, игнорируя расписание.
+    All,
+    /// Кнопка «Обновить источник» в настройках (IPC-запрос появится вместе с экраном настроек).
+    #[allow(dead_code)]
+    One(String),
+}
+
+#[derive(Debug)]
+pub enum UpdateOutcome {
+    NotModified,
+    Updated { items: u64 },
+    /// Формат пока не поддерживается (архивы/YARA — шаг 2).
+    Skipped(&'static str),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FeedError {
+    #[error("нет сети")]
+    Offline(#[source] reqwest::Error),
+    #[error("HTTP {0}")]
+    Http(StatusCode),
+    #[error("ответ больше лимита {limit} байт")]
+    TooLarge { limit: u64 },
+    #[error("валидация: {0}")]
+    Validation(#[from] ValidationError),
+    #[error("сеть: {0}")]
+    Network(#[source] reqwest::Error),
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+impl From<reqwest::Error> for FeedError {
+    fn from(e: reqwest::Error) -> Self {
+        if e.is_connect() || e.is_timeout() { Self::Offline(e) } else { Self::Network(e) }
+    }
+}
+
+pub struct FeedUpdater {
+    http: reqwest::Client,
+    storage: Storage,
+    intel: Arc<IntelStore>,
+    config: Arc<ArcSwap<DaemonConfig>>,
+    tmp_dir: PathBuf,
+}
+
+impl FeedUpdater {
+    pub fn new(
+        storage: Storage,
+        intel: Arc<IntelStore>,
+        config: Arc<ArcSwap<DaemonConfig>>,
+        tmp_dir: PathBuf,
+    ) -> anyhow::Result<Self> {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("Heimdall/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .https_only(true)
+            .build()
+            .context("HTTP-клиент")?;
+        Ok(Self { http, storage, intel, config, tmp_dir })
+    }
+
+    /// Главный цикл: тик расписания + ручные триггеры + остановка.
+    pub async fn run(self, mut triggers: mpsc::Receiver<FeedTrigger>, mut shutdown: watch::Receiver<bool>) {
+        if let Err(e) = tokio::fs::create_dir_all(&self.tmp_dir).await {
+            tracing::error!(error = %e, "не удалось создать каталог временных файлов фидов");
+        }
+        // Остатки прерванных загрузок (демон был остановлен посреди скачивания).
+        cleanup_partial(&self.tmp_dir).await;
+
+        let mut tick = tokio::time::interval(SCHEDULER_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => self.update_due(false, None).await,
+                Some(t) = triggers.recv() => match t {
+                    FeedTrigger::All => self.update_due(true, None).await,
+                    FeedTrigger::One(id) => self.update_due(true, Some(id)).await,
+                },
+                _ = shutdown.changed() => break,
+            }
+        }
+        tracing::debug!("feed_updater остановлен");
+    }
+
+    async fn update_due(&self, force: bool, only: Option<String>) {
+        let config = self.config.load_full();
+        let now = Timestamp::now();
+        let mut intel_dirty = false;
+
+        for source in config.feeds.sources.iter().filter(|s| s.enabled) {
+            if only.as_ref().is_some_and(|id| *id != source.id) {
+                continue;
+            }
+            let state = match self.storage.feed_state(source.id.clone()).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!(source = %source.id, error = %e, "чтение состояния фида");
+                    continue;
+                }
+            };
+            if !force && state.next_check_at > now {
+                continue;
+            }
+            let interval = Duration::from_secs(match source.schedule {
+                FeedSchedule::Light => config.feeds.light_interval_secs,
+                FeedSchedule::Heavy => config.feeds.heavy_interval_secs,
+            });
+
+            let result = self.update_one(source, &state, interval).await;
+            let now = Timestamp::now();
+            let record = match &result {
+                Ok(UpdateOutcome::Updated { items }) => {
+                    tracing::info!(source = %source.id, items, "фид обновлён");
+                    intel_dirty |= matches!(source.kind, FeedKind::NetIndicators { .. });
+                    None // состояние уже записано в транзакции применения
+                }
+                Ok(UpdateOutcome::NotModified) => {
+                    tracing::debug!(source = %source.id, "304 Not Modified");
+                    Some((now.saturating_add(interval), None))
+                }
+                Ok(UpdateOutcome::Skipped(why)) => {
+                    tracing::debug!(source = %source.id, why, "источник пропущен");
+                    Some((now.saturating_add(interval), None))
+                }
+                Err(FeedError::Offline(_)) => {
+                    // Тихо: офлайн — нормальное состояние для local-first продукта.
+                    tracing::debug!(source = %source.id, "нет сети, обновление отложено");
+                    Some((now.saturating_add(OFFLINE_RETRY), None))
+                }
+                // 401/403/404/410: сервер ответил осмысленно, частые повторы бесполезны —
+                // ждём штатный интервал (или пока пользователь поправит URL/ключ).
+                Err(e @ FeedError::Http(s)) if s.is_client_error() && *s != StatusCode::REQUEST_TIMEOUT && *s != StatusCode::TOO_MANY_REQUESTS => {
+                    tracing::warn!(source = %source.id, error = %e, "источник отклонил запрос");
+                    Some((now.saturating_add(interval), Some(e.to_string())))
+                }
+                Err(e) => {
+                    // 10 мин → 20 → 40 → 80 → 160, но не реже штатного интервала.
+                    let backoff = (Duration::from_secs(600) * 2u32.pow(state.consecutive_failures.min(4))).min(interval);
+                    tracing::warn!(source = %source.id, error = %e, retry_in_secs = backoff.as_secs(), "ошибка обновления фида");
+                    Some((now.saturating_add(backoff), Some(e.to_string())))
+                }
+            };
+            if let Some((next, err)) = record
+                && let Err(e) = self.storage.record_feed_check(source.id.clone(), now, next, err).await
+            {
+                tracing::error!(source = %source.id, error = %e, "запись состояния фида");
+            }
+            // Офлайн — не перебираем остальные источники впустую.
+            if matches!(result, Err(FeedError::Offline(_))) && !force {
+                break;
+            }
+        }
+
+        if intel_dirty && let Err(e) = self.intel.reload(&self.storage).await {
+            tracing::error!(error = %e, "перезагрузка индикаторов в память");
+        }
+    }
+
+    async fn update_one(
+        &self,
+        source: &FeedSource,
+        state: &storage::FeedState,
+        interval: Duration,
+    ) -> Result<UpdateOutcome, FeedError> {
+        if !parse::is_text_format(&source.format) {
+            return Ok(UpdateOutcome::Skipped("архивы и YARA подключаются на шаге 2 (zip + yara-x)"));
+        }
+        if source.auth_header.is_some() {
+            // TODO(шаг 2): взять значение из DPAPI-секретов (`feed-auth:<id>`); пока ключа нет — не стучимся.
+            return Ok(UpdateOutcome::Skipped("нужен ключ авторизации источника (секреты — шаг 2)"));
+        }
+
+        let mut req = self.http.get(&source.url);
+        // Условный GET имеет смысл, только если прошлое применение было успешным.
+        if state.item_count > 0 {
+            if let Some(etag) = &state.etag {
+                req = req.header(IF_NONE_MATCH, etag);
+            }
+            if let Some(lm) = &state.last_modified {
+                req = req.header(IF_MODIFIED_SINCE, lm);
+            }
+        }
+        // TODO(шаг 2): заголовок `source.auth_header` со значением из DPAPI-секретов.
+
+        let resp = req.send().await?;
+        match resp.status() {
+            StatusCode::NOT_MODIFIED => return Ok(UpdateOutcome::NotModified),
+            s if s.is_success() => {}
+            s => return Err(FeedError::Http(s)),
+        }
+        let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let etag = header(ETAG);
+        let last_modified = header(LAST_MODIFIED);
+
+        let tmp = self.tmp_dir.join(format!("{}.{}.part", source.id, uuid::Uuid::new_v4()));
+        let _guard = TempFile(tmp.clone());
+        download_to(resp, &tmp, source.max_bytes).await?;
+
+        // Валидация — CPU-работа, уводим с рантайма.
+        let (kind, format) = (source.kind.clone(), source.format.clone());
+        let path = tmp.clone();
+        let (parsed, stats) = tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::open(&path)?;
+            parse::parse_feed(&kind, &format, BufReader::new(file))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("валидация прервана: {e}"))??;
+        if stats.rejected > 0 {
+            tracing::debug!(source = %source.id, rejected = stats.rejected, samples = ?stats.sample_errors, "отброшены строки фида");
+        }
+
+        let items = self.apply(source, parsed, etag, last_modified, interval).await?;
+        Ok(UpdateOutcome::Updated { items })
+    }
+
+    /// Атомарное применение распарсенного фида (используется и офлайн-импортом).
+    pub async fn apply(
+        &self,
+        source: &FeedSource,
+        parsed: ParsedFeed,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        interval: Duration,
+    ) -> anyhow::Result<u64> {
+        let now = Timestamp::now();
+        let (replace, retention_cutoff) = match source.update_mode {
+            UpdateMode::Replace => (true, None),
+            UpdateMode::Merge { retention_days } => (
+                false,
+                Some(Timestamp(now.0 - i64::from(retention_days) * 86_400_000)),
+            ),
+        };
+        let payload = match parsed {
+            ParsedFeed::Hashes { algo, items } => FeedPayload::Hashes { algo, items },
+            ParsedFeed::Net { category, items } => FeedPayload::Net { category, items },
+        };
+        let source_id = source.id.clone();
+        let next = now.saturating_add(interval);
+        self.storage
+            .call(move |c| {
+                let tx = c.transaction()?;
+                let n = storage::apply_feed(
+                    &tx,
+                    &source_id,
+                    &payload,
+                    replace,
+                    retention_cutoff,
+                    etag.as_deref(),
+                    last_modified.as_deref(),
+                    now,
+                    next,
+                )?;
+                tx.commit()?;
+                Ok(n)
+            })
+            .await
+    }
+}
+
+/// Офлайн-импорт (air-gapped).
+///
+/// Формат пакета (шаг 2): zip с `manifest.toml`
+/// (`[[feed]] source_id = "...", kind = ..., format = ..., file = "..."`) и
+/// файлами `.txt`/`.csv`/`.yar`. Каждый файл проходит тот же `parse_feed` и
+/// `FeedUpdater::apply`, YARA — компиляцию в памяти перед подменой.
+pub async fn import_offline_bundle(_path: &Path) -> anyhow::Result<()> {
+    anyhow::bail!("офлайн-импорт будет реализован на шаге 2 вместе с поддержкой zip")
+}
+
+async fn download_to(mut resp: reqwest::Response, path: &Path, limit: u64) -> Result<(), FeedError> {
+    if resp.content_length().is_some_and(|len| len > limit) {
+        return Err(FeedError::TooLarge { limit });
+    }
+    let mut file = tokio::fs::File::create(path).await.context("создание временного файла")?;
+    let mut written: u64 = 0;
+    while let Some(chunk) = resp.chunk().await? {
+        written += chunk.len() as u64;
+        if written > limit {
+            return Err(FeedError::TooLarge { limit });
+        }
+        file.write_all(&chunk).await.context("запись временного файла")?;
+    }
+    file.flush().await.context("сброс временного файла")?;
+    Ok(())
+}
+
+/// Удаляет временный файл при выходе из области видимости (успех или ошибка).
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn cleanup_partial(dir: &Path) {
+    let Ok(mut rd) = tokio::fs::read_dir(dir).await else { return };
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        if entry.path().extension().is_some_and(|e| e == "part") {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
