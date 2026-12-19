@@ -1,9 +1,15 @@
 //! Локальный мульти-скан: сводка «N / M модулей сработали» в стиле VirusTotal.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::hash::Sha256;
 use crate::time::Timestamp;
+
+/// Сколько находок держит одна задача проверки (дальше — только счётчик).
+pub const MAX_FINDINGS: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScanModule {
@@ -61,6 +67,77 @@ impl MultiScanReport {
             .count();
         (detected, participated)
     }
+}
+
+impl ModuleResult {
+    pub fn detected(&self) -> bool {
+        matches!(self.verdict, ModuleVerdict::Detected { .. })
+    }
+}
+
+/// Что проверять.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScanTarget {
+    /// Образы запущенных процессов и автозагрузки, «Загрузки», «Рабочий стол», Temp.
+    /// Обычному пользователю — только его профиль, администратору — все профили.
+    Quick,
+    /// Файл или папка (рекурсивно). Открывается от имени клиента, а не службы.
+    Path(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScanJobState {
+    /// Собирается список файлов.
+    Collecting,
+    Running,
+    Completed,
+    Cancelled,
+    Failed { message: String },
+}
+
+impl ScanJobState {
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Collecting | Self::Running)
+    }
+}
+
+/// Файл, на который сработал хотя бы один модуль.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScanFinding {
+    pub path: PathBuf,
+    pub report: MultiScanReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScanJobStatus {
+    pub id: Uuid,
+    pub target: ScanTarget,
+    pub state: ScanJobState,
+    pub started_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
+    pub scanned: u64,
+    /// Известно после сбора списка файлов.
+    pub total: Option<u64>,
+    /// Не проверены: нет доступа, слишком большие, ошибка чтения.
+    pub skipped: u64,
+    pub current: Option<PathBuf>,
+    /// Не более [`MAX_FINDINGS`]; всего находок — `findings_total`.
+    pub findings: Vec<ScanFinding>,
+    pub findings_total: u64,
+}
+
+/// Готовность модуля сканера (экран «Сканер»).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModuleState {
+    /// `detail` — например, «12 431 правило из 2 наборов».
+    Ready { detail: String },
+    Unavailable { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScannerModuleInfo {
+    pub module: ScanModule,
+    pub state: ModuleState,
 }
 
 /// Энтропия Шеннона в битах на байт.

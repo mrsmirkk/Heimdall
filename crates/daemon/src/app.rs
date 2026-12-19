@@ -18,6 +18,7 @@ use crate::firewall::FirewallCommand;
 use crate::intel::IntelStore;
 use crate::monitor::{AutorunWrites, MonitorView};
 use crate::paths::DataPaths;
+use crate::scanner::{ScanDeps, ScanService};
 use crate::secrets::Secrets;
 use crate::storage::Storage;
 use crate::{alerts, config};
@@ -35,6 +36,7 @@ pub struct DaemonState {
     pub baseline_cmd: mpsc::Sender<BaselineCommand>,
     pub firewall_cmd: mpsc::Sender<FirewallCommand>,
     pub allowlist: Arc<ArcSwap<HashSet<Sha256>>>,
+    pub scanner: Arc<ScanService>,
     pub started_at: Timestamp,
     /// Предыдущий замер CPU демона: (время CPU в 100 нс, момент).
     pub self_cpu: Mutex<Option<(u64, Instant)>>,
@@ -70,6 +72,15 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     let baseline_view = Arc::new(ArcSwap::from_pointee(Vec::new()));
     let allowlist = Arc::new(ArcSwap::from_pointee(storage.allowlist().await?));
     let autorun_writes = AutorunWrites::default();
+    let scanner = Arc::new(ScanService::new(ScanDeps {
+        storage: storage.clone(),
+        config: Arc::clone(&config),
+        events: events.clone(),
+        alerts: alert_tx.clone(),
+        monitor: Arc::clone(&monitor_view),
+        baseline: Arc::clone(&baseline_view),
+        allowlist: Arc::clone(&allowlist),
+    }));
 
     let state = Arc::new(DaemonState {
         paths: paths.clone(),
@@ -83,14 +94,16 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
         baseline_cmd: baseline_tx,
         firewall_cmd: firewall_tx,
         allowlist: Arc::clone(&allowlist),
+        scanner: Arc::clone(&scanner),
         started_at: Timestamp::now(),
         self_cpu: Mutex::new(None),
     });
 
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(bus.run(shutdown.clone()));
+    tasks.spawn(scanner.run(shutdown.clone()));
 
-    let updater = FeedUpdater::new(storage.clone(), Arc::clone(&intel), Arc::clone(&config), secrets, paths.feeds_tmp.clone())?;
+    let updater = FeedUpdater::new(storage.clone(), Arc::clone(&intel), Arc::clone(&config), secrets, paths.feeds_tmp.clone(), paths.yara_dir.clone())?;
     tasks.spawn(updater.run(feed_rx, shutdown.clone()));
 
     #[cfg(windows)]

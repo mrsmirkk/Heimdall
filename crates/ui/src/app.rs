@@ -4,6 +4,7 @@
 //! в трей и открыть снова — данные и подписка на события при этом не теряются.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -19,6 +20,7 @@ use heimdall_core::ipc::{
     ProcessRow, ResponseBody, SecretString,
 };
 use heimdall_core::network::NetworkEvent;
+use heimdall_core::scan::{MultiScanReport, ScanJobState, ScanJobStatus, ScanTarget, ScannerModuleInfo};
 use heimdall_core::time::Timestamp;
 use uuid::Uuid;
 
@@ -89,6 +91,8 @@ enum Fetch {
     Rules,
     Baseline,
     Config,
+    ScanJob,
+    ScannerInfo,
 }
 
 pub struct AppState {
@@ -103,6 +107,10 @@ pub struct AppState {
     pub rules: Vec<FirewallRuleInfo>,
     pub baseline: Vec<BaselineDiff>,
     pub daemon_config: Option<DaemonConfig>,
+    pub scan_job: Option<ScanJobStatus>,
+    pub scanner_info: Vec<ScannerModuleInfo>,
+    /// Последняя проверка одного файла: путь и отчёт.
+    pub file_report: Option<(PathBuf, MultiScanReport)>,
     pub screen: Screen,
     pub ui_config: UiConfig,
     pub themes: ThemeRegistry,
@@ -164,6 +172,9 @@ impl AppState {
             rules: Vec::new(),
             baseline: Vec::new(),
             daemon_config: None,
+            scan_job: None,
+            scanner_info: Vec::new(),
+            file_report: None,
             screen: Screen::Overview,
             ui_config,
             themes,
@@ -352,8 +363,27 @@ impl AppState {
                 });
             }
             Screen::Autorun => self.fetch_baseline(cx),
-            Screen::Scanner | Screen::Quarantine | Screen::Settings => {}
+            Screen::Scanner => {
+                // Ход проверки приходит событиями; запрос — на случай переподключения.
+                self.fetch(Fetch::ScanJob, ClientRequest::GetScanJob, cx, |s, b| {
+                    if let ResponseBody::ScanJob(j) = b {
+                        s.scan_job = j.map(|j| *j);
+                    }
+                });
+                if self.scanner_info.is_empty() {
+                    self.fetch_scanner_info(cx);
+                }
+            }
+            Screen::Quarantine | Screen::Settings => {}
         }
+    }
+
+    fn fetch_scanner_info(&mut self, cx: &mut Context<Self>) {
+        self.fetch(Fetch::ScannerInfo, ClientRequest::GetScannerInfo, cx, |s, b| {
+            if let ResponseBody::ScannerInfo(i) = b {
+                s.scanner_info = i;
+            }
+        });
     }
 
     fn fetch_processes(&mut self, cx: &mut Context<Self>) {
@@ -394,6 +424,10 @@ impl AppState {
     // ───────────── Навигация и действия ─────────────
 
     pub fn navigate(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        if screen == Screen::Scanner && self.screen != Screen::Scanner {
+            // Состояние модулей (ClamAV, базы) могло измениться — перечитываем при входе.
+            self.scanner_info.clear();
+        }
         self.screen = screen;
         self.notice = None;
         self.refresh(cx);
@@ -458,6 +492,70 @@ impl AppState {
         self.act(ClientRequest::UnblockRemote { ip, prefix: Some(prefix) }, format!("Разблокировано: {ip}/{prefix}"), cx, |s, cx| {
             s.refresh(cx)
         });
+    }
+
+    // ───────────── Сканер ─────────────
+
+    pub fn scan_running(&self) -> bool {
+        self.scan_job.as_ref().is_some_and(|j| j.state.is_active())
+    }
+
+    pub fn start_scan(&mut self, target: ScanTarget, cx: &mut Context<Self>) {
+        self.request(ClientRequest::StartScan { target }, cx, |s, result, _| match result {
+            Ok(ResponseBody::ScanJob(Some(job))) => {
+                s.scan_job = Some(*job);
+                s.notice = None;
+            }
+            Ok(_) => {}
+            Err(e) => s.set_notice(describe_error(&e), true),
+        });
+    }
+
+    pub fn cancel_scan(&mut self, cx: &mut Context<Self>) {
+        self.act(ClientRequest::CancelScan, "Проверка остановлена".into(), cx, |_, _| {});
+    }
+
+    /// Проверяет один файл и показывает отчёт (экран «Сканер» или детали процесса).
+    pub fn scan_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        self.set_notice(format!("Проверка «{name}»…"), false);
+        cx.notify();
+        let req = ClientRequest::ScanFile { path: path.clone() };
+        self.request(req, cx, move |s, result, cx| match result {
+            Ok(ResponseBody::ScanReport(report)) => {
+                let (d, m) = report.detection_ratio();
+                let verdict = if d > 0 { format!("сработало {d} из {m} модулей") } else { format!("чисто, {m} из {m} модулей") };
+                s.set_notice(format!("«{name}»: {verdict}"), d > 0);
+                s.file_report = Some((path, *report));
+                // Детали процесса покажут свежий отчёт.
+                s.fetch_details(cx);
+            }
+            Ok(_) => {}
+            Err(e) => s.set_notice(describe_error(&e), true),
+        });
+    }
+
+    /// Системный диалог выбора файла или папки, затем проверка.
+    pub fn pick_and_scan(&mut self, folder: bool, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: !folder,
+            directories: folder,
+            multiple: false,
+            prompt: Some(if folder { "Проверить папку".into() } else { "Проверить файл".into() }),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |s, cx| {
+                if folder {
+                    s.start_scan(ScanTarget::Path(path), cx);
+                } else {
+                    s.scan_file(path, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn accept_baseline(&mut self, cx: &mut Context<Self>) {
@@ -555,8 +653,29 @@ impl AppState {
                     st.resources = r;
                 }
             }
-            DaemonEvent::ScanProgress { .. } => {}
+            DaemonEvent::ScanProgress(job) => {
+                let finished = !job.state.is_active() && self.scan_running();
+                if finished {
+                    self.notify_scan_finished(&job, cx);
+                    // Базы могли обновиться за время проверки.
+                    self.scanner_info.clear();
+                }
+                self.scan_job = Some(*job);
+            }
         }
+    }
+
+    /// Итог проверки, если окно закрыто (находки сами приходят тревогами).
+    fn notify_scan_finished(&self, job: &ScanJobStatus, cx: &mut Context<Self>) {
+        if self.window_open() || job.state != ScanJobState::Completed || job.findings_total > 0 {
+            return;
+        }
+        cx.show_system_notification(SystemNotification {
+            tag: format!("scan-{}", job.id).into(),
+            title: "Проверка завершена".into(),
+            body: format!("Проверено файлов: {}. Угроз не найдено.", job.scanned).into(),
+            actions: Vec::new(),
+        });
     }
 
     fn update_tray(&self) {

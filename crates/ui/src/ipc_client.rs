@@ -197,7 +197,7 @@ mod tests {
     #[test]
     fn exchange_skips_foreign_messages() {
         let input = frames(&[
-            DaemonMessage::Event(DaemonEvent::ScanProgress { scanned: 1, total: None }),
+            DaemonMessage::Event(DaemonEvent::Resources(ipc::DaemonResourceUsage { cpu_percent: 0.0, memory_bytes: 0, disk_bytes: 0 })),
             DaemonMessage::Response { id: 6, result: Ok(ResponseBody::Ack) },
             DaemonMessage::Response { id: 7, result: Err(IpcError::NotFound) },
         ]);

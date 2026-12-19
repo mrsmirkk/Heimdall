@@ -32,7 +32,7 @@ pub fn colors(cx: &App) -> ThemeColors {
     cx.try_global::<Colors>().map(|c| c.0).unwrap_or(crate::theme::Theme::default().colors)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Neutral,
     Accent,

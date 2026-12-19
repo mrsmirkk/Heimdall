@@ -16,13 +16,13 @@ use windows_sys::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, EqualSid, GetSecurityDescriptorDacl, GetTokenInformation,
     LookupAccountSidW, RevertToSelf, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL,
     DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER,
-    WELL_KNOWN_SID_TYPE,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SID_NAME_USE, TOKEN_IMPERSONATE, TOKEN_QUERY,
+    TOKEN_USER, WELL_KNOWN_SID_TYPE,
 };
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, ImpersonateNamedPipeClient};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken, SetThreadToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use super::{from_wide, last_error, owned, wide, wide_path};
@@ -170,13 +170,36 @@ pub fn process_owner(pid: u32) -> io::Result<(String, Option<String>)> {
 
 // ───────────── Клиент Named Pipe ─────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PipeClient {
     pub pid: Option<u32>,
     pub sid: String,
     pub account: Option<String>,
     /// Повышенный токен администратора (UAC elevated).
     pub is_admin: bool,
+    /// Токен имперсонации клиента: пути из запросов открываются от его имени.
+    pub token: ClientToken,
+}
+
+/// Токен имперсонации клиента канала.
+///
+/// Демон работает как SYSTEM; если открывать пути из запросов от своего имени,
+/// пользователь смог бы через него прочитать чужие файлы (confused deputy).
+#[derive(Debug)]
+pub struct ClientToken(OwnedHandle);
+
+impl ClientToken {
+    /// Выполняет `f` в текущем потоке от имени клиента и возвращает поток к
+    /// токену демона (при неудаче возврата процесс аварийно завершается).
+    /// Внутри `f` нельзя `.await`: имперсонация привязана к потоку.
+    pub fn run_as<R>(&self, f: impl FnOnce() -> R) -> io::Result<R> {
+        // SAFETY: null — текущий поток; токен живёт, пока жив `self`.
+        if unsafe { SetThreadToken(std::ptr::null(), self.0.as_raw_handle()) } == 0 {
+            return Err(last_error());
+        }
+        let _revert = RevertGuard;
+        Ok(f())
+    }
 }
 
 /// Возврат к собственному токену демона. Если он не удался, поток остался бы
@@ -209,14 +232,14 @@ pub fn identify_pipe_client(pipe: HANDLE) -> io::Result<PipeClient> {
         let _revert = RevertGuard;
         let mut token = std::ptr::null_mut();
         // OpenAsSelf = TRUE: проверка доступа к токену потока — от имени демона.
-        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) } == 0 {
+        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_IMPERSONATE, 1, &mut token) } == 0 {
             return Err(last_error());
         }
         unsafe { owned(token) }.ok_or_else(last_error)?
     };
     let (sid, account) = token_user(token.as_raw_handle())?;
     let is_admin = is_admin_token(token.as_raw_handle())?;
-    Ok(PipeClient { pid, sid, account, is_admin })
+    Ok(PipeClient { pid, sid, account, is_admin, token: ClientToken(token) })
 }
 
 // ───────────── Защищённые каталоги ─────────────

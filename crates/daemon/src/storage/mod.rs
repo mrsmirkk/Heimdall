@@ -18,7 +18,9 @@ use uuid::Uuid;
 use crate::feed_updater::parse::NetIndicator;
 
 mod platform;
+mod scanner;
 pub use platform::{hash_cache_get, hash_cache_put, known_hash};
+pub use scanner::{known_hash_any, known_hash_count, save_scan_result, YaraRulesetRow};
 
 /// Миграции по порядку; индекс + 1 = `PRAGMA user_version` после применения.
 const MIGRATIONS: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql")];
@@ -328,7 +330,20 @@ pub fn apply_feed(
     };
     let count: i64 =
         tx.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE source_id = ?1"), [source_id], |r| r.get(0))?;
+    record_feed_success(tx, source_id, etag, last_modified, now, next_check_at, count as u64)?;
+    Ok(count as u64)
+}
 
+/// Отмечает успешное применение фида (в той же транзакции, что и данные).
+pub fn record_feed_success(
+    tx: &Transaction<'_>,
+    source_id: &str,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    now: Timestamp,
+    next_check_at: Timestamp,
+    count: u64,
+) -> anyhow::Result<()> {
     tx.execute(
         "INSERT INTO feed_state (source_id, etag, last_modified, last_checked_at, last_success_at,
                                  next_check_at, consecutive_failures, last_error, item_count)
@@ -338,9 +353,9 @@ pub fn apply_feed(
             last_checked_at = excluded.last_checked_at, last_success_at = excluded.last_success_at,
             next_check_at = excluded.next_check_at, consecutive_failures = 0,
             last_error = NULL, item_count = excluded.item_count",
-        params![source_id, etag, last_modified, now.0, next_check_at.0, count],
+        params![source_id, etag, last_modified, now.0, next_check_at.0, count as i64],
     )?;
-    Ok(count as u64)
+    Ok(())
 }
 
 pub fn category_code(c: IndicatorCategory) -> &'static str {

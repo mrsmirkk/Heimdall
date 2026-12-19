@@ -16,6 +16,7 @@ mod intel;
 mod ipc;
 mod monitor;
 mod paths;
+mod scanner;
 mod secrets;
 #[cfg(feature = "sandbox")]
 mod sandbox;

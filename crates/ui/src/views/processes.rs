@@ -5,10 +5,11 @@ use std::rc::Rc;
 use gpui::{div, prelude::*, px, uniform_list, AnyElement, Context, SharedString};
 use heimdall_core::config::ScoringConfig;
 use heimdall_core::ipc::{ProcessAction, ProcessDetails, ProcessRow};
+use heimdall_core::scan::{ModuleVerdict, MultiScanReport};
 use heimdall_core::scoring::RiskLevel;
 
-use super::{Confirm, MainView};
-use crate::app::AppState;
+use super::{scanner, Confirm, MainView};
+use crate::app::{now, AppState};
 use crate::format;
 use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
@@ -209,6 +210,7 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, cx:
     let pid = info.pid;
     let level = d.assessment.level;
     let name = info.name.clone();
+    let exe = info.exe_path.clone();
 
     let actions = div()
         .flex()
@@ -223,7 +225,13 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, cx:
         .child(widgets::button(c, "act-kill", "Завершить…", Tone::Danger).on_click(cx.listener(move |this, _, _, cx| {
             this.confirm = Some(Confirm::Kill { pid, name: name.clone() });
             cx.notify();
-        })));
+        })))
+        .children(exe.map(|path| {
+            widgets::button(c, "act-scan", "Проверить файл", Tone::Neutral).on_click(cx.listener(move |this, _, _, cx| {
+                let path = path.clone();
+                this.state.update(cx, |s, cx| s.scan_file(path, cx))
+            }))
+        }));
 
     div()
         .id("details")
@@ -260,6 +268,7 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, cx:
         )
         .child(actions)
         .child(facts(c, d))
+        .children(d.scan.as_ref().map(|r| scan_summary(c, r)))
         .child(hits(c, d))
         .child(connections(c, d))
         .into_any_element()
@@ -286,6 +295,29 @@ fn facts(c: &ThemeColors, d: &ProcessDetails) -> impl IntoElement {
             "VirusTotal",
             format!("{} вредоносн. · {} подозр. из {}", vt.malicious, vt.suspicious, vt.malicious + vt.suspicious + vt.undetected + vt.harmless),
         ));
+    }
+    col
+}
+
+/// Последний отчёт сканера по файлу процесса.
+fn scan_summary(c: &ThemeColors, r: &MultiScanReport) -> impl IntoElement {
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Проверка сканером"))
+                .child(widgets::badge(c, scanner::ratio_tone(r), scanner::ratio_label(r)))
+                .child(widgets::muted(c, format::ago(r.scanned_at, now()))),
+        );
+    for m in r.results.iter().filter(|m| m.detected()) {
+        if let ModuleVerdict::Detected { name, .. } = &m.verdict {
+            col = col.child(widgets::field(c, scanner::module_title(m.module), name.clone()));
+        }
     }
     col
 }

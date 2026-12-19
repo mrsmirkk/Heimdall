@@ -6,7 +6,7 @@
 //! пришла HTML-страница (captive portal, смена формата, ошибка CDN).
 
 use std::fmt;
-use std::io::BufRead;
+use std::io::{BufRead, Read, Seek};
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
@@ -135,13 +135,19 @@ pub enum ValidationError {
     Unsupported(&'static str),
     #[error("фид не содержит ни одной валидной записи")]
     Empty,
+    #[error("повреждённый архив: {0}")]
+    Archive(String),
+    #[error("распакованный архив больше лимита {0} байт")]
+    UnpackedTooLarge(u64),
+    #[error("YARA: ни одно правило не скомпилировалось ({0})")]
+    NoYaraRules(String),
     #[error("слишком много некорректных строк: {rejected} из {total} (примеры: {samples:?})")]
     TooManyRejected { rejected: usize, total: usize, samples: Vec<String> },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 
-/// Можно ли разобрать формат без архиватора (zip и YARA подключаются на шаге 2).
+/// Текстовый ли формат (без архиватора).
 pub fn is_text_format(format: &FeedFormat) -> bool {
     matches!(format, FeedFormat::PlainLines | FeedFormat::HostsFile | FeedFormat::Csv { .. })
 }
@@ -233,73 +239,127 @@ pub fn parse_feed(
     format: &FeedFormat,
     reader: impl BufRead,
 ) -> Result<(ParsedFeed, ParseStats), ValidationError> {
-    if !is_text_format(format) {
-        return Err(ValidationError::Unsupported("архив"));
-    }
-    let mut stats = ParseStats::default();
-    let reject = |stats: &mut ParseStats, msg: String| {
-        stats.rejected += 1;
-        if stats.sample_errors.len() < 5 {
-            stats.sample_errors.push(msg);
+    let mut parser = FeedParser::new(kind, format)?;
+    parser.feed(reader)?;
+    parser.finish()
+}
+
+/// Zip-архив (полные выгрузки abuse.ch): каждый файл внутри разбирается форматом
+/// `inner`, результат один на весь архив. `unpacked_limit` — защита от zip-бомбы.
+pub fn parse_zip_feed(
+    kind: &FeedKind,
+    inner: &FeedFormat,
+    file: impl Read + Seek,
+    unpacked_limit: u64,
+) -> Result<(ParsedFeed, ParseStats), ValidationError> {
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| ValidationError::Archive(e.to_string()))?;
+    let mut parser = FeedParser::new(kind, inner)?;
+    let mut budget = unpacked_limit;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| ValidationError::Archive(e.to_string()))?;
+        if entry.is_dir() {
+            continue;
         }
-    };
+        // Объявленному размеру не верим: считаем фактически распакованные байты.
+        let mut limited = CountingReader { inner: entry.take(budget + 1), count: 0 };
+        parser.feed(std::io::BufReader::new(&mut limited))?;
+        if limited.count > budget {
+            return Err(ValidationError::UnpackedTooLarge(unpacked_limit));
+        }
+        budget -= limited.count;
+    }
+    parser.finish()
+}
 
-    let mut parsed = match kind {
-        FeedKind::Hashes { algo } => ParsedFeed::Hashes { algo: *algo, items: Vec::new() },
-        FeedKind::NetIndicators { category } => ParsedFeed::Net { category: *category, items: Vec::new() },
-        FeedKind::YaraRules => return Err(ValidationError::Unsupported("YARA")),
-    };
+pub(crate) struct CountingReader<R> {
+    pub inner: R,
+    pub count: u64,
+}
 
-    for line in reader.lines() {
-        let line = line?;
-        let Some(value) = extract(format, &line) else { continue };
-        match &mut parsed {
-            ParsedFeed::Hashes { algo, items } => {
-                let bytes = match algo {
-                    HashAlgo::Sha256 => value.parse::<Sha256>().map(|h| h.0.to_vec()),
-                    HashAlgo::Md5 => value.parse::<Md5>().map(|h| h.0.to_vec()),
-                };
-                match bytes {
-                    Ok(b) => {
-                        items.push(b);
-                        stats.accepted += 1;
-                    }
-                    Err(e) => reject(&mut stats, format!("{value:.80}: {e}")),
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count += n as u64;
+        Ok(n)
+    }
+}
+
+/// Построчный разбор: один экземпляр на фид, данные можно подавать частями
+/// (файлы внутри архива).
+struct FeedParser<'a> {
+    format: &'a FeedFormat,
+    parsed: ParsedFeed,
+    stats: ParseStats,
+}
+
+impl<'a> FeedParser<'a> {
+    fn new(kind: &FeedKind, format: &'a FeedFormat) -> Result<Self, ValidationError> {
+        if !is_text_format(format) {
+            return Err(ValidationError::Unsupported("архив"));
+        }
+        let parsed = match kind {
+            FeedKind::Hashes { algo } => ParsedFeed::Hashes { algo: *algo, items: Vec::new() },
+            FeedKind::NetIndicators { category } => ParsedFeed::Net { category: *category, items: Vec::new() },
+            FeedKind::YaraRules => return Err(ValidationError::Unsupported("YARA")),
+        };
+        Ok(Self { format, parsed, stats: ParseStats::default() })
+    }
+
+    fn reject(&mut self, msg: String) {
+        self.stats.rejected += 1;
+        if self.stats.sample_errors.len() < 5 {
+            self.stats.sample_errors.push(msg);
+        }
+    }
+
+    fn feed(&mut self, reader: impl BufRead) -> Result<(), ValidationError> {
+        for line in reader.lines() {
+            let line = line?;
+            let Some(value) = extract(self.format, &line) else { continue };
+            let result = match &mut self.parsed {
+                ParsedFeed::Hashes { algo, items } => {
+                    let bytes = match algo {
+                        HashAlgo::Sha256 => value.parse::<Sha256>().map(|h| h.0.to_vec()),
+                        HashAlgo::Md5 => value.parse::<Md5>().map(|h| h.0.to_vec()),
+                    };
+                    bytes.map(|b| items.push(b)).map_err(|e| format!("{value:.80}: {e}"))
                 }
+                ParsedFeed::Net { items, .. } => NetIndicator::parse(value).map(|ind| items.push(ind)),
+            };
+            match result {
+                Ok(()) => self.stats.accepted += 1,
+                Err(e) => self.reject(e),
             }
-            ParsedFeed::Net { items, .. } => match NetIndicator::parse(value) {
-                Ok(ind) => {
-                    items.push(ind);
-                    stats.accepted += 1;
-                }
-                Err(e) => reject(&mut stats, e),
-            },
         }
+        Ok(())
     }
 
-    let total = stats.accepted + stats.rejected;
-    if stats.accepted == 0 {
-        return Err(ValidationError::Empty);
-    }
-    if total >= MIN_LINES_FOR_RATIO && (stats.rejected as f64 / total as f64) > MAX_REJECT_RATIO {
-        return Err(ValidationError::TooManyRejected {
-            rejected: stats.rejected,
-            total,
-            samples: stats.sample_errors.clone(),
-        });
-    }
-    // Дубликаты внутри одного фида — норма (ThreatFox: один IP на разных портах).
-    match &mut parsed {
-        ParsedFeed::Hashes { items, .. } => {
-            items.sort_unstable();
-            items.dedup();
+    fn finish(self) -> Result<(ParsedFeed, ParseStats), ValidationError> {
+        let Self { mut parsed, stats, .. } = self;
+        let total = stats.accepted + stats.rejected;
+        if stats.accepted == 0 {
+            return Err(ValidationError::Empty);
         }
-        ParsedFeed::Net { items, .. } => {
-            let mut seen = std::collections::HashSet::new();
-            items.retain(|i| seen.insert(i.clone()));
+        if total >= MIN_LINES_FOR_RATIO && (stats.rejected as f64 / total as f64) > MAX_REJECT_RATIO {
+            return Err(ValidationError::TooManyRejected {
+                rejected: stats.rejected,
+                total,
+                samples: stats.sample_errors.clone(),
+            });
         }
+        // Дубликаты внутри одного фида — норма (ThreatFox: один IP на разных портах).
+        match &mut parsed {
+            ParsedFeed::Hashes { items, .. } => {
+                items.sort_unstable();
+                items.dedup();
+            }
+            ParsedFeed::Net { items, .. } => {
+                let mut seen = std::collections::HashSet::new();
+                items.retain(|i| seen.insert(i.clone()));
+            }
+        }
+        Ok((parsed, stats))
     }
-    Ok((parsed, stats))
 }
 
 #[cfg(test)]
@@ -318,6 +378,23 @@ mod tests {
         assert_eq!(stats.accepted, 2);
         let ParsedFeed::Hashes { items, .. } = parsed else { panic!() };
         assert_eq!(items.len(), 1, "дубликаты схлопнуты");
+    }
+
+    #[test]
+    fn zip_dump_is_parsed_and_bomb_rejected() {
+        use std::io::{Cursor, Write};
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file("full.csv", opts).unwrap();
+        w.write_all(format!("# header\n\"2026-12-01\",\"{SHA}\",\"x\"\n").as_bytes()).unwrap();
+        let zip = w.finish().unwrap().into_inner();
+        let csv = FeedFormat::Csv { column: 1, transform: ValueTransform::None, filter: None };
+        let kind = FeedKind::Hashes { algo: HashAlgo::Sha256 };
+
+        let (parsed, _) = parse_zip_feed(&kind, &csv, Cursor::new(zip.clone()), 1 << 20).unwrap();
+        let ParsedFeed::Hashes { items, .. } = parsed else { panic!() };
+        assert_eq!(items.len(), 1);
+        assert!(matches!(parse_zip_feed(&kind, &csv, Cursor::new(zip), 16), Err(ValidationError::UnpackedTooLarge(16))));
     }
 
     #[test]

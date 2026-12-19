@@ -3,7 +3,7 @@ name = "heimdall-daemon"
 description = "Привилегированная служба Heimdall (SYSTEM): мониторинг, сканер, фиды, IPC"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.95"  # yara-x 1.25
 license.workspace = true
 publish.workspace = true
 
@@ -32,6 +32,9 @@ uuid.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
 goblin.workspace = true
+md-5.workspace = true
+yara-x.workspace = true
+zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-service.workspace = true

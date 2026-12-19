@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use arc_swap::ArcSwap;
-use heimdall_core::config::{DaemonConfig, FeedAuth, FeedKind, FeedSchedule, FeedSource, UpdateMode};
+use heimdall_core::config::{DaemonConfig, FeedAuth, FeedFormat, FeedKind, FeedSchedule, FeedSource, UpdateMode};
 use heimdall_core::Timestamp;
 use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use reqwest::StatusCode;
@@ -85,7 +85,12 @@ pub struct FeedUpdater {
     config: Arc<ArcSwap<DaemonConfig>>,
     secrets: Secrets,
     tmp_dir: PathBuf,
+    /// Скомпилированные наборы YARA (`<source_id>.yarc`).
+    yara_dir: PathBuf,
 }
+
+/// Во сколько раз распакованный архив может превышать лимит скачивания.
+const UNPACK_RATIO: u64 = 8;
 
 impl FeedUpdater {
     pub fn new(
@@ -94,6 +99,7 @@ impl FeedUpdater {
         config: Arc<ArcSwap<DaemonConfig>>,
         secrets: Secrets,
         tmp_dir: PathBuf,
+        yara_dir: PathBuf,
     ) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent(concat!("Heimdall/", env!("CARGO_PKG_VERSION")))
@@ -102,7 +108,7 @@ impl FeedUpdater {
             .https_only(true)
             .build()
             .context("HTTP-клиент")?;
-        Ok(Self { http, storage, intel, config, secrets, tmp_dir })
+        Ok(Self { http, storage, intel, config, secrets, tmp_dir, yara_dir })
     }
 
     /// Главный цикл: тик расписания + ручные триггеры + остановка.
@@ -208,9 +214,6 @@ impl FeedUpdater {
         state: &storage::FeedState,
         interval: Duration,
     ) -> Result<UpdateOutcome, FeedError> {
-        if !parse::is_text_format(&source.format) {
-            return Ok(UpdateOutcome::Skipped("архивы и YARA подключаются вместе со сканером (zip + yara-x)"));
-        }
         let key = match &source.auth {
             None => None,
             Some(_) => match self.secrets.get(secrets::feed_key(&source.id)).await? {
@@ -253,12 +256,21 @@ impl FeedUpdater {
         let _guard = TempFile(tmp.clone());
         download_to(resp, &tmp, source.max_bytes).await?;
 
+        if let FeedFormat::YaraZip { subdir } = &source.format {
+            let items = self.apply_yara(source, &tmp, subdir.clone(), etag, last_modified, interval).await?;
+            return Ok(UpdateOutcome::Updated { items });
+        }
+
         // Валидация — CPU-работа, уводим с рантайма.
         let (kind, format) = (source.kind.clone(), source.format.clone());
         let path = tmp.clone();
+        let unpacked_limit = source.max_bytes.saturating_mul(UNPACK_RATIO);
         let (parsed, stats) = tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(&path)?;
-            parse::parse_feed(&kind, &format, BufReader::new(file))
+            let file = BufReader::new(std::fs::File::open(&path)?);
+            match &format {
+                FeedFormat::Zip { inner } => parse::parse_zip_feed(&kind, inner, file, unpacked_limit),
+                _ => parse::parse_feed(&kind, &format, file),
+            }
         })
         .await
         .map_err(|e| anyhow::anyhow!("валидация прервана: {e}"))??;
@@ -268,6 +280,58 @@ impl FeedUpdater {
 
         let items = self.apply(source, parsed, etag, last_modified, interval).await?;
         Ok(UpdateOutcome::Updated { items })
+    }
+
+    /// Компилирует архив правил YARA и атомарно подменяет набор источника.
+    async fn apply_yara(
+        &self,
+        source: &FeedSource,
+        archive: &Path,
+        subdir: Option<String>,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        interval: Duration,
+    ) -> Result<u64, FeedError> {
+        let path = archive.to_path_buf();
+        let limit = source.max_bytes.saturating_mul(UNPACK_RATIO);
+        let started = std::time::Instant::now();
+        let (compiled, content_sha256) = tokio::task::spawn_blocking(move || -> Result<_, FeedError> {
+            let bytes = std::fs::read(&path).context("чтение архива")?;
+            let sha = heimdall_core::Sha256(<sha2::Sha256 as sha2::Digest>::digest(&bytes).into());
+            let compiled = crate::scanner::yara::compile_zip(std::io::Cursor::new(bytes), subdir.as_deref(), limit)?;
+            Ok((compiled, sha))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("компиляция прервана: {e}"))??;
+        tracing::info!(
+            source = %source.id,
+            rules = compiled.rule_count,
+            files = compiled.files_ok,
+            skipped_files = compiled.files_failed,
+            secs = started.elapsed().as_secs_f32(),
+            "набор YARA скомпилирован"
+        );
+        if !compiled.sample_errors.is_empty() {
+            tracing::debug!(source = %source.id, samples = ?compiled.sample_errors, "файлы YARA пропущены");
+        }
+
+        tokio::fs::create_dir_all(&self.yara_dir).await.context("каталог наборов YARA")?;
+        let target = self.yara_dir.join(format!("{}.yarc", source.id));
+        let part = self.yara_dir.join(format!("{}.yarc.part", source.id));
+        tokio::fs::write(&part, &compiled.serialized).await.context("запись набора YARA")?;
+        // Подмена одним rename: сканер не увидит наполовину записанный файл.
+        tokio::fs::rename(&part, &target).await.context("подмена набора YARA")?;
+
+        let now = Timestamp::now();
+        let row = storage::YaraRulesetRow {
+            source_id: source.id.clone(),
+            compiled_path: target.to_string_lossy().into_owned(),
+            rule_count: compiled.rule_count as u64,
+            skipped_files: compiled.files_failed as u64,
+            applied_at: now,
+        };
+        self.storage.apply_yara(row, content_sha256, etag, last_modified, now.saturating_add(interval)).await?;
+        Ok(compiled.rule_count as u64)
     }
 
     /// Атомарное применение распарсенного фида (используется и офлайн-импортом).

@@ -474,6 +474,37 @@ pub struct DaemonConfig {
     pub virustotal: VirusTotalConfig,
     pub ipc: IpcConfig,
     pub firewall: FirewallConfig,
+    pub scanner: ScannerConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScannerConfig {
+    /// Файлы крупнее не проверяются (пропускаются со счётчиком).
+    pub max_file_size_mib: u64,
+    /// Лимит времени YARA на один файл.
+    pub yara_timeout_secs: u64,
+    /// Адрес `clamd` для модуля ClamAV. Допускается только loopback: содержимое
+    /// файлов не должно уходить с машины.
+    pub clamd_address: Option<String>,
+    /// Расширения, которые смотрит быстрая проверка в папках пользователя.
+    pub quick_scan_extensions: Vec<String>,
+}
+
+impl Default for ScannerConfig {
+    fn default() -> Self {
+        Self {
+            max_file_size_mib: 256,
+            yara_timeout_secs: 10,
+            clamd_address: Some("127.0.0.1:3310".into()),
+            quick_scan_extensions: [
+                "exe", "dll", "scr", "com", "sys", "cpl", "msi", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf",
+                "hta", "bat", "cmd", "lnk", "jar", "iso", "img", "zip", "rar", "7z", "docm", "xlsm", "pptm",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
 }
 
 impl Default for DaemonConfig {
@@ -487,6 +518,7 @@ impl Default for DaemonConfig {
             virustotal: VirusTotalConfig::default(),
             ipc: IpcConfig::default(),
             firewall: FirewallConfig::default(),
+            scanner: ScannerConfig::default(),
         }
     }
 }

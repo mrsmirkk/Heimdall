@@ -37,6 +37,16 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 # Анализ файлов
 sha2 = "0.11"
 goblin = { version = "0.10", default-features = false, features = ["std", "pe32", "pe64"] }
+md-5 = "0.11"
+# Чистый Rust, без libyara и C-тулчейна. Только модули, которые встречаются
+# в публичных наборах правил (без vt/crx/test-модулей).
+yara-x = { version = "1.25", default-features = false, features = [
+    "constant-folding", "exact-atoms", "fast-regexp",
+    "console-module", "cuckoo-module", "dotnet-module", "elf-module", "hash-module",
+    "lnk-module", "macho-module", "math-module", "pe-module", "string-module", "time-module",
+] }
+# Только распаковка deflate (архивы репозиториев YARA и полные выгрузки фидов).
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # UI
 gpui = "0.3"

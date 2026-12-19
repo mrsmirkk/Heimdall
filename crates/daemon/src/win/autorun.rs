@@ -125,7 +125,7 @@ impl Drop for Key {
 }
 
 fn utf16_bytes(b: &[u8]) -> String {
-    let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let w: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     from_wide(&w)
 }
 
@@ -306,7 +306,7 @@ fn ifeo(out: &mut Vec<AutorunEntry>, env: &Env) {
 }
 
 /// Профили пользователей: (SID, путь профиля).
-fn user_profiles() -> Vec<(String, String)> {
+pub(crate) fn user_profiles() -> Vec<(String, String)> {
     const LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
     let Some(root) = Key::open(HKEY_LOCAL_MACHINE, LIST) else { return Vec::new() };
     root.subkeys()

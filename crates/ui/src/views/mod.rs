@@ -7,6 +7,7 @@ mod autorun;
 mod network;
 mod overview;
 mod processes;
+mod scanner;
 mod settings;
 
 use gpui::{
@@ -39,6 +40,7 @@ pub struct MainView {
     pub process_sort: processes::Sort,
     pub network_tab: network::Tab,
     pub block_input: Entity<TextField>,
+    pub scan_path: Entity<TextField>,
     pub settings: settings::SettingsFields,
     _subscriptions: Vec<Subscription>,
 }
@@ -54,6 +56,7 @@ impl MainView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let process_filter = cx.new(|cx| TextField::new(cx, "Фильтр: имя, PID, путь, пользователь", false));
         let block_input = cx.new(|cx| TextField::new(cx, "IP или подсеть, напр. 203.0.113.7 или 198.51.100.0/24", false));
+        let scan_path = cx.new(|cx| TextField::new(cx, r"Путь к файлу или папке, напр. C:\Users\Имя\Downloads", false));
         let settings = settings::SettingsFields::new(&state, cx);
 
         let subs = vec![
@@ -82,6 +85,7 @@ impl MainView {
             process_sort: processes::Sort::Risk,
             network_tab: network::Tab::Connections,
             block_input,
+            scan_path,
             settings,
             _subscriptions: subs,
         };
@@ -166,7 +170,7 @@ impl MainView {
                 .bg(color.with_alpha(0.12))
                 .border_1()
                 .border_color(color.with_alpha(0.4))
-                .child(div().flex_1().text_sm().text_color(c.text_primary).child(notice.text.clone()))
+                .child(div().flex_1().min_w_0().text_sm().text_color(c.text_primary).child(notice.text.clone()))
                 .child(
                     widgets::button(c, "notice-close", "Скрыть", Tone::Neutral)
                         .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.dismiss_notice(cx)))),
@@ -260,13 +264,7 @@ impl Render for MainView {
                 Screen::Network => network::render(self, &c, state, cx),
                 Screen::Autorun => autorun::render(self, &c, state, cx),
                 Screen::Settings => settings::render(self, &c, state, cx),
-                Screen::Scanner => placeholder(
-                    &c,
-                    "Сканер по требованию",
-                    "Запуск проверки файлов и папок появится в следующем шаге. Уже сейчас служба \
-                     в фоне проверяет запущенные процессы: хеши по фидам, подпись, структуру PE \
-                     и признаки майнеров — результаты в разделе «Процессы».",
-                ),
+                Screen::Scanner => scanner::render(self, &c, state, cx),
                 Screen::Quarantine => placeholder(
                     &c,
                     "Карантин",

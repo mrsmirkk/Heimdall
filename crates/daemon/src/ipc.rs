@@ -32,11 +32,29 @@ pub struct ClientIdentity {
     /// Строковый SID пользователя (для проверки владельца процесса).
     pub sid: Option<String>,
     pub account: Option<String>,
+    /// Токен имперсонации: пути из запросов открываются от имени клиента.
+    /// `None` — клиент не опознан; такие запросы с путями отклоняются.
+    pub token: Option<Arc<ClientToken>>,
 }
 
 impl ClientIdentity {
     pub fn unverified() -> Self {
-        Self { pid: None, privilege: Privilege::ReadOnly, sid: None, account: None }
+        Self { pid: None, privilege: Privilege::ReadOnly, sid: None, account: None, token: None }
+    }
+}
+
+#[cfg(windows)]
+pub use crate::win::security::ClientToken;
+
+/// Вне Windows имперсонации нет: демон под Linux будет проверять доступ иначе.
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub struct ClientToken;
+
+#[cfg(not(windows))]
+impl ClientToken {
+    pub fn run_as<R>(&self, f: impl FnOnce() -> R) -> std::io::Result<R> {
+        Ok(f())
     }
 }
 
@@ -122,7 +140,7 @@ fn identify_client(raw: usize, allow_user: bool) -> ClientIdentity {
                 Privilege::ReadOnly
             };
             tracing::info!(pid = ?c.pid, account = ?c.account, ?privilege, "клиент IPC подключён");
-            ClientIdentity { pid: c.pid, privilege, sid: Some(c.sid), account: c.account }
+            ClientIdentity { pid: c.pid, privilege, sid: Some(c.sid), account: c.account, token: Some(Arc::new(c.token)) }
         }
         Err(e) => {
             tracing::warn!(error = %e, "не удалось определить клиента IPC — только чтение");
@@ -251,13 +269,14 @@ pub async fn dispatch(
 
         // ── Процессы и сеть ──
         ClientRequest::ListProcesses => Ok(ResponseBody::Processes(state.monitor.load().rows.clone())),
-        ClientRequest::GetProcessDetails { pid } => state
-            .monitor
-            .load()
-            .details
-            .get(&pid)
-            .map(|d| ResponseBody::ProcessDetails(Box::new(d.clone())))
-            .ok_or(IpcError::NotFound),
+        ClientRequest::GetProcessDetails { pid } => {
+            let mut details = state.monitor.load().details.get(&pid).cloned().ok_or(IpcError::NotFound)?;
+            // Последний отчёт сканера по образу процесса, если файл проверялся.
+            if let Some(sha) = details.info.sha256 {
+                details.scan = state.storage.scan_result(sha).await.map_err(internal)?;
+            }
+            Ok(ResponseBody::ProcessDetails(Box::new(details)))
+        }
         ClientRequest::ListConnections => Ok(ResponseBody::Connections(state.monitor.load().connections.clone())),
         ClientRequest::ProcessAction { pid, action } => process_action(state, client, pid, action).await,
 
@@ -296,6 +315,20 @@ pub async fn dispatch(
         ClientRequest::AcknowledgeAlert { id } => {
             if state.storage.acknowledge_alert(id).await.map_err(internal)? { Ok(ResponseBody::Ack) } else { Err(IpcError::NotFound) }
         }
+
+        // ── Сканер ──
+        ClientRequest::ScanFile { path } => {
+            tracing::info!(path = %path.display(), account = ?client.account, "проверка файла по запросу");
+            Ok(ResponseBody::ScanReport(Box::new(state.scanner.scan_file(client, path).await?)))
+        }
+        ClientRequest::StartScan { target } => {
+            Ok(ResponseBody::ScanJob(Some(Box::new(state.scanner.start(client, target).await?))))
+        }
+        ClientRequest::CancelScan => {
+            if state.scanner.cancel() { Ok(ResponseBody::Ack) } else { Err(IpcError::NotFound) }
+        }
+        ClientRequest::GetScanJob => Ok(ResponseBody::ScanJob(state.scanner.job().map(Box::new))),
+        ClientRequest::GetScannerInfo => Ok(ResponseBody::ScannerInfo(state.scanner.info().await)),
 
         // ── Автозагрузка ──
         ClientRequest::GetBaselineDiff => Ok(ResponseBody::Baseline((**state.baseline.load()).clone())),

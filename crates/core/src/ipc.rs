@@ -28,12 +28,13 @@ use crate::hash::Sha256;
 use crate::network::NetworkEvent;
 use crate::process::ProcessInfo;
 use crate::quarantine::QuarantineEntry;
-use crate::scan::MultiScanReport;
+use crate::scan::{MultiScanReport, ScanJobStatus, ScanTarget, ScannerModuleInfo};
 use crate::scoring::RiskAssessment;
 use crate::time::Timestamp;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\heimdall.ipc.v1";
-pub const PROTOCOL_VERSION: u16 = 1;
+/// 2 — сканер по запросу (шаг 4).
+pub const PROTOCOL_VERSION: u16 = 2;
 /// Верхняя граница кадра: защищает демон от выделения гигабайт памяти по
 /// злонамеренному заголовку.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
@@ -106,8 +107,15 @@ pub enum ClientRequest {
     ListAlerts { since: Option<Timestamp>, limit: u32 },
     AcknowledgeAlert { id: Uuid },
 
+    /// Проверить один файл и сразу вернуть отчёт.
     ScanFile { path: PathBuf },
-    QuickScan,
+    /// Запустить фоновую проверку; ход — событиями `ScanProgress`.
+    StartScan { target: ScanTarget },
+    CancelScan,
+    /// Текущая или последняя задача проверки.
+    GetScanJob,
+    /// Готовность модулей сканера.
+    GetScannerInfo,
 
     ListQuarantine,
     QuarantineFile { path: PathBuf, alert_id: Option<Uuid> },
@@ -152,12 +160,15 @@ impl ClientRequest {
             | ListAlerts { .. }
             | ListQuarantine
             | GetBaselineDiff
+            | GetScanJob
+            | GetScannerInfo
             | GetConfig => Privilege::ReadOnly,
 
             ProcessAction { .. }
             | AcknowledgeAlert { .. }
             | ScanFile { .. }
-            | QuickScan
+            | StartScan { .. }
+            | CancelScan
             | VtCheckHash { .. }
             | VtQueueHash { .. }
             | VtSubmitFile { .. }
@@ -273,6 +284,8 @@ pub enum ResponseBody {
     Connections(Vec<NetworkEvent>),
     Alerts(Vec<SecurityAlert>),
     ScanReport(Box<MultiScanReport>),
+    ScanJob(Option<Box<ScanJobStatus>>),
+    ScannerInfo(Vec<ScannerModuleInfo>),
     Quarantine(Vec<QuarantineEntry>),
     Baseline(Vec<BaselineDiff>),
     Vt(VtVerdict),
@@ -290,6 +303,9 @@ pub enum IpcError {
     PermissionDenied { required: Privilege },
     #[error("не найдено")]
     NotFound,
+    /// Учётной записи клиента запрещён доступ к файлу (проверяется от его имени).
+    #[error("нет доступа: {0}")]
+    AccessDenied(String),
     #[error("недоступно офлайн")]
     Offline,
     #[error("не реализовано")]
@@ -312,7 +328,8 @@ pub enum DaemonEvent {
     },
     FeedUpdated(FeedStatus),
     BaselineChanged(Box<BaselineDiff>),
-    ScanProgress { scanned: u64, total: Option<u64> },
+    /// Ход проверки (не чаще нескольких раз в секунду) и её завершение.
+    ScanProgress(Box<ScanJobStatus>),
     Resources(DaemonResourceUsage),
 }
 

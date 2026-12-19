@@ -21,6 +21,8 @@ pub struct DataPaths {
     pub database: PathBuf,
     pub feeds_dir: PathBuf,
     pub feeds_tmp: PathBuf,
+    /// Скомпилированные наборы YARA.
+    pub yara_dir: PathBuf,
     pub quarantine_dir: PathBuf,
     pub logs_dir: PathBuf,
 }
@@ -36,6 +38,7 @@ impl DataPaths {
             database: root.join("heimdall.db"),
             feeds_dir: root.join("feeds"),
             feeds_tmp: root.join("feeds").join("tmp"),
+            yara_dir: root.join("feeds").join("yara"),
             quarantine_dir: root.join("quarantine"),
             logs_dir: root.join("logs"),
             root,
@@ -50,7 +53,7 @@ impl DataPaths {
             }
             crate::win::security::secure_directory(&self.root, crate::win::security::DATA_DIR_SDDL)?;
         }
-        for dir in [&self.root, &self.feeds_dir, &self.feeds_tmp, &self.quarantine_dir, &self.logs_dir] {
+        for dir in [&self.root, &self.feeds_dir, &self.feeds_tmp, &self.yara_dir, &self.quarantine_dir, &self.logs_dir] {
             std::fs::create_dir_all(dir)?;
         }
         Ok(())
