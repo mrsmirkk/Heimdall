@@ -1061,7 +1061,8 @@ struct AppGlobal(#[allow(dead_code)] gpui::Entity<AppState>);
 
 impl gpui::Global for AppGlobal {}
 
-pub fn run(ui_config: UiConfig, themes: ThemeRegistry) {
+/// `start_in_tray` — запуск при входе в Windows: только значок в трее, окно по клику.
+pub fn run(ui_config: UiConfig, themes: ThemeRegistry, start_in_tray: bool) {
     // Выход решаем сами (`window_closed`): по умолчанию gpui на Windows завершает
     // приложение с закрытием последнего окна, и трей бы не работал.
     gpui_platform::application().with_assets(crate::icons::Assets).with_quit_mode(gpui::QuitMode::Explicit).run(move |cx: &mut App| {
@@ -1076,7 +1077,12 @@ pub fn run(ui_config: UiConfig, themes: ThemeRegistry) {
         });
         #[cfg(windows)]
         crate::single_instance::listen(state.downgrade(), cx);
-        state.update(cx, |s, cx| s.show_window(cx));
+        state.update(cx, |s, cx| {
+            // Без трея окно — единственный способ увидеть приложение.
+            if !(start_in_tray && s.has_tray()) {
+                s.show_window(cx);
+            }
+        });
     });
 }
 

@@ -1,6 +1,7 @@
 //! `heimdall` — интерфейс Heimdall (работает без прав администратора).
 //!
-//! Без аргументов открывает окно и значок в трее. Для диагностики тем:
+//! Без аргументов открывает окно и значок в трее; `--tray` — только значок (автозапуск).
+//! Установщик и удаление — тот же файл, см. модуль `setup`. Для диагностики тем:
 //!
 //! ```text
 //! heimdall --list-themes
@@ -15,6 +16,8 @@ mod config;
 mod format;
 mod icons;
 mod ipc_client;
+#[cfg(windows)]
+mod setup;
 #[cfg(all(feature = "sandbox", windows))]
 mod sandbox;
 #[cfg(windows)]
@@ -28,6 +31,8 @@ mod widgets;
 use theme::{Appearance, ThemeRegistry, BUILTIN_FAMILIES};
 
 fn main() {
+    #[cfg(windows)]
+    restrict_dll_search();
     let (cfg, cfg_error) = config::load();
     if let Some(e) = cfg_error {
         eprintln!("предупреждение: конфиг UI повреждён, используются значения по умолчанию ({e})");
@@ -41,7 +46,15 @@ fn main() {
         eprintln!("предупреждение темы: {w}");
     }
 
-    match std::env::args().nth(1).as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    match setup::route(&args) {
+        setup::Launch::App => {}
+        setup::Launch::Window(mode) => return setup::run_window(mode, cfg, registry),
+        setup::Launch::Exit(code) => std::process::exit(code),
+    }
+
+    match args.first().map(String::as_str) {
         Some("--list-themes") => {
             for f in &BUILTIN_FAMILIES {
                 let names: Vec<_> = f.variants().map(|v| format!("{} ({})", v.name, v.id)).collect();
@@ -72,17 +85,31 @@ fn main() {
                 println!("  {name:<14} {color}");
             }
         }
-        Some(other) => {
-            eprintln!("неизвестный аргумент: {other}\nиспользование: heimdall [--list-themes | --show-theme]");
+        Some(other) if other != "--tray" => {
+            eprintln!(
+                "неизвестный аргумент: {other}\nиспользование: heimdall [--tray | --uninstall | --list-themes | --show-theme]"
+            );
             std::process::exit(2);
         }
-        None => {
+        // Здесь остались только «без аргументов» и `--tray`.
+        start => {
             #[cfg(windows)]
             match single_instance::acquire() {
                 Some(instance) => single_instance::keep(instance),
                 None => return, // окно покажет уже запущенный экземпляр
             }
-            app::run(cfg, registry);
+            app::run(cfg, registry, start.is_some());
         }
     }
+}
+
+/// DLL, загружаемые во время работы, — только из System32. Тот же файл служит
+/// установщиком и запускается с правами администратора из «Загрузок»: без этого
+/// подложенная туда DLL загрузилась бы в повышенный процесс. Для статического
+/// импорта то же делает флаг компоновщика в `build.rs`.
+#[cfg(windows)]
+fn restrict_dll_search() {
+    use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    // SAFETY: только меняет порядок поиска DLL для процесса.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
 }

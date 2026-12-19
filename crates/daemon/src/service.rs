@@ -1,9 +1,7 @@
 //! Интеграция с Service Control Manager.
 //!
-//! Установка (шаг 2 — через инсталлятор/`heimdalld install`):
-//! `sc.exe create HeimdallDaemon binPath= "...\heimdalld.exe" start= auto obj= LocalSystem`
-//! + `sc.exe failure HeimdallDaemon reset= 86400 actions= restart/5000/restart/5000/restart/60000`
-//! + `sc.exe sidtype HeimdallDaemon unrestricted` (свой SID службы для DACL каталогов).
+//! Регистрирует службу установщик (`crates/ui/src/setup/worker.rs`): LocalSystem,
+//! автозапуск, перезапуск при сбое (5 с, 5 с, 60 с; сброс через сутки) и свой SID службы.
 
 use std::ffi::OsString;
 use std::time::Duration;

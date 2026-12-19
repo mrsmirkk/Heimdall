@@ -23,9 +23,9 @@ use crate::theme::{Rgba, ThemeColors};
 use crate::widgets::{self, Colors, TextField, Tone};
 
 #[cfg(target_os = "windows")]
-const UI_FONT: &str = "Segoe UI";
+pub const UI_FONT: &str = "Segoe UI";
 #[cfg(not(target_os = "windows"))]
-const UI_FONT: &str = "Inter";
+pub const UI_FONT: &str = "Inter";
 
 /// Действие, которое ждёт подтверждения пользователя.
 #[derive(Debug, Clone, PartialEq)]
