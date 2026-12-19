@@ -19,7 +19,9 @@ use heimdall_core::ipc::{
     ClientRequest, DaemonEvent, DaemonStatus, FirewallRuleInfo, IpcError, Privilege, ProcessAction, ProcessDetails,
     ProcessRow, ResponseBody, SecretString, VtVerdict,
 };
+use heimdall_core::inspect::FileInspection;
 use heimdall_core::quarantine::QuarantineEntry;
+use heimdall_core::report::FileReport;
 use heimdall_core::Sha256;
 use heimdall_core::network::NetworkEvent;
 use heimdall_core::scan::{MultiScanReport, ScanJobState, ScanJobStatus, ScanTarget, ScannerModuleInfo};
@@ -29,6 +31,23 @@ use uuid::Uuid;
 use crate::ipc_client::{ClientError, ClientEvent, IpcClient};
 use crate::theme::{Appearance, Theme, ThemeRegistry};
 use crate::views::MainView;
+
+#[cfg(all(feature = "sandbox", windows))]
+const SANDBOX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+fn sandbox_state() -> Option<Result<(), String>> {
+    #[cfg(all(feature = "sandbox", windows))]
+    {
+        use heimdall_core::sandbox::SandboxRunner;
+        use heimdall_core::sandbox::SandboxError;
+        Some(crate::sandbox::WindowsSandboxRunner::new().is_available().map_err(|e| match e {
+            SandboxError::Unavailable(reason) => reason,
+            other => other.to_string(),
+        }))
+    }
+    #[cfg(not(all(feature = "sandbox", windows)))]
+    None
+}
 
 fn file_name(path: &std::path::Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
@@ -119,6 +138,10 @@ pub struct AppState {
     /// Последняя проверка одного файла: путь и отчёт.
     pub file_report: Option<(PathBuf, MultiScanReport)>,
     pub quarantine: Vec<QuarantineEntry>,
+    /// Последний разбор файла инспектором.
+    pub inspection: Option<FileInspection>,
+    /// `None` — сборка без фичи `sandbox`; `Some(Err)` — песочница недоступна (причина).
+    pub sandbox: Option<Result<(), String>>,
     /// Ответы VirusTotal за сеанс (по хешу) и хеши, ждущие очереди.
     pub vt_results: HashMap<Sha256, VtVerdict>,
     pub vt_queued: HashSet<Sha256>,
@@ -187,6 +210,8 @@ impl AppState {
             scanner_info: Vec::new(),
             file_report: None,
             quarantine: Vec::new(),
+            inspection: None,
+            sandbox: sandbox_state(),
             vt_results: HashMap::new(),
             vt_queued: HashSet::new(),
             screen: Screen::Overview,
@@ -625,6 +650,93 @@ impl AppState {
     pub fn delete_quarantine(&mut self, id: Uuid, cx: &mut Context<Self>) {
         self.act(ClientRequest::DeleteQuarantine { id }, "Файл удалён навсегда".into(), cx, |s, cx| s.fetch_quarantine(cx));
     }
+
+    // ───────────── Инспектор, отчёт, песочница ─────────────
+
+    /// Разбирает файл и показывает результат на экране «Сканер».
+    pub fn inspect_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.request(ClientRequest::InspectFile { path }, cx, |s, result, _| match result {
+            Ok(ResponseBody::Inspection(i)) => {
+                s.inspection = Some(*i);
+                s.screen = Screen::Scanner;
+            }
+            Ok(_) => {}
+            Err(e) => s.set_notice(describe_error(&e), true),
+        });
+    }
+
+    /// Отчёт по проинспектированному файлу из всего, что о нём известно за сеанс.
+    pub fn build_report(&self) -> Option<FileReport> {
+        let i = self.inspection.as_ref()?;
+        let mut r = FileReport::new(i.path.clone(), i.sha256, format!("Heimdall {}", env!("CARGO_PKG_VERSION")), Timestamp::now());
+        r.inspection = Some(i.clone());
+        let same = |p: &std::path::Path| p == i.path.as_path();
+        r.scan = self
+            .file_report
+            .iter()
+            .filter(|(p, rep)| same(p) && rep.sha256 == i.sha256)
+            .map(|(_, rep)| rep.clone())
+            .chain(self.scan_job.iter().flat_map(|j| &j.findings).filter(|f| f.report.sha256 == i.sha256).map(|f| f.report.clone()))
+            .chain(self.details.iter().filter_map(|d| d.scan.clone()).filter(|rep| rep.sha256 == i.sha256))
+            .next();
+        r.virustotal = self
+            .vt_results
+            .get(&i.sha256)
+            .cloned()
+            .or_else(|| self.details.as_ref().and_then(|d| d.vt.clone()).filter(|v| v.sha256 == i.sha256));
+        if let Some(d) = self.details.as_ref().filter(|d| d.info.sha256 == Some(i.sha256)) {
+            r.process = Some(d.info.clone());
+            r.risk = Some(d.assessment.clone());
+        }
+        Some(r)
+    }
+
+    /// Сохраняет отчёт туда, куда укажет пользователь (файл пишет UI от его имени).
+    pub fn export_report(&mut self, html: bool, cx: &mut Context<Self>) {
+        let Some(report) = self.build_report() else { return };
+        let ext = if html { "html" } else { "json" };
+        let name = report.suggested_name(ext);
+        let dir = std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Documents")).unwrap_or_default();
+        let rx = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else { return };
+            let text = if html { Ok(report.to_html()) } else { report.to_json().map_err(|e| e.to_string()) };
+            let result = text.and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string()));
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok(()) => s.set_notice(format!("Отчёт сохранён: {}", path.display()), false),
+                    Err(e) => s.set_notice(format!("Не удалось сохранить отчёт: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Запуск в Песочнице Windows от имени пользователя (только сборка с фичей `sandbox`).
+    #[cfg(all(feature = "sandbox", windows))]
+    pub fn run_in_sandbox(&mut self, path: PathBuf, sha256: Sha256, cx: &mut Context<Self>) {
+        use heimdall_core::sandbox::{SandboxNetwork, SandboxRequest, SandboxRunner};
+        let name = file_name(&path);
+        self.set_notice(format!("«{name}» запускается в песочнице…"), false);
+        cx.notify();
+        let req = SandboxRequest { sample: path, sha256, network: SandboxNetwork::Disabled, timeout: SANDBOX_TIMEOUT };
+        let task = cx.background_executor().spawn(async move { crate::sandbox::WindowsSandboxRunner::new().run(&req) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok(r) => s.set_notice(format!("Песочница: {}", r.observations.last().cloned().unwrap_or_default()), false),
+                    Err(e) => s.set_notice(format!("Песочница: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(not(all(feature = "sandbox", windows)))]
+    pub fn run_in_sandbox(&mut self, _path: PathBuf, _sha256: Sha256, _cx: &mut Context<Self>) {}
 
     // ───────────── VirusTotal ─────────────
 

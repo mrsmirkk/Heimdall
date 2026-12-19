@@ -14,6 +14,8 @@ mod app;
 mod config;
 mod format;
 mod ipc_client;
+#[cfg(all(feature = "sandbox", windows))]
+mod sandbox;
 #[cfg(windows)]
 mod single_instance;
 mod theme;

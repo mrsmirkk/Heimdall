@@ -25,6 +25,18 @@ pub enum ScanModule {
     FuzzyHash,
 }
 
+impl ScanModule {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::HashDatabase => "Хеш-база",
+            Self::Yara => "YARA",
+            Self::StaticPe => "Эвристика PE",
+            Self::ClamAv => "ClamAV",
+            Self::FuzzyHash => "Нечёткие хеши",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ModuleVerdict {
     Clean,

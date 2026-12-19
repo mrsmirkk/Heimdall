@@ -236,6 +236,12 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, cx:
                 this.state.update(cx, |s, cx| s.scan_file(path, cx))
             }))
         }))
+        .children(exe.clone().map(|path| {
+            widgets::button(c, "act-inspect", "Инспектор", Tone::Neutral).on_click(cx.listener(move |this, _, _, cx| {
+                let path = path.clone();
+                this.state.update(cx, |s, cx| s.inspect_file(path, cx))
+            }))
+        }))
         .children(sha.filter(|_| state.vt_enabled()).map(|sha| {
             widgets::button(c, "act-vt", "VirusTotal", Tone::Neutral)
                 .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.vt_check(sha, cx))))

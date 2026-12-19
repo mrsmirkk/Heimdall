@@ -324,6 +324,9 @@ pub async fn dispatch(
             tracing::info!(path = %path.display(), account = ?client.account, "проверка файла по запросу");
             Ok(ResponseBody::ScanReport(Box::new(state.scanner.scan_file(client, path).await?)))
         }
+        ClientRequest::InspectFile { path } => {
+            Ok(ResponseBody::Inspection(Box::new(state.scanner.inspect(client, path).await?)))
+        }
         ClientRequest::StartScan { target } => {
             Ok(ResponseBody::ScanJob(Some(Box::new(state.scanner.start(client, target).await?))))
         }

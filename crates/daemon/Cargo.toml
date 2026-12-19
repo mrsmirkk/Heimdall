@@ -11,11 +11,6 @@ publish.workspace = true
 name = "heimdalld"
 path = "src/main.rs"
 
-[features]
-default = []
-# Этап 3: запуск образцов в Windows Sandbox (.wsb)
-sandbox = []
-
 [dependencies]
 heimdall-core.workspace = true
 serde.workspace = true

@@ -12,6 +12,11 @@ publish.workspace = true
 name = "heimdall"
 path = "src/main.rs"
 
+[features]
+default = []
+# Запуск образца в Песочнице Windows (.wsb) от имени пользователя.
+sandbox = ["dep:sha2"]
+
 [dependencies]
 heimdall-core.workspace = true
 serde.workspace = true
@@ -22,6 +27,7 @@ gpui.workspace = true
 gpui_platform.workspace = true
 futures.workspace = true
 uuid.workspace = true
+sha2 = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

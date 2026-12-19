@@ -13,6 +13,7 @@
 //! Проверка идёт в одном потоке с фоновым приоритетом (CPU и диск), чтобы не мешать работе.
 
 pub mod clamd;
+pub mod inspect;
 pub mod pe;
 pub mod yara;
 
@@ -31,7 +32,8 @@ use heimdall_core::scan::{
     ScanJobStatus, ScanModule, ScanTarget, ScannerModuleInfo, MAX_FINDINGS,
 };
 use heimdall_core::scoring::normalize_path;
-use heimdall_core::{BaselineDiff, Md5, Sha256, Timestamp};
+use heimdall_core::inspect::FileInspection;
+use heimdall_core::{BaselineDiff, Md5, SignatureStatus, Sha256, Timestamp};
 use sha2::Digest;
 use tokio::sync::{broadcast, mpsc};
 
@@ -432,6 +434,34 @@ impl ScanService {
         Ok(report)
     }
 
+    /// Структура файла для инспектора: читается от имени клиента, как и при проверке.
+    pub async fn inspect(&self, client: &ClientIdentity, path: PathBuf) -> Result<FileInspection, IpcError> {
+        let token = client.token.clone().ok_or(IpcError::PermissionDenied { required: heimdall_core::ipc::Privilege::User })?;
+        check_path(&path)?;
+        let max = self.config.load().scanner.max_file_size_mib * 1024 * 1024;
+        tokio::task::spawn_blocking(move || {
+            let data = read_as(&token, &path, max)?;
+            // WinVerifyTrust открывает файл сам — тоже от имени клиента.
+            let signature = token.run_as(|| signature_of(&path)).unwrap_or(SignatureStatus::Unknown);
+            let (pe, not_pe) = match inspect::inspect(&data) {
+                Ok(r) => (Some(r), None),
+                Err(e) => (None, Some(e)),
+            };
+            Ok(FileInspection {
+                sha256: Sha256(sha2::Sha256::digest(&data).into()),
+                size: data.len() as u64,
+                entropy: shannon_entropy(&data),
+                signature,
+                pe,
+                not_pe,
+                inspected_at: Timestamp::now(),
+                path,
+            })
+        })
+        .await
+        .map_err(|e| IpcError::Internal(e.to_string()))?
+    }
+
     /// Сохраняет отчёт и при срабатывании поднимает тревогу.
     async fn record(&self, path: &Path, report: &MultiScanReport, generation: i64) {
         let r = report.clone();
@@ -529,6 +559,16 @@ fn user_profiles(only: Option<&str>) -> Vec<PathBuf> {
 #[cfg(not(windows))]
 fn user_profiles(_: Option<&str>) -> Vec<PathBuf> {
     Vec::new()
+}
+
+#[cfg(windows)]
+fn signature_of(path: &Path) -> SignatureStatus {
+    crate::win::signature::verify(path)
+}
+
+#[cfg(not(windows))]
+fn signature_of(_: &Path) -> SignatureStatus {
+    SignatureStatus::Unknown
 }
 
 pub(crate) fn check_path(path: &Path) -> Result<(), IpcError> {

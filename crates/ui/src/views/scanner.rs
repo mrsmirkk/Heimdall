@@ -13,13 +13,7 @@ use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
 
 pub fn module_title(m: ScanModule) -> &'static str {
-    match m {
-        ScanModule::HashDatabase => "Хеш-база",
-        ScanModule::Yara => "YARA",
-        ScanModule::StaticPe => "Эвристика PE",
-        ScanModule::ClamAv => "ClamAV",
-        ScanModule::FuzzyHash => "Нечёткие хеши",
-    }
+    m.title()
 }
 
 /// Тон бейджа «N / M»: что-то сработало — опасно, ничего — чисто.
@@ -124,6 +118,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .overflow_y_scroll()
         .child(actions)
         .children(state.scan_job.as_ref().map(|job| job_card(c, state, job, cx)))
+        .children(state.inspection.as_ref().map(|i| super::inspector::card(c, state, i, cx)))
         .children(state.file_report.as_ref().map(|(path, report)| {
             widgets::card(c)
                 .child(widgets::heading(c, "Отчёт по файлу"))
@@ -211,15 +206,30 @@ fn report_view(
     let rows = report.results.iter().map(|r| module_row(c, r));
     let key = index.map_or("file".into(), |i| i.to_string());
     let sha = report.sha256;
-    let mut actions = div().flex().flex_wrap().gap_2().child(
-        widgets::button(c, SharedString::from(format!("rq-{key}")), "В карантин…", Tone::Warn).on_click(cx.listener({
-            let path = path.to_path_buf();
-            move |this, _, _, cx| {
-                this.confirm = Some(Confirm::Quarantine { path: path.clone(), alert_id: None });
-                cx.notify();
-            }
-        })),
-    );
+    let mut actions = div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .child(
+            widgets::button(c, SharedString::from(format!("ri-{key}")), "Структура файла", Tone::Neutral).on_click(
+                cx.listener({
+                    let path = path.to_path_buf();
+                    move |this, _, _, cx| {
+                        let path = path.clone();
+                        this.state.update(cx, |s, cx| s.inspect_file(path, cx))
+                    }
+                }),
+            ),
+        )
+        .child(widgets::button(c, SharedString::from(format!("rq-{key}")), "В карантин…", Tone::Warn).on_click(
+            cx.listener({
+                let path = path.to_path_buf();
+                move |this, _, _, cx| {
+                    this.confirm = Some(Confirm::Quarantine { path: path.clone(), alert_id: None });
+                    cx.notify();
+                }
+            }),
+        ));
     if state.vt_enabled() {
         actions = actions
             .child(

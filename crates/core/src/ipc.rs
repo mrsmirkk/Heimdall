@@ -34,7 +34,7 @@ use crate::time::Timestamp;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\heimdall.ipc.v1";
 /// 2 — сканер по запросу (шаг 4).
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 /// Верхняя граница кадра: защищает демон от выделения гигабайт памяти по
 /// злонамеренному заголовку.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
@@ -116,6 +116,8 @@ pub enum ClientRequest {
     GetScanJob,
     /// Готовность модулей сканера.
     GetScannerInfo,
+    /// Структура файла (PE, подпись, энтропия) для инспектора и отчёта.
+    InspectFile { path: PathBuf },
 
     ListQuarantine,
     /// Переместить файл в карантин. Файл открывается от имени клиента с правом
@@ -171,6 +173,7 @@ impl ClientRequest {
             ProcessAction { .. }
             | AcknowledgeAlert { .. }
             | ScanFile { .. }
+            | InspectFile { .. }
             | StartScan { .. }
             | CancelScan
             | VtCheckHash { .. }
@@ -304,6 +307,7 @@ pub enum ResponseBody {
     ScanReport(Box<MultiScanReport>),
     ScanJob(Option<Box<ScanJobStatus>>),
     ScannerInfo(Vec<ScannerModuleInfo>),
+    Inspection(Box<crate::inspect::FileInspection>),
     Quarantine(Vec<QuarantineEntry>),
     Baseline(Vec<BaselineDiff>),
     Vt(VtVerdict),

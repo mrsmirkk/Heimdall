@@ -4,6 +4,7 @@
 //! (фильтры, поля ввода, подтверждения), которое не жалко потерять при закрытии окна.
 
 mod autorun;
+mod inspector;
 mod network;
 mod overview;
 mod processes;
@@ -34,6 +35,7 @@ pub enum Confirm {
     Restore { id: uuid::Uuid, path: std::path::PathBuf },
     DeleteQuarantine { id: uuid::Uuid, name: String },
     VtSubmit { path: std::path::PathBuf },
+    Sandbox { path: std::path::PathBuf, sha256: heimdall_core::Sha256 },
 }
 
 pub struct MainView {
@@ -227,6 +229,15 @@ impl MainView {
                 ),
                 "Отправить",
             ),
+            Confirm::Sandbox { path, .. } => (
+                format!(
+                    "Запустить {} в Песочнице Windows? Сеть, буфер обмена и устройства отключены, файл \
+                     смонтирован только для чтения; всё внутри исчезнет после закрытия окна. \
+                     Поведение не записывается автоматически — наблюдайте в окне песочницы.",
+                    path.display()
+                ),
+                "Запустить",
+            ),
         };
         Some(
             div()
@@ -262,6 +273,10 @@ impl MainView {
                             Confirm::DeleteQuarantine { id, .. } => {
                                 let id = *id;
                                 this.state.update(cx, |s, cx| s.delete_quarantine(id, cx))
+                            }
+                            Confirm::Sandbox { path, sha256 } => {
+                                let (path, sha256) = (path.clone(), *sha256);
+                                this.state.update(cx, |s, cx| s.run_in_sandbox(path, sha256, cx))
                             }
                             Confirm::VtSubmit { path } => {
                                 let path = path.clone();
