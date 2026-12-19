@@ -67,11 +67,17 @@ fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now
     let feed_error = state.status.as_ref().is_some_and(|st| st.feeds.iter().any(|f| f.last_error.is_some()));
     let (tone, ic, title, text): (Tone, Icon, &str, String) = match &state.status {
         None => (Tone::Neutral, Icon::Shield, "Получение состояния…", "Ждём ответа службы".into()),
+        Some(st) if !st.realtime.enabled => (
+            Tone::Danger,
+            Icon::ShieldOff,
+            "Защита на лету выключена",
+            "Запускаемые программы и новые файлы не проверяются автоматически".into(),
+        ),
         Some(st) if !st.protection_active => (
             Tone::Danger,
             Icon::ShieldOff,
-            "Защита выключена",
-            "Мониторинг процессов и сети остановлен — проверьте службу Heimdall".into(),
+            "Защита на лету не работает",
+            st.realtime.problems.first().cloned().unwrap_or_else(|| "Источники событий не запустились — проверьте службу Heimdall".into()),
         ),
         Some(_) if critical > 0 => (
             Tone::Danger,
@@ -95,17 +101,23 @@ fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now
             Tone::Safe,
             Icon::ShieldCheck,
             "Компьютер защищён",
-            "Мониторинг процессов и сети работает, новых угроз нет".into(),
+            "Защита на лету и мониторинг работают, новых угроз нет".into(),
         ),
     };
     let color = tone.color(c);
     let meta = state.status.as_ref().map(|st| {
+        let rt = if st.realtime.active() {
+            format!("Защита на лету: проверено файлов {} · ", format::count(st.realtime.files_scanned))
+        } else {
+            String::new()
+        };
         format!(
-            "Служба {} · работает {}",
+            "{rt}Служба {} · работает {}",
             st.daemon_version,
             now.duration_since(st.started_at).map(format::duration).unwrap_or_default()
         )
     });
+    let realtime_off = state.status.as_ref().is_some_and(|st| !st.realtime.enabled) && state.daemon_config.is_some();
     let scanning = state.scan_running();
 
     div()
@@ -143,13 +155,22 @@ fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now
                 .flex_col()
                 .flex_shrink_0()
                 .gap_2()
+                .when(realtime_off, |d| {
+                    d.child(widgets::button_icon(c, "hero-realtime", Icon::ShieldCheck, "Включить защиту", Tone::Accent).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.update_daemon_config("Защита на лету включена", cx, |d| d.realtime.enabled = true)
+                            })
+                        }),
+                    ))
+                })
                 .child(
                     widgets::button_icon(
                         c,
                         "hero-scan",
                         Icon::Scan,
                         if scanning { "Идёт проверка…" } else { "Быстрая проверка" },
-                        Tone::Accent,
+                        if realtime_off { Tone::Neutral } else { Tone::Accent },
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.update(cx, |s, cx| {
@@ -472,7 +493,18 @@ fn alert_row(c: &ThemeColors, a: &SecurityAlert, i: usize, now: Timestamp, cx: &
     }
 
     let mut actions = div().flex().gap_2();
-    if let Some(pid) = a.pid {
+    let frozen = a.actions.contains(&AlertAction::Resume) && !a.acknowledged;
+    if let (true, Some(pid)) = (frozen, a.pid) {
+        // Процесс заморожен защитой на лету: решение — за пользователем.
+        let name = a.process_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        actions = actions.child(
+            widgets::small_button_icon(c, SharedString::from(format!("alert-kill-{i}")), Icon::XCircle, "Завершить", Tone::Danger)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.confirm = Some(Confirm::Kill { pid, name: name.clone() });
+                    cx.notify();
+                })),
+        );
+    } else if let Some(pid) = a.pid {
         actions = actions.child(
             widgets::small_button_icon(c, SharedString::from(format!("alert-open-{i}")), Icon::Activity, "Процесс", Tone::Neutral)
                 .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.open_process(pid, cx)))),
@@ -498,6 +530,12 @@ fn alert_row(c: &ThemeColors, a: &SecurityAlert, i: usize, now: Timestamp, cx: &
                     cx.notify();
                 }),
             ),
+        );
+    }
+    if let (true, Some(pid)) = (frozen, a.pid) {
+        actions = actions.child(
+            widgets::small_button_icon(c, SharedString::from(format!("alert-resume-{i}")), Icon::Undo, "Возобновить", Tone::Neutral)
+                .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.process_action(pid, ProcessAction::Resume, cx)))),
         );
     }
     if !a.acknowledged {

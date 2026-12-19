@@ -17,6 +17,7 @@ mod ipc;
 mod monitor;
 mod paths;
 mod quarantine;
+mod realtime;
 mod scanner;
 mod secrets;
 #[cfg(windows)]

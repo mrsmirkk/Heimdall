@@ -39,6 +39,7 @@ pub struct DaemonState {
     pub scanner: Arc<ScanService>,
     pub quarantine: Arc<crate::quarantine::QuarantineService>,
     pub vt: Arc<crate::vt::VtService>,
+    pub realtime: Arc<ArcSwap<heimdall_core::ipc::RealtimeStatus>>,
     pub started_at: Timestamp,
     /// Предыдущий замер CPU демона: (время CPU в 100 нс, момент).
     pub self_cpu: Mutex<Option<(u64, Instant)>>,
@@ -79,6 +80,8 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Into::into)) {
         protected.push(dir);
     }
+    let realtime_status = Arc::new(ArcSwap::from_pointee(heimdall_core::ipc::RealtimeStatus::default()));
+    let realtime_excluded = protected.clone();
     let quarantine = Arc::new(crate::quarantine::QuarantineService::new(
         storage.clone(),
         paths.quarantine_dir.clone(),
@@ -112,14 +115,26 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
         scanner: Arc::clone(&scanner),
         quarantine,
         vt: Arc::clone(&vt),
+        realtime: Arc::clone(&realtime_status),
         started_at: Timestamp::now(),
         self_cpu: Mutex::new(None),
     });
 
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(bus.run(shutdown.clone()));
+    let scan_engine = scanner.engine();
     tasks.spawn(scanner.run(shutdown.clone()));
     tasks.spawn(vt.run(shutdown.clone()));
+    let realtime = crate::realtime::RealtimeService::new(crate::realtime::RealtimeDeps {
+        engine: scan_engine,
+        storage: storage.clone(),
+        config: Arc::clone(&config),
+        alerts: alert_tx.clone(),
+        allowlist: Arc::clone(&allowlist),
+        status: realtime_status,
+        excluded: realtime_excluded,
+    });
+    tasks.spawn(realtime.run(shutdown.clone()));
 
     let updater = FeedUpdater::new(storage.clone(), Arc::clone(&intel), Arc::clone(&config), secrets, paths.feeds_tmp.clone(), paths.yara_dir.clone())?;
     tasks.spawn(updater.run(feed_rx, shutdown.clone()));

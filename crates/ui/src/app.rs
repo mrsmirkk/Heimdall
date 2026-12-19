@@ -808,6 +808,22 @@ impl AppState {
         );
     }
 
+    /// Изменение настроек службы (с правами администратора).
+    pub fn update_daemon_config(
+        &mut self,
+        text: impl Into<String>,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut heimdall_core::config::DaemonConfig),
+    ) {
+        let Some(mut cfg) = self.daemon_config.clone() else { return };
+        change(&mut cfg);
+        self.act(ClientRequest::SetConfig(Box::new(cfg)), text.into(), cx, |s, cx| {
+            s.daemon_config = None;
+            s.in_flight.remove(&Fetch::Status);
+            s.refresh(cx);
+        });
+    }
+
     pub fn set_vt_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let Some(mut cfg) = self.daemon_config.clone() else { return };
         cfg.virustotal.enabled = enabled;

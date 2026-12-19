@@ -34,7 +34,7 @@ use crate::time::Timestamp;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\heimdall.ipc.v1";
 /// 2 — сканер по запросу (шаг 4).
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 /// Верхняя граница кадра: защищает демон от выделения гигабайт памяти по
 /// злонамеренному заголовку.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
@@ -232,6 +232,41 @@ pub struct DaemonStatus {
     pub baseline_changes: u32,
     pub quarantine_items: u32,
     pub vt: VtStatus,
+    pub realtime: RealtimeStatus,
+}
+
+/// Откуда защита на лету узнаёт о запуске программ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcessEventSource {
+    /// События ядра (ETW): сразу при запуске, короткоживущие процессы тоже.
+    Etw,
+    /// Опрос списка процессов: без прав на ETW (запуск службы не от SYSTEM).
+    Polling,
+}
+
+/// Состояние защиты на лету.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealtimeStatus {
+    /// Включена в настройках.
+    pub enabled: bool,
+    /// `None` — проверка запускаемых программ не работает.
+    pub process_events: Option<ProcessEventSource>,
+    /// Сколько папок сейчас под наблюдением.
+    pub watched_folders: u32,
+    /// Проверено файлов с запуска службы (без повторов из кеша).
+    pub files_scanned: u64,
+    /// Обнаружено угроз с запуска службы.
+    pub threats: u64,
+    pub last_detection: Option<Timestamp>,
+    /// Что не удалось запустить (для подсказки в интерфейсе).
+    pub problems: Vec<String>,
+}
+
+impl RealtimeStatus {
+    /// Работает хотя бы один из источников.
+    pub fn active(&self) -> bool {
+        self.enabled && (self.process_events.is_some() || self.watched_folders > 0)
+    }
 }
 
 /// Состояние интеграции с VirusTotal (без самого ключа).

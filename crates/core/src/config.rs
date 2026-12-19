@@ -475,6 +475,43 @@ pub struct DaemonConfig {
     pub ipc: IpcConfig,
     pub firewall: FirewallConfig,
     pub scanner: ScannerConfig,
+    pub realtime: RealtimeConfig,
+}
+
+/// Защита на лету: проверка запускаемых программ и новых файлов в папках пользователей.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RealtimeConfig {
+    pub enabled: bool,
+    /// Проверять образ каждого запущенного процесса.
+    pub scan_process_starts: bool,
+    /// Следить за папками из `watched_folders` в профилях пользователей.
+    pub watch_user_folders: bool,
+    /// Уверенное обнаружение (хеш-база, ClamAV или два модуля) замораживает процесс.
+    /// Заморозка обратима: решение — завершить, восстановить или убрать в карантин —
+    /// остаётся за пользователем.
+    pub freeze_on_detection: bool,
+    /// Папки относительно профиля пользователя; новые файлы в них проверяются сразу.
+    pub watched_folders: Vec<String>,
+}
+
+impl Default for RealtimeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            scan_process_starts: true,
+            watch_user_folders: true,
+            freeze_on_detection: true,
+            watched_folders: [
+                r"Downloads",
+                r"Desktop",
+                r"AppData\Local\Temp",
+                r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -519,6 +556,7 @@ impl Default for DaemonConfig {
             ipc: IpcConfig::default(),
             firewall: FirewallConfig::default(),
             scanner: ScannerConfig::default(),
+            realtime: RealtimeConfig::default(),
         }
     }
 }

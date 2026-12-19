@@ -39,6 +39,8 @@ pub enum AlertKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AlertAction {
     Freeze,
+    /// Возобновить замороженный процесс (ложная тревога).
+    Resume,
     Kill,
     Block,
     Allow,

@@ -258,7 +258,7 @@ pub async fn dispatch(
         ClientRequest::Subscribe => Ok(ResponseBody::Ack),
         ClientRequest::GetStatus => Ok(ResponseBody::Status(DaemonStatus {
             daemon_version: env!("CARGO_PKG_VERSION").into(),
-            protection_active: true,
+            protection_active: state.realtime.load().active(),
             started_at: state.started_at,
             resources: resource_usage(state),
             feeds: state.storage.feed_statuses().await.map_err(internal)?,
@@ -266,6 +266,7 @@ pub async fn dispatch(
             baseline_changes: state.baseline.load().len() as u32,
             quarantine_items: state.quarantine.active_count().await.map_err(internal)?,
             vt: state.vt.status().await.map_err(internal)?,
+            realtime: (**state.realtime.load()).clone(),
         })),
 
         // ── Процессы и сеть ──

@@ -7,6 +7,8 @@
 
 pub mod autorun;
 pub mod desktop;
+pub mod dirwatch;
+pub mod etw;
 pub mod net;
 pub mod process;
 pub mod security;

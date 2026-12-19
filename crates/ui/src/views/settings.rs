@@ -6,6 +6,8 @@
 
 use gpui::{div, prelude::*, px, AnyElement, Context, Entity, SharedString};
 use heimdall_core::alert::Severity;
+use heimdall_core::config::RealtimeConfig;
+use heimdall_core::ipc::ProcessEventSource;
 use heimdall_core::theme::{ThemeFamily, ThemeMode};
 
 use super::MainView;
@@ -55,11 +57,96 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .gap_3()
         .size_full()
         .overflow_y_scroll()
+        .child(realtime_card(c, state, cx))
         .child(theme_card(c, state, cx))
         .child(behaviour_card(c, state, cx))
         .child(feeds_card(view, c, state, cx))
         .child(vt_card(view, c, state, cx))
         .into_any_element()
+}
+
+fn realtime_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
+    let st = state.status.as_ref().map(|s| &s.realtime);
+    let mut card = widgets::card(c).child(widgets::card_header(
+        c,
+        Icon::ShieldCheck,
+        "Защита на лету",
+        Some("Проверка запускаемых программ и новых файлов".into()),
+    ));
+    if let Some(st) = st {
+        let (tone, text) = if !st.enabled {
+            (Tone::Danger, "Выключена: программы и новые файлы автоматически не проверяются".to_owned())
+        } else if !st.active() {
+            (Tone::Danger, "Включена, но не работает: источники событий не запустились".to_owned())
+        } else {
+            let source = match st.process_events {
+                Some(ProcessEventSource::Etw) => "запуск программ — события ядра",
+                Some(ProcessEventSource::Polling) => "запуск программ — опрос",
+                None => "запуск программ не отслеживается",
+            };
+            (
+                Tone::Safe,
+                format!(
+                    "Работает · {source} · папок под наблюдением: {} · проверено файлов: {} · угроз: {}",
+                    st.watched_folders,
+                    crate::format::count(st.files_scanned),
+                    st.threats
+                ),
+            )
+        };
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(widgets::dot(tone.color(c), 8.))
+                .child(div().text_sm().text_color(c.text_primary).child(text)),
+        );
+        for p in &st.problems {
+            card = card.child(div().text_xs().text_color(c.status_warn).child(p.clone()));
+        }
+    }
+    let Some(cfg) = state.daemon_config.as_ref().map(|d| d.realtime.clone()) else {
+        return card.child(widgets::muted(c, "Настройки загружаются…"));
+    };
+    let toggle = |id: &'static str, title: &'static str, hint: &'static str, on: bool, set: fn(&mut RealtimeConfig, bool)| {
+        widgets::switch_row(c, id, title, Some(hint.into()), on).on_click(cx.listener(move |this, _, _, cx| {
+            let text = if on { format!("{title}: выключено") } else { format!("{title}: включено") };
+            this.state.update(cx, |s, cx| s.update_daemon_config(text, cx, |d| set(&mut d.realtime, !on)))
+        }))
+    };
+    card = card.child(widgets::divider(c)).child(toggle(
+        "rt-enabled",
+        "Защита на лету",
+        "Главный выключатель",
+        cfg.enabled,
+        |r, v| r.enabled = v,
+    ));
+    if cfg.enabled {
+        card = card
+            .child(toggle(
+                "rt-processes",
+                "Проверять запускаемые программы",
+                "Каждая программа проверяется при запуске; повторный запуск берётся из кеша, пока не обновятся базы",
+                cfg.scan_process_starts,
+                |r, v| r.scan_process_starts = v,
+            ))
+            .child(toggle(
+                "rt-folders",
+                "Следить за папками пользователей",
+                "«Загрузки», «Рабочий стол», временные файлы и автозапуск: новый файл проверяется сразу после записи",
+                cfg.watch_user_folders,
+                |r, v| r.watch_user_folders = v,
+            ))
+            .child(toggle(
+                "rt-freeze",
+                "Замораживать процесс при уверенном обнаружении",
+                "Хеш-база, ClamAV или два модуля сразу. Заморозка обратима: завершить, убрать в карантин или возобновить решаете вы",
+                cfg.freeze_on_detection,
+                |r, v| r.freeze_on_detection = v,
+            ));
+    }
+    card.child(widgets::muted(c, "Изменение настроек — с правами администратора."))
 }
 
 fn theme_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {

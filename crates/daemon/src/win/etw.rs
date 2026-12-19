@@ -1,0 +1,276 @@
+//! Запуск процессов через ETW: провайдер `Microsoft-Windows-Kernel-Process`,
+//! событие `ProcessStart`. Событие приходит сразу при создании процесса — в том
+//! числе для тех, что живут доли секунды и между опросами списка не видны.
+//!
+//! Нужны права администратора (служба работает от SYSTEM). Без них [`ProcessTrace::start`]
+//! вернёт ошибку, и защита на лету перейдёт на опрос списка процессов.
+
+use std::ffi::c_void;
+use std::io;
+use std::path::PathBuf;
+use std::thread::JoinHandle;
+
+use tokio::sync::mpsc::UnboundedSender;
+use windows_sys::core::GUID;
+use windows_sys::Win32::System::Diagnostics::Etw::{
+    CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace as EtwProcessTrace, StartTraceW,
+    CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
+    EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE,
+    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
+};
+
+use super::{code_error, last_error, wide};
+
+/// Microsoft-Windows-Kernel-Process.
+const PROVIDER: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
+/// `WINEVENT_KEYWORD_PROCESS`: только события процессов, без потоков и образов.
+const KEYWORD_PROCESS: u64 = 0x10;
+const EVENT_PROCESS_START: u16 = 1;
+const SESSION: &str = "Heimdall-ProcessStart";
+/// Место под имя сессии, которое ETW дописывает за структурой свойств.
+const NAME_SPACE: usize = 1024;
+
+/// Новый процесс: PID и путь к образу в виде `\Device\HarddiskVolumeN\…`, если он есть в событии.
+#[derive(Debug, Clone)]
+pub struct ProcessStart {
+    pub pid: u32,
+    pub device_path: Option<String>,
+}
+
+struct Context {
+    tx: UnboundedSender<ProcessStart>,
+}
+
+/// Работающая сессия; при удалении сессия останавливается, поток чтения завершается.
+pub struct ProcessTrace {
+    control: CONTROLTRACE_HANDLE,
+    trace: PROCESSTRACE_HANDLE,
+    thread: Option<JoinHandle<()>>,
+    context: *mut Context,
+}
+
+// SAFETY: `context` читается только потоком ETW и освобождается после его завершения.
+unsafe impl Send for ProcessTrace {}
+
+/// Буфер свойств сессии (выровнен под структуру).
+fn properties() -> Vec<u64> {
+    let base = size_of::<EVENT_TRACE_PROPERTIES>();
+    let mut buf = vec![0u64; (base + NAME_SPACE).div_ceil(8)];
+    let p = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
+    // SAFETY: буфер больше структуры и выровнен по 8.
+    unsafe {
+        (*p).Wnode.BufferSize = (buf.len() * 8) as u32;
+        (*p).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        (*p).Wnode.ClientContext = 1; // QPC
+        (*p).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        (*p).FlushTimer = 1; // секунда: событие не ждёт заполнения буфера
+        (*p).LoggerNameOffset = base as u32;
+    }
+    buf
+}
+
+fn stop_session(control: CONTROLTRACE_HANDLE, name: Option<&[u16]>) {
+    let mut props = properties();
+    // SAFETY: буфер свойств корректного размера; имя — NUL-терминированное, если передано.
+    unsafe {
+        ControlTraceW(
+            control,
+            name.map_or(std::ptr::null(), <[u16]>::as_ptr),
+            props.as_mut_ptr().cast(),
+            EVENT_TRACE_CONTROL_STOP,
+        );
+    }
+}
+
+impl ProcessTrace {
+    pub fn start(tx: UnboundedSender<ProcessStart>) -> io::Result<Self> {
+        let name = wide(SESSION);
+        // Сессия могла остаться после аварийного завершения службы.
+        stop_session(CONTROLTRACE_HANDLE { Value: 0 }, Some(&name));
+
+        let mut props = properties();
+        let mut control = CONTROLTRACE_HANDLE { Value: 0 };
+        // SAFETY: выходной хэндл, имя и буфер свойств валидны на время вызова.
+        let rc = unsafe { StartTraceW(&mut control, name.as_ptr(), props.as_mut_ptr().cast()) };
+        if rc != 0 {
+            return Err(code_error(rc));
+        }
+        // SAFETY: хэндл сессии только что получен; GUID — статическая константа.
+        let rc = unsafe {
+            EnableTraceEx2(
+                control,
+                &PROVIDER,
+                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                TRACE_LEVEL_INFORMATION as u8,
+                KEYWORD_PROCESS,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 {
+            stop_session(control, None);
+            return Err(code_error(rc));
+        }
+
+        let context = Box::into_raw(Box::new(Context { tx }));
+        let mut logfile = EVENT_TRACE_LOGFILEW {
+            LoggerName: name.as_ptr().cast_mut(),
+            Context: context.cast::<c_void>(),
+            ..Default::default()
+        };
+        logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        logfile.Anonymous2.EventRecordCallback = Some(on_event);
+        // SAFETY: структура заполнена; имя живёт до возврата из OpenTraceW (ETW его копирует).
+        let trace = unsafe { OpenTraceW(&mut logfile) };
+        if trace.Value == u64::MAX || trace.Value == u32::MAX as u64 {
+            let e = last_error();
+            stop_session(control, None);
+            // SAFETY: поток ETW не запускался — контекст больше никто не держит.
+            drop(unsafe { Box::from_raw(context) });
+            return Err(e);
+        }
+
+        let raw = trace.Value;
+        let thread = std::thread::Builder::new().name("etw-process".into()).spawn(move || {
+            let h = PROCESSTRACE_HANDLE { Value: raw };
+            // SAFETY: блокирует до остановки сессии или CloseTrace.
+            let rc = unsafe { EtwProcessTrace(&h, 1, std::ptr::null(), std::ptr::null()) };
+            if rc != 0 {
+                tracing::debug!(code = rc, "ProcessTrace завершился");
+            }
+        });
+        let thread = match thread {
+            Ok(t) => t,
+            Err(e) => {
+                // SAFETY: хэндл открыт выше; поток не запустился.
+                unsafe { CloseTrace(trace) };
+                stop_session(control, None);
+                // SAFETY: см. выше.
+                drop(unsafe { Box::from_raw(context) });
+                return Err(e);
+            }
+        };
+        Ok(Self { control, trace, thread: Some(thread), context })
+    }
+}
+
+impl Drop for ProcessTrace {
+    fn drop(&mut self) {
+        stop_session(self.control, None);
+        // SAFETY: хэндл открыт в `start` и закрывается один раз.
+        unsafe { CloseTrace(self.trace) };
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        // SAFETY: поток ETW завершён — колбэк больше не вызывается.
+        drop(unsafe { Box::from_raw(self.context) });
+    }
+}
+
+unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
+    // SAFETY: ETW передаёт валидную запись на время вызова.
+    let rec = unsafe { &*record };
+    let h = &rec.EventHeader;
+    let provider = h.ProviderId;
+    if !same_guid(&provider, &PROVIDER) || h.EventDescriptor.Id != EVENT_PROCESS_START {
+        return;
+    }
+    if rec.UserContext.is_null() || rec.UserData.is_null() || rec.UserDataLength < 4 {
+        return;
+    }
+    // SAFETY: UserData длиной UserDataLength принадлежит записи.
+    let data = unsafe { std::slice::from_raw_parts(rec.UserData.cast::<u8>(), rec.UserDataLength as usize) };
+    let pid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    // SAFETY: контекст — `Context`, живущий дольше потока ETW.
+    let ctx = unsafe { &*rec.UserContext.cast::<Context>() };
+    let _ = ctx.tx.send(ProcessStart { pid, device_path: image_name(data) });
+}
+
+fn same_guid(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+/// `ImageName` из полезной нагрузки `ProcessStart`. Набор полей перед ним зависит
+/// от версии события (`Flags` появилось не сразу), поэтому пробуем оба смещения
+/// и принимаем строку, похожую на путь устройства.
+fn image_name(data: &[u8]) -> Option<String> {
+    // ProcessID(4) CreateTime(8) ParentProcessID(4) SessionID(4) [Flags(4)] ImageName
+    for offset in [24usize, 20] {
+        let Some(tail) = data.get(offset..) else { continue };
+        let units: Vec<u16> = tail.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).take_while(|&c| c != 0).collect();
+        let s = String::from_utf16_lossy(&units);
+        if s.starts_with(r"\Device\") || s.starts_with(r"\??\") || s.get(1..3) == Some(r":\") {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// `\Device\HarddiskVolume3\Windows\x.exe` → `C:\Windows\x.exe`.
+pub fn dos_path(device_path: &str) -> Option<PathBuf> {
+    if let Some(rest) = device_path.strip_prefix(r"\??\") {
+        return Some(PathBuf::from(rest));
+    }
+    if device_path.get(1..3) == Some(r":\") {
+        return Some(PathBuf::from(device_path));
+    }
+    use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
+    // SAFETY: без аргументов.
+    let mask = unsafe { GetLogicalDrives() };
+    let mut target = vec![0u16; 1024];
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let drive = wide(&format!("{letter}:"));
+        // SAFETY: буфер и его длина передаются явно.
+        let n = unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+        if n == 0 {
+            continue;
+        }
+        let device = super::from_wide(&target);
+        if let Some(rest) = device_path.strip_prefix(device.as_str())
+            && rest.starts_with('\\')
+        {
+            return Some(PathBuf::from(format!("{letter}:{rest}")));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload(with_flags: bool, image: &str) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&1234u32.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes());
+        v.extend_from_slice(&4u32.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        if with_flags {
+            v.extend_from_slice(&0u32.to_le_bytes());
+        }
+        for u in image.encode_utf16().chain(Some(0)) {
+            v.extend_from_slice(&u.to_le_bytes());
+        }
+        v.extend_from_slice(&[0; 8]);
+        v
+    }
+
+    #[test]
+    fn image_name_is_found_in_both_event_layouts() {
+        let img = r"\Device\HarddiskVolume3\Windows\notepad.exe";
+        assert_eq!(image_name(&payload(true, img)).as_deref(), Some(img));
+        assert_eq!(image_name(&payload(false, img)).as_deref(), Some(img));
+        assert_eq!(image_name(&[1, 2, 3, 4]), None);
+    }
+
+    #[test]
+    fn dos_paths_pass_through() {
+        assert_eq!(dos_path(r"\??\C:\x.exe"), Some(PathBuf::from(r"C:\x.exe")));
+        assert_eq!(dos_path(r"C:\x.exe"), Some(PathBuf::from(r"C:\x.exe")));
+    }
+}

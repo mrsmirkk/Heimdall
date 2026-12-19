@@ -72,6 +72,25 @@ pub struct ScanContext {
     generation: i64,
 }
 
+impl ScanContext {
+    pub fn max_file_size(&self) -> u64 {
+        self.max_file_size
+    }
+
+    /// Поколение баз: меняется с обновлением хеш-базы или наборов YARA.
+    pub fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    pub fn yara_sets(&self) -> &[yara::LoadedRuleset] {
+        &self.yara
+    }
+
+    pub fn yara_timeout(&self) -> Duration {
+        self.yara_timeout
+    }
+}
+
 type ClamdProbe = Result<(String, String), String>;
 
 pub struct ScanEngine {
@@ -385,6 +404,11 @@ impl ScanService {
 
     pub async fn info(&self) -> Vec<ScannerModuleInfo> {
         self.engine.info().await
+    }
+
+    /// Общий движок: базы YARA загружаются один раз для проверок по запросу и на лету.
+    pub fn engine(&self) -> Arc<ScanEngine> {
+        Arc::clone(&self.engine)
     }
 
     pub fn job(&self) -> Option<ScanJobStatus> {

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess,
+    GetCurrentProcess, GetProcessTimes, IsProcessCritical, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::Security::TOKEN_QUERY;
@@ -212,6 +212,32 @@ impl ProcessSource for WinProcessSource {
         self.prev_cpu.retain(|k, _| seen.contains(k));
         Ok(out)
     }
+}
+
+// ───────────── Для защиты на лету ─────────────
+
+/// PID всех процессов (лёгкий снимок без деталей).
+pub fn pids() -> io::Result<Vec<u32>> {
+    Ok(toolhelp()?.into_iter().map(|e| e.pid).collect())
+}
+
+/// Путь к образу процесса; `None`, если процесс уже завершился или недоступен.
+pub fn image_of(pid: u32) -> Option<PathBuf> {
+    let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    image_path(h.as_raw_handle())
+}
+
+/// Критический процесс системы: его заморозка или завершение роняет Windows.
+/// Ошибка проверки считается «критическим» — такой процесс не трогаем.
+pub fn is_critical(pid: u32) -> bool {
+    if pid <= 4 || pid == std::process::id() {
+        return true;
+    }
+    let Ok(h) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else { return true };
+    let mut critical = 0;
+    // SAFETY: хэндл с правом QUERY_LIMITED_INFORMATION, выходной BOOL.
+    let ok = unsafe { IsProcessCritical(h.as_raw_handle(), &mut critical) };
+    ok == 0 || critical != 0
 }
 
 // ───────────── Действия ─────────────
