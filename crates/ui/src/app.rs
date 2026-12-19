@@ -3,7 +3,7 @@
 //! `AppState` живёт всё время работы процесса; окно (`MainView`) можно закрыть
 //! в трей и открыть снова — данные и подписка на события при этом не теряются.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,8 +17,10 @@ use heimdall_core::baseline::BaselineDiff;
 use heimdall_core::config::{DaemonConfig, UiConfig};
 use heimdall_core::ipc::{
     ClientRequest, DaemonEvent, DaemonStatus, FirewallRuleInfo, IpcError, Privilege, ProcessAction, ProcessDetails,
-    ProcessRow, ResponseBody, SecretString,
+    ProcessRow, ResponseBody, SecretString, VtVerdict,
 };
+use heimdall_core::quarantine::QuarantineEntry;
+use heimdall_core::Sha256;
 use heimdall_core::network::NetworkEvent;
 use heimdall_core::scan::{MultiScanReport, ScanJobState, ScanJobStatus, ScanTarget, ScannerModuleInfo};
 use heimdall_core::time::Timestamp;
@@ -27,6 +29,10 @@ use uuid::Uuid;
 use crate::ipc_client::{ClientError, ClientEvent, IpcClient};
 use crate::theme::{Appearance, Theme, ThemeRegistry};
 use crate::views::MainView;
+
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
 
 pub const APP_ID: &str = "Heimdall.Security";
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
@@ -93,6 +99,7 @@ enum Fetch {
     Config,
     ScanJob,
     ScannerInfo,
+    Quarantine,
 }
 
 pub struct AppState {
@@ -111,6 +118,10 @@ pub struct AppState {
     pub scanner_info: Vec<ScannerModuleInfo>,
     /// Последняя проверка одного файла: путь и отчёт.
     pub file_report: Option<(PathBuf, MultiScanReport)>,
+    pub quarantine: Vec<QuarantineEntry>,
+    /// Ответы VirusTotal за сеанс (по хешу) и хеши, ждущие очереди.
+    pub vt_results: HashMap<Sha256, VtVerdict>,
+    pub vt_queued: HashSet<Sha256>,
     pub screen: Screen,
     pub ui_config: UiConfig,
     pub themes: ThemeRegistry,
@@ -175,6 +186,9 @@ impl AppState {
             scan_job: None,
             scanner_info: Vec::new(),
             file_report: None,
+            quarantine: Vec::new(),
+            vt_results: HashMap::new(),
+            vt_queued: HashSet::new(),
             screen: Screen::Overview,
             ui_config,
             themes,
@@ -374,7 +388,8 @@ impl AppState {
                     self.fetch_scanner_info(cx);
                 }
             }
-            Screen::Quarantine | Screen::Settings => {}
+            Screen::Quarantine => self.fetch_quarantine(cx),
+            Screen::Settings => {}
         }
     }
 
@@ -401,6 +416,14 @@ impl AppState {
                 && s.selected_pid == Some(pid)
             {
                 s.details = Some(*d);
+            }
+        });
+    }
+
+    fn fetch_quarantine(&mut self, cx: &mut Context<Self>) {
+        self.fetch(Fetch::Quarantine, ClientRequest::ListQuarantine, cx, |s, b| {
+            if let ResponseBody::Quarantine(q) = b {
+                s.quarantine = q;
             }
         });
     }
@@ -556,6 +579,99 @@ impl AppState {
             });
         })
         .detach();
+    }
+
+    // ───────────── Карантин ─────────────
+
+    pub fn quarantine_file(&mut self, path: PathBuf, alert_id: Option<Uuid>, cx: &mut Context<Self>) {
+        let name = file_name(&path);
+        self.request(ClientRequest::QuarantineFile { path: path.clone(), alert_id }, cx, move |s, result, cx| {
+            match result {
+                Ok(_) => {
+                    s.set_notice(format!("«{name}» перемещён в карантин"), false);
+                    if let Some(id) = alert_id
+                        && let Some(a) = s.alerts.iter_mut().find(|a| a.id == id)
+                    {
+                        a.acknowledged = true;
+                    }
+                    // Убранный файл больше не показываем как находку.
+                    if s.file_report.as_ref().is_some_and(|(p, _)| *p == path) {
+                        s.file_report = None;
+                    }
+                    if let Some(job) = s.scan_job.as_mut() {
+                        job.findings.retain(|f| f.path != path);
+                    }
+                }
+                Err(e) => s.set_notice(describe_error(&e), true),
+            }
+            s.fetch_quarantine(cx);
+        });
+    }
+
+    pub fn restore_quarantine(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.request(ClientRequest::RestoreQuarantine { id }, cx, |s, result, cx| {
+            match result {
+                Ok(ResponseBody::Quarantine(e)) => {
+                    let path = e.first().map(|e| e.original_path.display().to_string()).unwrap_or_default();
+                    s.set_notice(format!("Файл восстановлен: {path}"), false);
+                }
+                Ok(_) => {}
+                Err(e) => s.set_notice(describe_error(&e), true),
+            }
+            s.fetch_quarantine(cx);
+        });
+    }
+
+    pub fn delete_quarantine(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.act(ClientRequest::DeleteQuarantine { id }, "Файл удалён навсегда".into(), cx, |s, cx| s.fetch_quarantine(cx));
+    }
+
+    // ───────────── VirusTotal ─────────────
+
+    pub fn vt_enabled(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.vt.enabled && s.vt.key_set)
+    }
+
+    /// Проверка хеша: ответ сразу либо «в очереди» (нет сети или лимит).
+    pub fn vt_check(&mut self, sha256: Sha256, cx: &mut Context<Self>) {
+        self.request(ClientRequest::VtCheckHash { sha256 }, cx, move |s, result, cx| {
+            match result {
+                Ok(ResponseBody::Vt(v)) => {
+                    s.vt_queued.remove(&sha256);
+                    s.vt_results.insert(sha256, v);
+                }
+                Ok(ResponseBody::VtQueued) => {
+                    s.vt_queued.insert(sha256);
+                    s.set_notice("VirusTotal сейчас недоступен или лимит исчерпан: хеш в очереди, результат придёт тревогой", false);
+                }
+                Ok(_) => {}
+                Err(e) => s.set_notice(describe_error(&e), true),
+            }
+            s.fetch_details(cx);
+        });
+    }
+
+    pub fn vt_submit(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let name = file_name(&path);
+        self.set_notice(format!("Отправка «{name}» в VirusTotal…"), false);
+        cx.notify();
+        self.act(
+            ClientRequest::VtSubmitFile { path, user_confirmed: true },
+            format!("«{name}» отправлен в VirusTotal; результат анализа придёт тревогой через несколько минут"),
+            cx,
+            |_, _| {},
+        );
+    }
+
+    pub fn set_vt_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(mut cfg) = self.daemon_config.clone() else { return };
+        cfg.virustotal.enabled = enabled;
+        let text = if enabled { "VirusTotal включён" } else { "VirusTotal выключен" };
+        self.act(ClientRequest::SetConfig(Box::new(cfg)), text.into(), cx, |s, cx| {
+            s.daemon_config = None;
+            s.in_flight.remove(&Fetch::Status);
+            s.refresh(cx);
+        });
     }
 
     pub fn accept_baseline(&mut self, cx: &mut Context<Self>) {

@@ -18,12 +18,17 @@ use uuid::Uuid;
 use crate::feed_updater::parse::NetIndicator;
 
 mod platform;
+mod quarantine;
 mod scanner;
+mod vt;
 pub use platform::{hash_cache_get, hash_cache_put, known_hash};
+pub use quarantine::QuarantineRow;
+pub use vt::{utc_day, VtQueueItem};
 pub use scanner::{known_hash_any, known_hash_count, save_scan_result, YaraRulesetRow};
 
 /// Миграции по порядку; индекс + 1 = `PRAGMA user_version` после применения.
-const MIGRATIONS: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql")];
+const MIGRATIONS: &[&str] =
+    &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql"), include_str!("schema_v3.sql")];
 
 #[derive(Clone)]
 pub struct Storage {

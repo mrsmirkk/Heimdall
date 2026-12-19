@@ -7,6 +7,7 @@ mod autorun;
 mod network;
 mod overview;
 mod processes;
+mod quarantine;
 mod scanner;
 mod settings;
 
@@ -29,6 +30,10 @@ const UI_FONT: &str = "Inter";
 pub enum Confirm {
     Kill { pid: u32, name: String },
     AcceptBaseline { changes: usize },
+    Quarantine { path: std::path::PathBuf, alert_id: Option<uuid::Uuid> },
+    Restore { id: uuid::Uuid, path: std::path::PathBuf },
+    DeleteQuarantine { id: uuid::Uuid, name: String },
+    VtSubmit { path: std::path::PathBuf },
 }
 
 pub struct MainView {
@@ -193,6 +198,35 @@ impl MainView {
                 ),
                 "Принять",
             ),
+            Confirm::Quarantine { path, .. } => (
+                format!(
+                    "Переместить в карантин {}? Файл будет удалён с этого места и сохранён в зашифрованном виде; \
+                     его можно будет восстановить.",
+                    path.display()
+                ),
+                "В карантин",
+            ),
+            Confirm::Restore { path, .. } => (
+                format!(
+                    "Восстановить {}? Если файл вредоносный, он снова сможет навредить. \
+                     Восстанавливайте, только если уверены, что это ложная тревога.",
+                    path.display()
+                ),
+                "Восстановить",
+            ),
+            Confirm::DeleteQuarantine { name, .. } => (
+                format!("Удалить «{name}» из карантина навсегда? Восстановить его будет нельзя."),
+                "Удалить навсегда",
+            ),
+            Confirm::VtSubmit { path } => (
+                format!(
+                    "Отправить содержимое {} в VirusTotal? Файл станет доступен исследователям VirusTotal \
+                     и его клиентам. Не отправляйте документы с личными или рабочими данными. \
+                     Путь и имя файла не передаются.",
+                    path.display()
+                ),
+                "Отправить",
+            ),
         };
         Some(
             div()
@@ -205,7 +239,7 @@ impl MainView {
                 .bg(c.status_warn.with_alpha(0.12))
                 .border_1()
                 .border_color(c.status_warn.with_alpha(0.5))
-                .child(div().flex_1().text_sm().text_color(c.text_primary).child(text))
+                .child(div().flex_1().min_w_0().text_sm().text_color(c.text_primary).child(text))
                 .child(widgets::button(c, "confirm-yes", action, Tone::Danger).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.confirm = None;
@@ -217,6 +251,22 @@ impl MainView {
                                 })
                             }
                             Confirm::AcceptBaseline { .. } => this.state.update(cx, |s, cx| s.accept_baseline(cx)),
+                            Confirm::Quarantine { path, alert_id } => {
+                                let (path, alert_id) = (path.clone(), *alert_id);
+                                this.state.update(cx, |s, cx| s.quarantine_file(path, alert_id, cx))
+                            }
+                            Confirm::Restore { id, .. } => {
+                                let id = *id;
+                                this.state.update(cx, |s, cx| s.restore_quarantine(id, cx))
+                            }
+                            Confirm::DeleteQuarantine { id, .. } => {
+                                let id = *id;
+                                this.state.update(cx, |s, cx| s.delete_quarantine(id, cx))
+                            }
+                            Confirm::VtSubmit { path } => {
+                                let path = path.clone();
+                                this.state.update(cx, |s, cx| s.vt_submit(path, cx))
+                            }
                         }
                         cx.notify();
                     },
@@ -265,12 +315,7 @@ impl Render for MainView {
                 Screen::Autorun => autorun::render(self, &c, state, cx),
                 Screen::Settings => settings::render(self, &c, state, cx),
                 Screen::Scanner => scanner::render(self, &c, state, cx),
-                Screen::Quarantine => placeholder(
-                    &c,
-                    "Карантин",
-                    "Карантин входит в этап 2. Пока Heimdall ничего не перемещает и не удаляет: \
-                     вы можете заморозить или завершить процесс вручную.",
-                ),
+                Screen::Quarantine => quarantine::render(self, &c, state, cx),
             }
         };
 
@@ -301,13 +346,6 @@ impl Render for MainView {
                     .child(div().flex().flex_col().flex_1().min_h_0().child(body)),
             )
     }
-}
-
-fn placeholder(c: &ThemeColors, title: &str, text: &str) -> AnyElement {
-    widgets::card(c)
-        .child(widgets::heading(c, title.to_owned()))
-        .child(widgets::muted(c, text.to_owned()))
-        .into_any_element()
 }
 
 fn offline_screen(c: &ThemeColors) -> AnyElement {

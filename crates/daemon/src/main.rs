@@ -16,6 +16,7 @@ mod intel;
 mod ipc;
 mod monitor;
 mod paths;
+mod quarantine;
 mod scanner;
 mod secrets;
 #[cfg(feature = "sandbox")]
@@ -23,6 +24,7 @@ mod sandbox;
 #[cfg(windows)]
 mod service;
 mod storage;
+mod vt;
 #[cfg(windows)]
 mod win;
 

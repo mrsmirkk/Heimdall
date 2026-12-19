@@ -82,8 +82,9 @@ fn main() -> anyhow::Result<()> {
         println!("ListFirewall   → {} правил, установлено в WFP: {active}", r.len());
     }
 
-    let quarantine = ClientRequest::QuarantineFile { path: r"C:\Windows\System32\cmd.exe".into(), alert_id: None };
-    println!("QuarantineFile → {:?}", call(&mut pipe, 7, quarantine)?);
+    // Админский запрос без последствий: архива нет, импортировать нечего.
+    let import = ClientRequest::ImportOfflineBundle { path: r"C:\nonexistent\bundle.zip".into() };
+    println!("ImportBundle   → {:?}", call(&mut pipe, 7, import)?);
     let freeze_system = ClientRequest::ProcessAction { pid: 4, action: ProcessAction::Freeze };
     println!("Freeze(PID 4)  → {:?}", call(&mut pipe, 8, freeze_system)?);
 

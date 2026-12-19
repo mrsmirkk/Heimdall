@@ -211,6 +211,10 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, cx:
     let level = d.assessment.level;
     let name = info.name.clone();
     let exe = info.exe_path.clone();
+    let sha = info.sha256;
+    // Свежий ответ за сеанс важнее сохранённого в деталях.
+    let vt = sha.and_then(|h| state.vt_results.get(&h)).or(d.vt.as_ref());
+    let vt_queued = sha.is_some_and(|h| state.vt_queued.contains(&h));
 
     let actions = div()
         .flex()
@@ -226,10 +230,20 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, cx:
             this.confirm = Some(Confirm::Kill { pid, name: name.clone() });
             cx.notify();
         })))
-        .children(exe.map(|path| {
+        .children(exe.clone().map(|path| {
             widgets::button(c, "act-scan", "Проверить файл", Tone::Neutral).on_click(cx.listener(move |this, _, _, cx| {
                 let path = path.clone();
                 this.state.update(cx, |s, cx| s.scan_file(path, cx))
+            }))
+        }))
+        .children(sha.filter(|_| state.vt_enabled()).map(|sha| {
+            widgets::button(c, "act-vt", "VirusTotal", Tone::Neutral)
+                .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.vt_check(sha, cx))))
+        }))
+        .children(exe.map(|path| {
+            widgets::button(c, "act-quarantine", "В карантин…", Tone::Danger).on_click(cx.listener(move |this, _, _, cx| {
+                this.confirm = Some(Confirm::Quarantine { path: path.clone(), alert_id: None });
+                cx.notify();
             }))
         }));
 
@@ -268,6 +282,7 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, cx:
         )
         .child(actions)
         .child(facts(c, d))
+        .children(scanner::vt_line(c, vt, vt_queued))
         .children(d.scan.as_ref().map(|r| scan_summary(c, r)))
         .child(hits(c, d))
         .child(connections(c, d))
@@ -277,7 +292,7 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, cx:
 fn facts(c: &ThemeColors, d: &ProcessDetails) -> impl IntoElement {
     let i = &d.info;
     let opt = |v: Option<String>| v.unwrap_or_else(|| "недоступно".into());
-    let mut col = div()
+    div()
         .flex()
         .flex_col()
         .gap_1()
@@ -288,15 +303,7 @@ fn facts(c: &ThemeColors, d: &ProcessDetails) -> impl IntoElement {
         .child(widgets::field(c, "Командная строка", opt(i.cmdline.clone())))
         .child(widgets::field(c, "Подпись", format::signature(&i.signature)))
         .child(widgets::field(c, "SHA-256", opt(i.sha256.map(|h| h.to_string()))))
-        .child(widgets::field(c, "Потоки", i.thread_count.to_string()));
-    if let Some(vt) = &d.vt {
-        col = col.child(widgets::field(
-            c,
-            "VirusTotal",
-            format!("{} вредоносн. · {} подозр. из {}", vt.malicious, vt.suspicious, vt.malicious + vt.suspicious + vt.undetected + vt.harmless),
-        ));
-    }
-    col
+        .child(widgets::field(c, "Потоки", i.thread_count.to_string()))
 }
 
 /// Последний отчёт сканера по файлу процесса.

@@ -4,7 +4,7 @@ use gpui::{div, prelude::*, px, AnyElement, Context, SharedString};
 use heimdall_core::alert::{AlertAction, SecurityAlert, Severity};
 use heimdall_core::ipc::ProcessAction;
 
-use super::MainView;
+use super::{Confirm, MainView};
 use crate::app::{now, AppState};
 use crate::format;
 use crate::theme::ThemeColors;
@@ -147,6 +147,19 @@ fn alert_row(c: &ThemeColors, a: &SecurityAlert, i: usize, now: heimdall_core::t
                 ),
             );
         }
+    }
+    if a.actions.contains(&AlertAction::Quarantine)
+        && !a.acknowledged
+        && let Some(path) = a.process_path.clone()
+    {
+        actions = actions.child(
+            widgets::button(c, SharedString::from(format!("alert-quarantine-{i}")), "В карантин…", Tone::Danger).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.confirm = Some(Confirm::Quarantine { path: path.clone(), alert_id: Some(id) });
+                    cx.notify();
+                }),
+            ),
+        );
     }
     if !a.acknowledged {
         actions = actions.child(

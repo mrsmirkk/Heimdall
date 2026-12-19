@@ -194,19 +194,36 @@ fn feeds_card(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
 }
 
 fn vt_card(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
-    let enabled = state.daemon_config.as_ref().map(|c| c.virustotal.enabled);
-    let status = match enabled {
-        Some(true) => "Проверка хешей в VirusTotal включена.",
-        Some(false) => "VirusTotal выключен (по умолчанию). Без вашего решения никакие данные туда не уходят.",
-        None => "Состояние загружается…",
+    let vt = state.status.as_ref().map(|s| s.vt.clone());
+    let enabled = vt.as_ref().map(|v| v.enabled);
+    let status = match &vt {
+        Some(v) if v.enabled && !v.key_set => "VirusTotal включён, но ключ API не задан.".to_owned(),
+        Some(v) if v.enabled => format!(
+            "VirusTotal включён. Запросов сегодня: {} из {}; в очереди: {}.",
+            v.requests_today, v.daily_limit, v.queued
+        ),
+        Some(_) => "VirusTotal выключен (по умолчанию). Без вашего решения никакие данные туда не уходят.".to_owned(),
+        None => "Состояние загружается…".to_owned(),
     };
     widgets::card(c)
-        .child(widgets::heading(c, "VirusTotal"))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().child(widgets::heading(c, "VirusTotal")))
+                .children(enabled.filter(|_| state.daemon_config.is_some()).map(|on| {
+                    let (label, tone) = if on { ("Выключить", Tone::Neutral) } else { ("Включить", Tone::Accent) };
+                    widgets::button(c, "vt-toggle", label, tone)
+                        .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.set_vt_enabled(!on, cx))))
+                })),
+        )
         .child(widgets::muted(c, status))
         .child(widgets::muted(
             c,
-            "Используется только ваш собственный ключ API. Отправляются лишь хеши; файл уходит на анализ \
-             только по явной команде «Отправить файл» с подтверждением. Нужны права администратора.",
+            "Используется только ваш собственный ключ API. Проверка запускается только вашей кнопкой и \
+             отправляет лишь хеш; файл уходит на анализ только по команде «Отправить файл…» с подтверждением, \
+             без пути и имени. Без сети хеш встаёт в очередь. Включение и ключ — с правами администратора.",
         ))
         .child(
             div()

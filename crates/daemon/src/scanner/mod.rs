@@ -531,7 +531,7 @@ fn user_profiles(_: Option<&str>) -> Vec<PathBuf> {
     Vec::new()
 }
 
-fn check_path(path: &Path) -> Result<(), IpcError> {
+pub(crate) fn check_path(path: &Path) -> Result<(), IpcError> {
     if !path.is_absolute() {
         return Err(IpcError::BadRequest("нужен полный путь".into()));
     }
@@ -544,7 +544,7 @@ fn check_path(path: &Path) -> Result<(), IpcError> {
 }
 
 /// Читает файл от имени клиента, не больше `max` байт.
-fn read_as(token: &ClientToken, path: &Path, max: u64) -> Result<Vec<u8>, IpcError> {
+pub(crate) fn read_as(token: &ClientToken, path: &Path, max: u64) -> Result<Vec<u8>, IpcError> {
     let res = token.run_as(|| read_limited(path, max)).map_err(|e| IpcError::Internal(e.to_string()))?;
     res.map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => {

@@ -26,6 +26,15 @@ pub fn load_or_create(path: &Path) -> anyhow::Result<DaemonConfig> {
     }
 }
 
+/// Конфиг из UI: встроенные источники остаются под контролем кода,
+/// лимиты VirusTotal — не выше лимитов публичного API.
+pub fn normalize(cfg: &mut DaemonConfig) {
+    merge_builtin_sources(cfg);
+    let vt = &mut cfg.virustotal;
+    vt.requests_per_minute = vt.requests_per_minute.clamp(1, 4);
+    vt.requests_per_day = vt.requests_per_day.clamp(1, 500);
+}
+
 /// Атомарная запись: временный файл + rename.
 pub fn save(path: &Path, cfg: &DaemonConfig) -> anyhow::Result<()> {
     let text = toml::to_string_pretty(cfg)?;

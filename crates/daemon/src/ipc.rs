@@ -264,7 +264,8 @@ pub async fn dispatch(
             feeds: state.storage.feed_statuses().await.map_err(internal)?,
             unacknowledged_alerts: state.storage.unacknowledged_alerts().await.map_err(internal)?,
             baseline_changes: state.baseline.load().len() as u32,
-            quarantine_items: 0,
+            quarantine_items: state.quarantine.active_count().await.map_err(internal)?,
+            vt: state.vt.status().await.map_err(internal)?,
         })),
 
         // ── Процессы и сеть ──
@@ -274,6 +275,8 @@ pub async fn dispatch(
             // Последний отчёт сканера по образу процесса, если файл проверялся.
             if let Some(sha) = details.info.sha256 {
                 details.scan = state.storage.scan_result(sha).await.map_err(internal)?;
+                // Сохранённый вердикт VT показывается и офлайн; запроса в сеть здесь нет.
+                details.vt = state.vt.cached(sha).await.map_err(internal)?;
             }
             Ok(ResponseBody::ProcessDetails(Box::new(details)))
         }
@@ -330,6 +333,25 @@ pub async fn dispatch(
         ClientRequest::GetScanJob => Ok(ResponseBody::ScanJob(state.scanner.job().map(Box::new))),
         ClientRequest::GetScannerInfo => Ok(ResponseBody::ScannerInfo(state.scanner.info().await)),
 
+        // ── Карантин ──
+        ClientRequest::ListQuarantine => Ok(ResponseBody::Quarantine(state.quarantine.list().await.map_err(internal)?)),
+        ClientRequest::QuarantineFile { path, alert_id } => {
+            let entry = state.quarantine.quarantine(client, path, alert_id).await?;
+            Ok(ResponseBody::Quarantine(vec![entry]))
+        }
+        ClientRequest::RestoreQuarantine { id } => {
+            Ok(ResponseBody::Quarantine(vec![state.quarantine.restore(client, id).await?]))
+        }
+        ClientRequest::DeleteQuarantine { id } => {
+            state.quarantine.delete(client, id).await?;
+            Ok(ResponseBody::Ack)
+        }
+
+        // ── VirusTotal ──
+        ClientRequest::VtCheckHash { sha256 } => state.vt.check(sha256).await,
+        ClientRequest::VtQueueHash { sha256 } => state.vt.queue(sha256).await,
+        ClientRequest::VtSubmitFile { path, user_confirmed } => state.vt.submit(client, path, user_confirmed).await,
+
         // ── Автозагрузка ──
         ClientRequest::GetBaselineDiff => Ok(ResponseBody::Baseline((**state.baseline.load()).clone())),
         ClientRequest::AcceptBaseline => {
@@ -366,7 +388,14 @@ pub async fn dispatch(
             Ok(ResponseBody::Ack)
         }
         ClientRequest::GetConfig => Ok(ResponseBody::Config(Box::new((**state.config.load()).clone()))),
-        _ => Err(IpcError::NotImplemented),
+        ClientRequest::SetConfig(cfg) => {
+            let mut cfg = *cfg;
+            crate::config::normalize(&mut cfg);
+            crate::config::save(&state.paths.config_file, &cfg).map_err(internal)?;
+            tracing::info!(account = ?client.account, virustotal = cfg.virustotal.enabled, "конфигурация изменена");
+            state.config.store(Arc::new(cfg));
+            Ok(ResponseBody::Ack)
+        }
     }
 }
 

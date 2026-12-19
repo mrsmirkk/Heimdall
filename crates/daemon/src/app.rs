@@ -37,6 +37,8 @@ pub struct DaemonState {
     pub firewall_cmd: mpsc::Sender<FirewallCommand>,
     pub allowlist: Arc<ArcSwap<HashSet<Sha256>>>,
     pub scanner: Arc<ScanService>,
+    pub quarantine: Arc<crate::quarantine::QuarantineService>,
+    pub vt: Arc<crate::vt::VtService>,
     pub started_at: Timestamp,
     /// Предыдущий замер CPU демона: (время CPU в 100 нс, момент).
     pub self_cpu: Mutex<Option<(u64, Instant)>>,
@@ -72,6 +74,19 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     let baseline_view = Arc::new(ArcSwap::from_pointee(Vec::new()));
     let allowlist = Arc::new(ArcSwap::from_pointee(storage.allowlist().await?));
     let autorun_writes = AutorunWrites::default();
+    // Свои файлы служба в карантин не уберёт: данные и каталог исполняемых файлов.
+    let mut protected = vec![paths.root.clone()];
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Into::into)) {
+        protected.push(dir);
+    }
+    let quarantine = Arc::new(crate::quarantine::QuarantineService::new(
+        storage.clone(),
+        paths.quarantine_dir.clone(),
+        protected,
+        alert_tx.clone(),
+        Arc::clone(&monitor_view),
+    ));
+    let vt = Arc::new(crate::vt::VtService::new(storage.clone(), secrets.clone(), Arc::clone(&config), alert_tx.clone())?);
     let scanner = Arc::new(ScanService::new(ScanDeps {
         storage: storage.clone(),
         config: Arc::clone(&config),
@@ -95,6 +110,8 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
         firewall_cmd: firewall_tx,
         allowlist: Arc::clone(&allowlist),
         scanner: Arc::clone(&scanner),
+        quarantine,
+        vt: Arc::clone(&vt),
         started_at: Timestamp::now(),
         self_cpu: Mutex::new(None),
     });
@@ -102,6 +119,7 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(bus.run(shutdown.clone()));
     tasks.spawn(scanner.run(shutdown.clone()));
+    tasks.spawn(vt.run(shutdown.clone()));
 
     let updater = FeedUpdater::new(storage.clone(), Arc::clone(&intel), Arc::clone(&config), secrets, paths.feeds_tmp.clone(), paths.yara_dir.clone())?;
     tasks.spawn(updater.run(feed_rx, shutdown.clone()));

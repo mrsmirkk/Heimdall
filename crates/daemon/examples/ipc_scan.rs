@@ -6,6 +6,9 @@
 //! cargo run -p heimdall-daemon --example ipc_scan -- file C:\path\to\file.exe
 //! cargo run -p heimdall-daemon --example ipc_scan -- folder C:\path   (ждёт завершения)
 //! cargo run -p heimdall-daemon --example ipc_scan -- quick            (ждёт завершения)
+//! cargo run -p heimdall-daemon --example ipc_scan -- quarantine C:\path\to\file.exe
+//! cargo run -p heimdall-daemon --example ipc_scan -- qlist | restore <id> | delete <id>
+//! cargo run -p heimdall-daemon --example ipc_scan -- vt <sha256> | status
 //! ```
 
 use std::io::{Read, Write};
@@ -100,7 +103,34 @@ fn main() -> anyhow::Result<()> {
             body(call(&mut pipe, 2, ClientRequest::StartScan { target })?)?;
             wait_job(&mut pipe)?;
         }
-        _ => anyhow::bail!("команды: info | update-feeds | file <путь> | folder <путь> | quick"),
+        Some("quarantine") => {
+            let path = args.get(1).ok_or_else(|| anyhow::anyhow!("нужен путь"))?;
+            println!("{:?}", body(call(&mut pipe, 2, ClientRequest::QuarantineFile { path: path.into(), alert_id: None })?)?);
+        }
+        Some("qlist") => {
+            if let ResponseBody::Quarantine(list) = body(call(&mut pipe, 2, ClientRequest::ListQuarantine)?)? {
+                for e in list {
+                    println!("{}  {}  {:?}  by {:?}  restored {:?}", e.id, e.original_path.display(), e.reason, e.quarantined_by, e.restored_at);
+                }
+            }
+        }
+        Some(cmd @ ("restore" | "delete")) => {
+            let id = args.get(1).ok_or_else(|| anyhow::anyhow!("нужен id"))?.parse()?;
+            let req = if cmd == "restore" { ClientRequest::RestoreQuarantine { id } } else { ClientRequest::DeleteQuarantine { id } };
+            println!("{:?}", body(call(&mut pipe, 2, req)?));
+        }
+        Some("vt") => {
+            let hex = args.get(1).ok_or_else(|| anyhow::anyhow!("нужен sha256"))?;
+            let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16)).collect::<Result<_, _>>()?;
+            let sha256 = heimdall_core::Sha256(bytes.try_into().map_err(|_| anyhow::anyhow!("нужно 64 hex-символа"))?);
+            println!("{:?}", body(call(&mut pipe, 2, ClientRequest::VtCheckHash { sha256 })?));
+        }
+        Some("status") => {
+            if let ResponseBody::Status(st) = body(call(&mut pipe, 2, ClientRequest::GetStatus)?)? {
+                println!("карантин: {}, VT: {:?}", st.quarantine_items, st.vt);
+            }
+        }
+        _ => anyhow::bail!("команды: info | update-feeds | file | folder | quick | quarantine | qlist | restore | delete | vt | status"),
     }
     Ok(())
 }

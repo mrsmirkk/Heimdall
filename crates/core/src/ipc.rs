@@ -34,7 +34,7 @@ use crate::time::Timestamp;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\heimdall.ipc.v1";
 /// 2 — сканер по запросу (шаг 4).
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 /// Верхняя граница кадра: защищает демон от выделения гигабайт памяти по
 /// злонамеренному заголовку.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
@@ -118,8 +118,12 @@ pub enum ClientRequest {
     GetScannerInfo,
 
     ListQuarantine,
+    /// Переместить файл в карантин. Файл открывается от имени клиента с правом
+    /// удаления: убрать можно только то, что клиент и сам мог бы удалить.
     QuarantineFile { path: PathBuf, alert_id: Option<Uuid> },
+    /// Вернуть файл на место (свою запись — любой клиент, чужую — администратор).
     RestoreQuarantine { id: Uuid },
+    /// Удалить файл из карантина навсегда (те же правила, что и для восстановления).
     DeleteQuarantine { id: Uuid },
 
     GetBaselineDiff,
@@ -172,14 +176,14 @@ impl ClientRequest {
             | VtCheckHash { .. }
             | VtQueueHash { .. }
             | VtSubmitFile { .. }
+            | QuarantineFile { .. }
+            | RestoreQuarantine { .. }
+            | DeleteQuarantine { .. }
             | UpdateFeedsNow => Privilege::User,
 
             BlockRemote { .. }
             | UnblockRemote { .. }
             | AllowExecutable { .. }
-            | QuarantineFile { .. }
-            | RestoreQuarantine { .. }
-            | DeleteQuarantine { .. }
             | AcceptBaseline
             | ImportOfflineBundle { .. }
             | VtSetApiKey { .. }
@@ -224,6 +228,18 @@ pub struct DaemonStatus {
     pub unacknowledged_alerts: u32,
     pub baseline_changes: u32,
     pub quarantine_items: u32,
+    pub vt: VtStatus,
+}
+
+/// Состояние интеграции с VirusTotal (без самого ключа).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VtStatus {
+    pub enabled: bool,
+    pub key_set: bool,
+    /// Хешей в очереди «проверить, когда появится сеть / освободится лимит».
+    pub queued: u32,
+    pub requests_today: u32,
+    pub daily_limit: u32,
 }
 
 /// Строка таблицы «Процессы» — облегчённая, без полного списка правил.
@@ -263,6 +279,8 @@ pub struct FirewallRuleInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VtVerdict {
     pub sha256: Sha256,
+    /// `false` — VirusTotal этот файл не видел (счётчики нулевые).
+    pub found: bool,
     pub malicious: u32,
     pub suspicious: u32,
     pub undetected: u32,
@@ -420,8 +438,13 @@ mod tests {
     fn privileges_are_deny_by_default_for_system_changes() {
         assert_eq!(ClientRequest::GetStatus.required_privilege(), Privilege::ReadOnly);
         assert_eq!(
-            ClientRequest::QuarantineFile { path: "x".into(), alert_id: None }.required_privilege(),
+            ClientRequest::AllowExecutable { path: "x".into(), sha256: crate::Sha256([0; 32]) }.required_privilege(),
             Privilege::Admin
+        );
+        // Карантин — от имени клиента: демон проверяет право удаления файла его токеном.
+        assert_eq!(
+            ClientRequest::QuarantineFile { path: "x".into(), alert_id: None }.required_privilege(),
+            Privilege::User
         );
         assert_eq!(
             ClientRequest::VtSetApiKey { api_key: SecretString::new("k") }.required_privilege(),

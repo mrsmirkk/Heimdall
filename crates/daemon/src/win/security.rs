@@ -200,6 +200,24 @@ impl ClientToken {
         let _revert = RevertGuard;
         Ok(f())
     }
+    /// Токен имперсонации текущего процесса — для тестов кода, работающего «от имени клиента».
+    #[cfg(test)]
+    pub fn current_for_tests() -> io::Result<Self> {
+        use windows_sys::Win32::Security::{DuplicateToken, SecurityImpersonation, TOKEN_DUPLICATE};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut primary = std::ptr::null_mut();
+        // SAFETY: псевдодескриптор текущего процесса; результат сразу оборачивается в OwnedHandle.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &mut primary) } == 0 {
+            return Err(last_error());
+        }
+        let primary = unsafe { owned(primary) }.ok_or_else(last_error)?;
+        let mut imp = std::ptr::null_mut();
+        // SAFETY: primary — живой токен с TOKEN_DUPLICATE.
+        if unsafe { DuplicateToken(primary.as_raw_handle(), SecurityImpersonation, &mut imp) } == 0 {
+            return Err(last_error());
+        }
+        Ok(Self(unsafe { owned(imp) }.ok_or_else(last_error)?))
+    }
 }
 
 /// Возврат к собственному токену демона. Если он не удался, поток остался бы

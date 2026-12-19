@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{div, prelude::*, px, AnyElement, Context, SharedString};
+use heimdall_core::ipc::VtVerdict;
 use heimdall_core::scan::{ModuleResult, ModuleState, ModuleVerdict, MultiScanReport, ScanJobState, ScanJobStatus, ScanModule, ScanTarget};
 
-use super::MainView;
+use super::{Confirm, MainView};
 use crate::app::{now, AppState};
 use crate::format;
 use crate::theme::ThemeColors;
@@ -122,18 +123,18 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .size_full()
         .overflow_y_scroll()
         .child(actions)
-        .children(state.scan_job.as_ref().map(|job| job_card(c, job, cx)))
+        .children(state.scan_job.as_ref().map(|job| job_card(c, state, job, cx)))
         .children(state.file_report.as_ref().map(|(path, report)| {
             widgets::card(c)
                 .child(widgets::heading(c, "Отчёт по файлу"))
-                .child(report_view(c, path, report, None))
+                .child(report_view(c, state, path, report, None, cx))
                 .into_any_element()
         }))
         .child(modules_card(c, state))
         .into_any_element()
 }
 
-fn job_card(c: &ThemeColors, job: &ScanJobStatus, cx: &Context<MainView>) -> AnyElement {
+fn job_card(c: &ThemeColors, state: &AppState, job: &ScanJobStatus, cx: &Context<MainView>) -> AnyElement {
     let (tone, label) = state_label(&job.state);
     let active = job.state.is_active();
     let elapsed = job.finished_at.unwrap_or_else(now).0.saturating_sub(job.started_at.0).max(0) as u64 / 1000;
@@ -189,7 +190,7 @@ fn job_card(c: &ThemeColors, job: &ScanJobStatus, cx: &Context<MainView>) -> Any
         }
     } else {
         for (i, f) in job.findings.iter().enumerate() {
-            card = card.child(report_view(c, &f.path, &f.report, Some(i)));
+            card = card.child(report_view(c, state, &f.path, &f.report, Some(i), cx));
         }
         if job.findings_total as usize > job.findings.len() {
             card = card.child(widgets::muted(c, format!("Показаны первые {} находок; остальные — в тревогах.", job.findings.len())));
@@ -199,10 +200,46 @@ fn job_card(c: &ThemeColors, job: &ScanJobStatus, cx: &Context<MainView>) -> Any
 }
 
 /// Отчёт по одному файлу: «N / M» и вердикт каждого модуля.
-fn report_view(c: &ThemeColors, path: &Path, report: &MultiScanReport, index: Option<usize>) -> AnyElement {
+fn report_view(
+    c: &ThemeColors,
+    state: &AppState,
+    path: &Path,
+    report: &MultiScanReport,
+    index: Option<usize>,
+    cx: &Context<MainView>,
+) -> AnyElement {
     let rows = report.results.iter().map(|r| module_row(c, r));
+    let key = index.map_or("file".into(), |i| i.to_string());
+    let sha = report.sha256;
+    let mut actions = div().flex().flex_wrap().gap_2().child(
+        widgets::button(c, SharedString::from(format!("rq-{key}")), "В карантин…", Tone::Warn).on_click(cx.listener({
+            let path = path.to_path_buf();
+            move |this, _, _, cx| {
+                this.confirm = Some(Confirm::Quarantine { path: path.clone(), alert_id: None });
+                cx.notify();
+            }
+        })),
+    );
+    if state.vt_enabled() {
+        actions = actions
+            .child(
+                widgets::button(c, SharedString::from(format!("rvt-{key}")), "Проверить хеш в VirusTotal", Tone::Neutral)
+                    .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.vt_check(sha, cx)))),
+            )
+            .child(
+                widgets::button(c, SharedString::from(format!("rvts-{key}")), "Отправить файл…", Tone::Neutral).on_click(
+                    cx.listener({
+                        let path = path.to_path_buf();
+                        move |this, _, _, cx| {
+                            this.confirm = Some(Confirm::VtSubmit { path: path.clone() });
+                            cx.notify();
+                        }
+                    }),
+                ),
+            );
+    }
     div()
-        .id(SharedString::from(format!("report-{}", index.map_or("file".into(), |i| i.to_string()))))
+        .id(SharedString::from(format!("report-{key}")))
         .flex()
         .flex_col()
         .gap_1()
@@ -226,7 +263,40 @@ fn report_view(c: &ThemeColors, path: &Path, report: &MultiScanReport, index: Op
             )),
         )
         .children(rows)
+        .children(vt_line(c, state.vt_results.get(&sha), state.vt_queued.contains(&sha)))
+        .child(actions)
         .into_any_element()
+}
+
+/// Строка с вердиктом VirusTotal (свежим или сохранённым).
+pub fn vt_line(c: &ThemeColors, v: Option<&VtVerdict>, queued: bool) -> Option<gpui::Div> {
+    let (tone, text) = match v {
+        Some(v) if !v.found => (Tone::Neutral, "VirusTotal не знает этот файл".to_owned()),
+        Some(v) => {
+            let total = v.malicious + v.suspicious + v.undetected + v.harmless;
+            let tone = if v.malicious > 0 {
+                Tone::Danger
+            } else if v.suspicious > 0 {
+                Tone::Warn
+            } else {
+                Tone::Safe
+            };
+            (tone, format!("вредоносный: {} из {total}, подозрительный: {}", v.malicious, v.suspicious))
+        }
+        None if queued => (Tone::Info, "в очереди: проверим, когда появится сеть или освободится лимит".to_owned()),
+        None => return None,
+    };
+    let when = v.filter(|v| v.from_cache).map(|v| format!(" · сохранённый ответ, {}", format::ago(v.fetched_at, now())));
+    Some(
+        div()
+            .flex()
+            .items_start()
+            .gap_2()
+            .text_sm()
+            .child(div().w(px(110.)).flex_shrink_0().text_color(c.text_muted).child("VirusTotal"))
+            .child(div().size(px(8.)).mt(px(6.)).flex_shrink_0().rounded_full().bg(tone.color(c)))
+            .child(div().flex_1().min_w_0().child(format!("{text}{}", when.unwrap_or_default()))),
+    )
 }
 
 fn module_row(c: &ThemeColors, r: &ModuleResult) -> impl IntoElement {
