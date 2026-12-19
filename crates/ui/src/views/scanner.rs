@@ -9,6 +9,7 @@ use heimdall_core::scan::{ModuleResult, ModuleState, ModuleVerdict, MultiScanRep
 use super::{Confirm, MainView};
 use crate::app::{now, AppState};
 use crate::format;
+use crate::icons::Icon;
 use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
 
@@ -62,7 +63,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
     let running = state.scan_running();
 
     let actions = widgets::card(c)
-        .child(widgets::heading(c, "Проверить"))
+        .child(widgets::card_header(c, Icon::Scan, "Проверить", Some("Быстрая проверка, отдельный файл или папка".into())))
         .child(widgets::muted(
             c,
             "Быстрая проверка смотрит файлы запущенных процессов и автозагрузки, а также «Загрузки», \
@@ -74,13 +75,13 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .child(widgets::button(c, "scan-quick", "Быстрая проверка", Tone::Accent).when(!running, |b| {
+                .child(widgets::button_icon(c, "scan-quick", Icon::Zap, "Быстрая проверка", Tone::Accent).when(!running, |b| {
                     b.on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.start_scan(ScanTarget::Quick, cx))))
                 }))
-                .child(widgets::button(c, "scan-pick-file", "Выбрать файл…", Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
+                .child(widgets::button_icon(c, "scan-pick-file", Icon::File, "Выбрать файл…", Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
                     this.state.update(cx, |s, cx| s.pick_and_scan(false, cx))
                 })))
-                .child(widgets::button(c, "scan-pick-folder", "Выбрать папку…", Tone::Neutral).when(!running, |b| {
+                .child(widgets::button_icon(c, "scan-pick-folder", Icon::Folder, "Выбрать папку…", Tone::Neutral).when(!running, |b| {
                     b.on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.pick_and_scan(true, cx))))
                 })),
         )
@@ -89,7 +90,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
                 .flex()
                 .gap_2()
                 .child(div().flex_1().child(view.scan_path.clone()))
-                .child(widgets::button(c, "scan-path", "Проверить путь", Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
+                .child(widgets::button_icon(c, "scan-path", Icon::Search, "Проверить путь", Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
                     let text = this.scan_path.read(cx).text().to_owned();
                     match parse_path(&text) {
                         Ok(path) => this.state.update(cx, |s, cx| {
@@ -121,7 +122,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .children(state.inspection.as_ref().map(|i| super::inspector::card(c, state, i, cx)))
         .children(state.file_report.as_ref().map(|(path, report)| {
             widgets::card(c)
-                .child(widgets::heading(c, "Отчёт по файлу"))
+                .child(widgets::card_header(c, Icon::File, "Отчёт по файлу", None))
                 .child(report_view(c, state, path, report, None, cx))
                 .into_any_element()
         }))
@@ -145,10 +146,11 @@ fn job_card(c: &ThemeColors, state: &AppState, job: &ScanJobStatus, cx: &Context
                 .flex()
                 .items_center()
                 .gap_3()
+                .child(widgets::icon_tile(c, Icon::Scan, tone, 32.))
                 .child(div().flex_1().min_w_0().truncate().child(widgets::heading(c, job_title(job))))
                 .child(widgets::badge(c, tone, label))
                 .when(active, |d| {
-                    d.child(widgets::button(c, "scan-cancel", "Остановить", Tone::Danger).on_click(cx.listener(|this, _, _, cx| {
+                    d.child(widgets::button_icon(c, "scan-cancel", Icon::Stop, "Остановить", Tone::Danger).on_click(cx.listener(|this, _, _, cx| {
                         this.state.update(cx, |s, cx| s.cancel_scan(cx))
                     })))
                 }),
@@ -173,7 +175,7 @@ fn job_card(c: &ThemeColors, state: &AppState, job: &ScanJobStatus, cx: &Context
             ),
         ))
         .children(job.current.as_ref().filter(|_| active).map(|p| {
-            div().text_xs().text_color(c.text_muted).truncate().child(p.display().to_string())
+            widgets::path_line(c, p.display().to_string())
         }));
 
     if !active && job.skipped > 0 {
@@ -211,7 +213,7 @@ fn report_view(
         .flex_wrap()
         .gap_2()
         .child(
-            widgets::button(c, SharedString::from(format!("ri-{key}")), "Структура файла", Tone::Neutral).on_click(
+            widgets::button_icon(c, SharedString::from(format!("ri-{key}")), Icon::Eye, "Структура файла", Tone::Neutral).on_click(
                 cx.listener({
                     let path = path.to_path_buf();
                     move |this, _, _, cx| {
@@ -221,7 +223,7 @@ fn report_view(
                 }),
             ),
         )
-        .child(widgets::button(c, SharedString::from(format!("rq-{key}")), "В карантин…", Tone::Warn).on_click(
+        .child(widgets::button_icon(c, SharedString::from(format!("rq-{key}")), Icon::Lock, "В карантин", Tone::Warn).on_click(
             cx.listener({
                 let path = path.to_path_buf();
                 move |this, _, _, cx| {
@@ -336,7 +338,7 @@ fn module_row(c: &ThemeColors, r: &ModuleResult) -> impl IntoElement {
 }
 
 fn modules_card(c: &ThemeColors, state: &AppState) -> AnyElement {
-    let mut card = widgets::card(c).child(widgets::heading(c, "Модули"));
+    let mut card = widgets::card(c).child(widgets::card_header(c, Icon::Cpu, "Модули сканера", None));
     if state.scanner_info.is_empty() {
         card = card.child(widgets::muted(c, "Загрузка…"));
     }

@@ -11,6 +11,7 @@ use heimdall_core::network::NetworkEvent;
 use super::MainView;
 use crate::app::{now, AppState};
 use crate::format;
+use crate::icons::Icon;
 use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
 
@@ -42,18 +43,16 @@ fn blockable(ip: IpAddr) -> bool {
 }
 
 pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
-    let tabs = div()
-        .flex()
-        .gap_2()
+    let tabs = widgets::segmented(c)
         .child(
-            widgets::choice(c, "tab-conn", format!("Соединения ({})", state.connections.len()), view.network_tab == Tab::Connections)
+            widgets::segment(c, "tab-conn", format!("Соединения ({})", state.connections.len()), view.network_tab == Tab::Connections)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.network_tab = Tab::Connections;
                     cx.notify();
                 })),
         )
         .child(
-            widgets::choice(c, "tab-rules", format!("Правила фаервола ({})", state.rules.len()), view.network_tab == Tab::Rules)
+            widgets::segment(c, "tab-rules", format!("Правила фаервола ({})", state.rules.len()), view.network_tab == Tab::Rules)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.network_tab = Tab::Rules;
                     cx.notify();
@@ -63,7 +62,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         Tab::Connections => connections(c, state, cx),
         Tab::Rules => rules(view, c, state, cx),
     };
-    div().flex().flex_col().gap_3().size_full().child(tabs).child(body).into_any_element()
+    div().flex().flex_col().gap_4().size_full().child(div().flex().child(tabs)).child(body).into_any_element()
 }
 
 fn connections(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
@@ -76,7 +75,7 @@ fn connections(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> Any
         return widgets::card(c).child(widgets::empty_state(c, "Соединений нет или список ещё загружается")).into_any_element();
     }
     let header = |label: &'static str, w: Option<f32>| {
-        let d = div().text_xs().text_color(c.text_muted).child(label);
+        let d = div().child(label);
         match w {
             Some(w) => d.w(px(w)).flex_shrink_0(),
             None => d.flex_1().min_w_0(),
@@ -100,10 +99,13 @@ fn connections(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> Any
                         .flex()
                         .items_center()
                         .gap_2()
-                        .h(px(30.))
-                        .px_3()
+                        .h(px(36.))
+                        .px_4()
                         .text_sm()
-                        .child(div().w(px(180.)).flex_shrink_0().truncate().child(name))
+                        .border_b_1()
+                        .border_color(c.border_subtle.with_alpha(0.5))
+                        .hover(|s| s.bg(c.bg_hover()))
+                        .child(div().w(px(180.)).flex_shrink_0().truncate().font_weight(gpui::FontWeight::MEDIUM).child(name))
                         .child(div().w(px(44.)).flex_shrink_0().text_color(c.text_muted).child(format::protocol(n.protocol)))
                         .child(div().w(px(190.)).flex_shrink_0().truncate().text_color(c.text_muted).child(n.local.to_string()))
                         .child(div().flex_1().min_w_0().truncate().child(match (&n.remote_host, n.remote) {
@@ -113,7 +115,7 @@ fn connections(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> Any
                         }))
                         .child(div().w(px(96.)).flex_shrink_0().text_color(c.text_muted).child(format::conn_state(n.state)))
                         .child(div().w(px(110.)).flex_shrink_0().children(remote_ip.map(|ip| {
-                            widgets::button(c, ("block", ix), "Блокировать", Tone::Danger).on_click(cx.listener(move |this, _, _, cx| {
+                            widgets::small_button_icon(c, ("block", ix), Icon::Ban, "Блокировать", Tone::Danger).on_click(cx.listener(move |this, _, _, cx| {
                                 this.state.update(cx, |s, cx| s.block_remote(ip, None, cx))
                             }))
                         })))
@@ -129,13 +131,8 @@ fn connections(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> Any
         .p_0()
         .gap_0()
         .child(
-            div()
-                .flex()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .border_b_1()
-                .border_color(c.border_subtle)
+            widgets::table_header(c)
+                .border_t_0()
                 .child(header("Процесс", Some(180.)))
                 .child(header("Прот.", Some(44.)))
                 .child(header("Локальный адрес", Some(190.)))
@@ -150,7 +147,7 @@ fn connections(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> Any
 fn rules(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
     let now = now();
     let add = widgets::card(c)
-        .child(widgets::heading(c, "Заблокировать адрес"))
+        .child(widgets::card_header(c, Icon::Ban, "Заблокировать адрес", Some("IP или подсеть: правило WFP на вход и выход".into())))
         .child(widgets::muted(
             c,
             "Входящие и исходящие соединения с адресом будут запрещены на уровне WFP. Правила снимаются, \
@@ -161,7 +158,7 @@ fn rules(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainVi
                 .flex()
                 .gap_2()
                 .child(div().flex_1().child(view.block_input.clone()))
-                .child(widgets::button(c, "block-add", "Заблокировать", Tone::Accent).on_click(cx.listener(|this, _, _, cx| {
+                .child(widgets::button_icon(c, "block-add", Icon::Ban, "Заблокировать", Tone::Accent).on_click(cx.listener(|this, _, _, cx| {
                     let text = this.block_input.read(cx).text().to_owned();
                     match parse_target(&text) {
                         Ok((ip, prefix)) => {
@@ -176,7 +173,7 @@ fn rules(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainVi
                 }))),
         );
 
-    let mut list = widgets::card(c).child(widgets::heading(c, "Действующие правила"));
+    let mut list = widgets::card(c).child(widgets::card_header(c, Icon::List, "Действующие правила", None));
     if state.rules.is_empty() {
         list = list.child(widgets::muted(c, "Правил нет"));
     }

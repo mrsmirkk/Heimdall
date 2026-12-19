@@ -3,9 +3,9 @@
 //! `AppState` живёт всё время работы процесса; окно (`MainView`) можно закрыть
 //! в трей и открыть снова — данные и подписка на события при этом не теряются.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use gpui::{
@@ -55,6 +55,16 @@ fn file_name(path: &std::path::Path) -> String {
 
 pub const APP_ID: &str = "Heimdall.Security";
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
+/// Сколько замеров нагрузки держать для графика мониторинга (3 мин при опросе раз в 2 с).
+pub const LOAD_HISTORY: usize = 90;
+
+/// Замер для графика мониторинга: суммарная загрузка CPU процессами, их число и соединения.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoadSample {
+    pub cpu: f32,
+    pub processes: u32,
+    pub connections: u32,
+}
 const MAX_ALERTS: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +137,9 @@ pub struct AppState {
     pub status: Option<DaemonStatus>,
     pub alerts: Vec<SecurityAlert>,
     pub processes: Vec<ProcessRow>,
+    /// История нагрузки для графика на «Обзоре», новые замеры в конце.
+    pub load: VecDeque<LoadSample>,
+    last_sample: Option<Instant>,
     pub details: Option<ProcessDetails>,
     pub selected_pid: Option<u32>,
     pub connections: Vec<NetworkEvent>,
@@ -200,6 +213,8 @@ impl AppState {
             status: None,
             alerts: Vec::new(),
             processes: Vec::new(),
+            load: VecDeque::with_capacity(LOAD_HISTORY),
+            last_sample: None,
             details: None,
             selected_pid: None,
             connections: Vec::new(),
@@ -382,14 +397,12 @@ impl AppState {
                 }
             });
         }
+        // Список процессов нужен всегда: из него строится график мониторинга.
+        self.fetch_processes(cx);
         match self.screen {
             Screen::Overview => {}
-            Screen::Processes => {
-                self.fetch_processes(cx);
-                self.fetch_details(cx);
-            }
+            Screen::Processes => self.fetch_details(cx),
             Screen::Network => {
-                self.fetch_processes(cx);
                 self.fetch(Fetch::Connections, ClientRequest::ListConnections, cx, |s, b| {
                     if let ResponseBody::Connections(c) = b {
                         s.connections = c;
@@ -430,8 +443,28 @@ impl AppState {
         self.fetch(Fetch::Processes, ClientRequest::ListProcesses, cx, |s, b| {
             if let ResponseBody::Processes(p) = b {
                 s.processes = p;
+                s.record_load();
             }
         });
+    }
+
+    fn record_load(&mut self) {
+        let sample = LoadSample {
+            cpu: self.processes.iter().map(|p| p.info.cpu_percent).sum::<f32>().clamp(0.0, 100.0),
+            processes: self.processes.len() as u32,
+            connections: self.processes.iter().map(|p| p.connection_count).sum(),
+        };
+        // Внеочередные запросы (переход между экранами) не растягивают шкалу времени.
+        let fresh = self.last_sample.is_some_and(|t| t.elapsed() < REFRESH_EVERY.mul_f32(0.75));
+        if fresh && let Some(last) = self.load.back_mut() {
+            *last = sample;
+            return;
+        }
+        if self.load.len() == LOAD_HISTORY {
+            self.load.pop_front();
+        }
+        self.load.push_back(sample);
+        self.last_sample = Some(Instant::now());
     }
 
     fn fetch_details(&mut self, cx: &mut Context<Self>) {
@@ -1015,7 +1048,7 @@ impl gpui::Global for AppGlobal {}
 pub fn run(ui_config: UiConfig, themes: ThemeRegistry) {
     // Выход решаем сами (`window_closed`): по умолчанию gpui на Windows завершает
     // приложение с закрытием последнего окна, и трей бы не работал.
-    gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit).run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(crate::icons::Assets).with_quit_mode(gpui::QuitMode::Explicit).run(move |cx: &mut App| {
         cx.set_app_identity(APP_ID, "Heimdall");
         let state = cx.new(|cx| AppState::new(ui_config, themes, cx));
         // Состояние живёт до выхода, а не до закрытия окна: трей и подписка на события

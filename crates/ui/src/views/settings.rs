@@ -4,12 +4,13 @@
 //! Ключи уходят в службу и хранятся там под DPAPI; UI их не сохраняет и после
 //! отправки стирает из поля ввода.
 
-use gpui::{div, prelude::*, AnyElement, Context, Entity, SharedString};
+use gpui::{div, prelude::*, px, AnyElement, Context, Entity, SharedString};
 use heimdall_core::alert::Severity;
 use heimdall_core::theme::{ThemeFamily, ThemeMode};
 
 use super::MainView;
 use crate::app::AppState;
+use crate::icons::{icon, Icon};
 use crate::theme::{builtin_family, ThemeColors};
 use crate::widgets::{self, TextField, Tone};
 
@@ -63,23 +64,23 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
 
 fn theme_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
     let sel = &state.ui_config.theme;
-    let families = div().flex().flex_wrap().gap_2().children(ThemeFamily::ALL.into_iter().map(|family| {
+    let families = div().flex().flex_wrap().gap_3().children(ThemeFamily::ALL.into_iter().map(|family| {
         let selected = sel.custom.is_none() && sel.family == family;
-        widgets::choice(c, SharedString::from(format!("family-{family:?}")), family.display_name(), selected).on_click(cx.listener(
-            move |this, _, _, cx| {
+        let f = builtin_family(family);
+        theme_tile(c, SharedString::from(format!("family-{family:?}")), family.display_name(), &f.dark.colors, &f.light.colors, selected)
+            .on_click(cx.listener(move |this, _, _, cx| {
                 this.state.update(cx, |s, cx| {
                     s.update_ui_config(cx, |u| {
                         u.theme.family = family;
                         u.theme.custom = None;
                     })
                 })
-            },
-        ))
+            }))
     }));
 
-    let modes = div().flex().gap_2().children(
+    let modes = widgets::segmented(c).children(
         [(ThemeMode::System, "Как в системе"), (ThemeMode::Dark, "Тёмная"), (ThemeMode::Light, "Светлая")].into_iter().map(|(mode, label)| {
-            widgets::choice(c, SharedString::from(format!("mode-{mode:?}")), label, sel.mode == mode).on_click(cx.listener(
+            widgets::segment(c, SharedString::from(format!("mode-{mode:?}")), label, sel.mode == mode).on_click(cx.listener(
                 move |this, _, _, cx| this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.theme.mode = mode)),
             ))
         }),
@@ -87,40 +88,125 @@ fn theme_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl
 
     let alt = builtin_family(sel.family).dark_alt.filter(|_| sel.custom.is_none()).map(|alt| {
         let on = sel.dark_alternate;
-        widgets::choice(c, "dark-alt", format!("Тёмный вариант: {}", alt.name), on).on_click(cx.listener(move |this, _, _, cx| {
+        widgets::switch_row(
+            c,
+            "dark-alt",
+            format!("Тёмный вариант: {}", alt.name),
+            Some("Альтернативная тёмная палитра этого семейства".into()),
+            on,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
             this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.theme.dark_alternate = !on))
         }))
     });
 
     let customs = state.themes.custom_themes();
     let custom_row = (!customs.is_empty()).then(|| {
-        div().flex().flex_wrap().gap_2().children(customs.iter().map(|t| {
+        div().flex().flex_wrap().gap_3().children(customs.iter().map(|t| {
             let id = t.id.clone();
             let selected = sel.custom.as_deref() == Some(t.id.as_str());
-            widgets::choice(c, SharedString::from(format!("custom-{}", t.id)), t.name.clone(), selected).on_click(cx.listener(
-                move |this, _, _, cx| {
+            let dark = t.dark.as_ref().or(t.light.as_ref()).map(|v| v.colors).unwrap_or(*c);
+            let light = t.light.as_ref().or(t.dark.as_ref()).map(|v| v.colors).unwrap_or(*c);
+            theme_tile(c, SharedString::from(format!("custom-{}", t.id)), t.name.clone(), &dark, &light, selected).on_click(
+                cx.listener(move |this, _, _, cx| {
                     let id = id.clone();
                     this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.theme.custom = Some(id)))
-                },
-            ))
+                }),
+            )
         }))
     });
 
     let dir = crate::config::themes_dir(&state.ui_config);
     widgets::card(c)
-        .child(widgets::heading(c, "Тема"))
+        .child(widgets::card_header(c, Icon::Palette, "Оформление", Some("Цветовая схема и яркость интерфейса".into())))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_4()
+                .child(div().text_sm().text_color(c.text_primary).child("Яркость"))
+                .child(modes),
+        )
+        .children(alt)
+        .child(widgets::section_label(c, "Цветовая схема"))
         .child(families)
-        .child(div().flex().flex_wrap().gap_2().child(modes).children(alt))
-        .children(custom_row.map(|r| div().flex().flex_col().gap_2().child(widgets::muted(c, "Свои темы")).child(r)))
+        .children(custom_row.map(|r| div().flex().flex_col().gap_2().child(widgets::section_label(c, "Свои темы")).child(r)))
         .child(widgets::muted(c, format!("Свои темы (TOML/JSON) читаются из {} при запуске.", dir.display())))
+}
+
+/// Плитка темы: слева тёмный вариант, справа светлый.
+fn theme_tile(
+    c: &ThemeColors,
+    id: SharedString,
+    name: impl Into<SharedString>,
+    dark: &ThemeColors,
+    light: &ThemeColors,
+    selected: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let half = |v: &ThemeColors| {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .gap(px(5.))
+            .p(px(7.))
+            .bg(v.bg_base)
+            .child(div().h(px(9.)).w_full().rounded(px(3.)).bg(v.bg_surface).border_1().border_color(v.border_subtle))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(3.))
+                    .child(widgets::dot(v.accent, 7.))
+                    .child(widgets::dot(v.status_safe, 7.))
+                    .child(widgets::dot(v.status_warn, 7.))
+                    .child(widgets::dot(v.status_danger, 7.)),
+            )
+            .child(div().h(px(4.)).w(px(36.)).rounded_full().bg(v.text_muted.with_alpha(0.7)))
+    };
+    let hover = c.border_subtle.mix(c.text_primary, 0.3);
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .w(px(152.))
+        .rounded(px(9.))
+        .overflow_hidden()
+        .bg(c.bg_surface)
+        .border_2()
+        .border_color(if selected { c.accent } else { c.border_subtle })
+        .cursor_pointer()
+        .when(!selected, |d| d.hover(move |s| s.border_color(hover)))
+        .child(div().flex().h(px(52.)).child(half(dark)).child(half(light)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px(px(10.))
+                .py(px(7.))
+                .border_t_1()
+                .border_color(c.border_subtle)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(c.text_primary)
+                        .when(selected, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .child(name.into()),
+                )
+                .when(selected, |d| d.child(icon(Icon::CheckCircle, 15., c.accent))),
+        )
 }
 
 fn behaviour_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
     let cfg = &state.ui_config;
-    let severities = div().flex().gap_2().children(
+    let severities = widgets::segmented(c).children(
         [(Severity::Info, "Все"), (Severity::Warning, "Внимание и выше"), (Severity::Critical, "Только критичные")].into_iter().map(
             |(sev, label)| {
-                widgets::choice(c, SharedString::from(format!("toast-{sev:?}")), label, cfg.toast_min_severity == sev).on_click(
+                widgets::segment(c, SharedString::from(format!("toast-{sev:?}")), label, cfg.toast_min_severity == sev).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.toast_min_severity = sev))
                     }),
@@ -131,21 +217,41 @@ fn behaviour_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> 
     let tray = cfg.minimize_to_tray;
     let tray_available = state.has_tray();
     widgets::card(c)
-        .child(widgets::heading(c, "Уведомления и окно"))
-        .child(widgets::muted(c, "Системные уведомления о тревогах:"))
-        .child(severities)
+        .child(widgets::card_header(c, Icon::Bell, "Уведомления и окно", None))
         .child(
-            div().flex().gap_2().child(
-                widgets::choice(c, "tray", "Закрытие окна сворачивает в трей", tray && tray_available).on_click(cx.listener(
-                    move |this, _, _, cx| this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.minimize_to_tray = !tray)),
-                )),
-            ),
+            div()
+                .flex()
+                .items_center()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .child(div().text_sm().text_color(c.text_primary).child("Системные уведомления"))
+                        .child(div().text_xs().text_color(c.text_muted).child("О каких тревогах сообщать всплывающим окном")),
+                )
+                .child(severities),
         )
-        .when(!tray_available, |d| d.child(widgets::muted(c, "Значок в трее недоступен: закрытие окна завершит программу.")))
+        .child(widgets::divider(c))
+        .child(
+            widgets::switch_row(
+                c,
+                "tray",
+                "Сворачивать в трей при закрытии",
+                Some(if tray_available {
+                    "Окно закрывается, защита и уведомления продолжают работать".into()
+                } else {
+                    "Значок в трее недоступен: закрытие окна завершит программу".into()
+                }),
+                tray && tray_available,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.minimize_to_tray = !tray)))),
+        )
 }
 
 fn feeds_card(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
-    let mut card = widgets::card(c).child(widgets::heading(c, "Ключи доступа к фидам")).child(widgets::muted(
+    let mut card = widgets::card(c).child(widgets::card_header(c, Icon::Key, "Ключи доступа к источникам", None)).child(widgets::muted(
         c,
         "Некоторые источники (abuse.ch) требуют бесплатный ключ. Ключ хранится в службе в зашифрованном \
          виде (DPAPI) и не показывается после сохранения. Пустое значение удаляет ключ. Нужны права администратора.",
@@ -173,9 +279,9 @@ fn feeds_card(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().w(gpui::px(220.)).flex_shrink_0().text_sm().child(f.name.clone()))
+                        .child(div().w(gpui::px(280.)).flex_shrink_0().text_sm().text_color(c.text_primary).child(f.name.clone()))
                         .child(div().flex_1().child(f.field.clone()))
-                        .child(widgets::button(c, SharedString::from(format!("feed-key-{i}")), "Сохранить", Tone::Accent).on_click(
+                        .child(widgets::button(c, SharedString::from(format!("feed-key-{i}")), "Сохранить", Tone::Neutral).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 let Some(field) = this.settings.feed_keys.iter().find(|f| f.source_id == id).map(|f| f.field.clone())
                                 else {
@@ -211,6 +317,7 @@ fn vt_card(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<Main
                 .flex()
                 .items_center()
                 .gap_3()
+                .child(widgets::icon_tile(c, Icon::Cloud, Tone::Accent, 32.))
                 .child(div().flex_1().child(widgets::heading(c, "VirusTotal")))
                 .children(enabled.filter(|_| state.daemon_config.is_some()).map(|on| {
                     let (label, tone) = if on { ("Выключить", Tone::Neutral) } else { ("Включить", Tone::Accent) };
@@ -230,7 +337,7 @@ fn vt_card(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<Main
                 .flex()
                 .gap_2()
                 .child(div().flex_1().child(view.settings.vt_key.clone()))
-                .child(widgets::button(c, "vt-save", "Сохранить ключ", Tone::Accent).on_click(cx.listener(|this, _, _, cx| {
+                .child(widgets::button(c, "vt-save", "Сохранить ключ", Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
                     let key = this.settings.vt_key.update(cx, |f, cx| f.take(cx));
                     this.state.update(cx, |s, cx| s.set_vt_key(key.trim().to_owned(), cx));
                 }))),

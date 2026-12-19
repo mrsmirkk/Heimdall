@@ -548,6 +548,8 @@ pub struct UiConfig {
     /// Toast показывает UI/трей-процесс в сессии пользователя: служба в Session 0
     /// не может выводить уведомления на рабочий стол.
     pub toast_min_severity: Severity,
+    /// Боковое меню свёрнуто до иконок.
+    pub sidebar_collapsed: bool,
 }
 
 impl Default for UiConfig {
@@ -557,6 +559,7 @@ impl Default for UiConfig {
             custom_themes_dir: None,
             minimize_to_tray: true,
             toast_min_severity: Severity::Warning,
+            sidebar_collapsed: false,
         }
     }
 }

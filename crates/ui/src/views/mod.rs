@@ -18,7 +18,8 @@ use gpui::{
 use heimdall_core::theme::Appearance;
 
 use crate::app::{AppState, Connection, Screen};
-use crate::theme::ThemeColors;
+use crate::icons::{icon, Icon};
+use crate::theme::{Rgba, ThemeColors};
 use crate::widgets::{self, Colors, TextField, Tone};
 
 #[cfg(target_os = "windows")]
@@ -101,7 +102,7 @@ impl MainView {
     }
 
     fn sync_theme(&mut self, cx: &mut Context<Self>) {
-        let colors = self.state.read(cx).theme(self.appearance).colors;
+        let colors = self.state.read(cx).theme(self.appearance).colors.for_ui();
         if cx.try_global::<Colors>().map(|c| c.0) != Some(colors) {
             cx.set_global(Colors(colors));
         }
@@ -110,76 +111,127 @@ impl MainView {
     fn sidebar(&self, c: &ThemeColors, state: &AppState, cx: &Context<Self>) -> impl IntoElement {
         let unread = state.status.as_ref().map(|s| s.unacknowledged_alerts).unwrap_or(0);
         let baseline = state.status.as_ref().map(|s| s.baseline_changes).unwrap_or(0);
+        let quarantined = state.status.as_ref().map(|s| s.quarantine_items).unwrap_or(0);
+        let collapsed = state.ui_config.sidebar_collapsed;
         let hover = c.bg_hover();
+        let toggle = widgets::ghost_icon_button(c, "sidebar-toggle", Icon::Menu, 40.)
+            .tooltip(tip(c, if collapsed { "Развернуть меню" } else { "Свернуть меню" }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.sidebar_collapsed = !collapsed))
+            }));
         div()
             .flex()
             .flex_col()
-            .w(px(210.))
+            .w(px(if collapsed { SIDEBAR_COLLAPSED } else { SIDEBAR_EXPANDED }))
             .flex_shrink_0()
             .h_full()
+            .overflow_hidden()
             .bg(c.bg_base)
             .border_r_1()
             .border_color(c.border_subtle)
-            .p_3()
-            .gap_1()
+            .px_3()
+            .pt_3()
+            .pb_3()
+            .gap(px(2.))
+            // Как в Defender: «гамбургер» сверху, рядом — название, когда меню развёрнуто.
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_2()
                     .pb_4()
-                    .child(div().size(px(10.)).rounded_full().bg(c.accent))
-                    .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child("Heimdall")),
+                    .child(toggle)
+                    .when(!collapsed, |d| {
+                        d.child(icon(Icon::Shield, 18., c.accent))
+                            .child(div().text_base().font_weight(gpui::FontWeight::BOLD).text_color(c.text_primary).child("Heimdall"))
+                    }),
             )
             .children(Screen::ALL.into_iter().map(|screen| {
                 let selected = state.screen == screen;
-                let counter = match screen {
-                    Screen::Overview => unread,
-                    Screen::Autorun => baseline,
-                    _ => 0,
+                let (counter, tone) = match screen {
+                    Screen::Overview => (unread, Tone::Danger),
+                    Screen::Autorun => (baseline, Tone::Warn),
+                    Screen::Quarantine => (quarantined, Tone::Neutral),
+                    _ => (0, Tone::Neutral),
                 };
-                div()
+                let fg = if selected { c.text_primary } else { c.text_muted };
+                let text_hover = c.text_primary;
+                let glyph = div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(icon(screen_icon(screen), 18., fg))
+                    // Свёрнутое меню: счётчик — точкой на углу иконки.
+                    .when(collapsed && counter > 0 && tone != Tone::Neutral, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(-3.))
+                                .right(px(-4.))
+                                .size(px(9.))
+                                .rounded_full()
+                                .bg(tone.color(c))
+                                .border_2()
+                                .border_color(if selected { c.bg_active() } else { c.bg_base }),
+                        )
+                    });
+                let mut item = div()
                     .id(SharedString::from(format!("nav-{screen:?}")))
+                    .relative()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py(px(7.))
-                    .rounded_md()
+                    .gap_3()
+                    .h(px(40.))
+                    .px(px(11.))
+                    .rounded(px(widgets::RADIUS_CONTROL))
                     .text_sm()
+                    .whitespace_nowrap()
                     .cursor_pointer()
-                    .when(selected, |d| d.bg(c.bg_selected()).text_color(c.text_primary))
-                    .when(!selected, |d| d.text_color(c.text_muted).hover(move |s| s.bg(hover)))
-                    .child(screen.title())
-                    .when(counter > 0, |d| d.child(widgets::badge(c, Tone::Warn, counter.to_string())))
+                    .text_color(fg)
+                    .when(selected, |d| {
+                        d.bg(c.bg_active()).font_weight(gpui::FontWeight::SEMIBOLD).child(
+                            div().absolute().left(px(0.)).top(px(11.)).w(px(3.)).h(px(18.)).rounded_full().bg(c.accent),
+                        )
+                    })
+                    .when(!selected, |d| d.hover(move |s| s.bg(hover).text_color(text_hover)))
+                    .child(glyph)
+                    .when(!collapsed, |d| {
+                        d.child(div().flex_1().child(screen.title()))
+                            .when(counter > 0, |d| d.child(counter_pill(c, counter, tone, selected)))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.confirm = None;
                         this.state.update(cx, |s, cx| s.navigate(screen, cx));
-                    }))
+                    }));
+                if collapsed {
+                    let label = if counter > 0 { format!("{} · {counter}", screen.title()) } else { screen.title().to_string() };
+                    item = item.tooltip(tip(c, label));
+                }
+                item
             }))
             .child(div().flex_1())
-            .child(connection_line(c, &state.connection))
+            .child(connection_card(c, &state.connection, collapsed))
     }
 
     fn notice_bar(&self, c: &ThemeColors, state: &AppState, cx: &Context<Self>) -> Option<AnyElement> {
         let notice = state.notice.as_ref()?;
-        let tone = if notice.error { Tone::Danger } else { Tone::Safe };
+        let (tone, ic) = if notice.error { (Tone::Danger, Icon::XCircle) } else { (Tone::Safe, Icon::CheckCircle) };
         let color = tone.color(c);
+        let hover = c.bg_active();
         Some(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_4()
-                .py_2()
-                .rounded_md()
-                .bg(color.with_alpha(0.12))
-                .border_1()
-                .border_color(color.with_alpha(0.4))
+            banner(c, color)
+                .child(icon(ic, 18., color))
                 .child(div().flex_1().min_w_0().text_sm().text_color(c.text_primary).child(notice.text.clone()))
                 .child(
-                    widgets::button(c, "notice-close", "Скрыть", Tone::Neutral)
+                    div()
+                        .id("notice-close")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.))
+                        .rounded(px(widgets::RADIUS_CONTROL))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .child(icon(Icon::X, 16., c.text_muted))
                         .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.dismiss_notice(cx)))),
                 )
                 .into_any_element(),
@@ -188,70 +240,76 @@ impl MainView {
 
     fn confirm_bar(&self, c: &ThemeColors, cx: &Context<Self>) -> Option<AnyElement> {
         let confirm = self.confirm.clone()?;
-        let (text, action) = match &confirm {
+        // Вопрос — заголовком, объект (путь, процесс) — отдельной строкой, последствия — мелко.
+        let (title, subject, detail, action): (&str, Option<String>, String, &str) = match &confirm {
             Confirm::Kill { pid, name } => (
-                format!("Завершить «{name}» (PID {pid})? Несохранённые данные процесса будут потеряны."),
+                "Завершить процесс?",
+                Some(format!("{name} (PID {pid})")),
+                "Несохранённые данные процесса будут потеряны.".into(),
                 "Завершить",
             ),
             Confirm::AcceptBaseline { changes } => (
+                "Принять текущую автозагрузку как эталон?",
+                None,
                 format!(
-                    "Принять текущую автозагрузку как эталон? {changes} изменений перестанут считаться новыми. \
-                     Делайте это, только если все изменения вам знакомы."
+                    "{changes} изменений перестанут считаться новыми. Делайте это, только если все изменения вам знакомы."
                 ),
                 "Принять",
             ),
             Confirm::Quarantine { path, .. } => (
-                format!(
-                    "Переместить в карантин {}? Файл будет удалён с этого места и сохранён в зашифрованном виде; \
-                     его можно будет восстановить.",
-                    path.display()
-                ),
+                "Переместить в карантин?",
+                Some(path.display().to_string()),
+                "Файл будет удалён с этого места и сохранён в зашифрованном виде; его можно будет восстановить.".into(),
                 "В карантин",
             ),
             Confirm::Restore { path, .. } => (
-                format!(
-                    "Восстановить {}? Если файл вредоносный, он снова сможет навредить. \
-                     Восстанавливайте, только если уверены, что это ложная тревога.",
-                    path.display()
-                ),
+                "Восстановить файл из карантина?",
+                Some(path.display().to_string()),
+                "Если файл вредоносный, он снова сможет навредить. Восстанавливайте, только если уверены, что это ложная тревога."
+                    .into(),
                 "Восстановить",
             ),
             Confirm::DeleteQuarantine { name, .. } => (
-                format!("Удалить «{name}» из карантина навсегда? Восстановить его будет нельзя."),
+                "Удалить из карантина навсегда?",
+                Some(name.clone()),
+                "Восстановить файл будет нельзя.".into(),
                 "Удалить навсегда",
             ),
             Confirm::VtSubmit { path } => (
-                format!(
-                    "Отправить содержимое {} в VirusTotal? Файл станет доступен исследователям VirusTotal \
-                     и его клиентам. Не отправляйте документы с личными или рабочими данными. \
-                     Путь и имя файла не передаются.",
-                    path.display()
-                ),
+                "Отправить файл в VirusTotal?",
+                Some(path.display().to_string()),
+                "Файл станет доступен исследователям VirusTotal и его клиентам. Не отправляйте документы с личными \
+                 или рабочими данными. Путь и имя файла не передаются."
+                    .into(),
                 "Отправить",
             ),
             Confirm::Sandbox { path, .. } => (
-                format!(
-                    "Запустить {} в Песочнице Windows? Сеть, буфер обмена и устройства отключены, файл \
-                     смонтирован только для чтения; всё внутри исчезнет после закрытия окна. \
-                     Поведение не записывается автоматически — наблюдайте в окне песочницы.",
-                    path.display()
-                ),
+                "Запустить в Песочнице Windows?",
+                Some(path.display().to_string()),
+                "Сеть, буфер обмена и устройства отключены, файл смонтирован только для чтения; всё внутри исчезнет \
+                 после закрытия окна. Поведение не записывается автоматически — наблюдайте в окне песочницы."
+                    .into(),
                 "Запустить",
             ),
         };
+        let text = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child(title))
+            .children(subject.map(|s| {
+                if widgets::looks_like_path(&s) {
+                    widgets::path_line(c, s).font_family(widgets::MONO_FONT).text_color(c.text_primary)
+                } else {
+                    div().text_sm().text_color(c.text_primary).child(s)
+                }
+            }))
+            .child(div().text_xs().text_color(c.text_muted).child(detail));
         Some(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_4()
-                .py_2()
-                .rounded_md()
-                .bg(c.status_warn.with_alpha(0.12))
-                .border_1()
-                .border_color(c.status_warn.with_alpha(0.5))
-                .child(div().flex_1().min_w_0().text_sm().text_color(c.text_primary).child(text))
-                .child(widgets::button(c, "confirm-yes", action, Tone::Danger).on_click(cx.listener(
+            banner(c, c.status_warn)
+                .child(icon(Icon::AlertTriangle, 18., c.status_warn))
+                .child(div().flex_1().min_w_0().child(text))
+                .child(widgets::button_solid(c, "confirm-yes", action, Tone::Danger).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.confirm = None;
                         match &confirm {
@@ -295,21 +353,134 @@ impl MainView {
     }
 }
 
-fn connection_line(c: &ThemeColors, conn: &Connection) -> impl IntoElement {
-    let (tone, text): (Tone, SharedString) = match conn {
-        Connection::Connecting => (Tone::Neutral, "Подключение к службе…".into()),
-        Connection::Online { daemon_version } => (Tone::Safe, format!("Служба {daemon_version}").into()),
-        Connection::Offline => (Tone::Danger, "Служба недоступна".into()),
+fn connection_card(c: &ThemeColors, conn: &Connection, collapsed: bool) -> AnyElement {
+    let (tone, title, hint): (Tone, SharedString, &str) = match conn {
+        Connection::Connecting => (Tone::Neutral, "Подключение…".into(), "к службе heimdalld"),
+        Connection::Online { daemon_version } => (Tone::Safe, format!("Служба {daemon_version}").into(), "работает"),
+        Connection::Offline => (Tone::Danger, "Служба недоступна".into(), "повтор каждые несколько секунд"),
     };
+    if collapsed {
+        return div()
+            .id("connection")
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(40.))
+            .child(widgets::dot(tone.color(c), 8.))
+            .tooltip(tip(c, format!("{title} — {hint}")))
+            .into_any_element();
+    }
     div()
         .flex()
         .items_center()
-        .gap_2()
-        .px_2()
+        .gap_3()
+        .p_3()
+        .rounded(px(widgets::RADIUS_CONTROL + 2.))
+        .bg(c.bg_surface)
+        .border_1()
+        .border_color(c.border_subtle)
+        .child(widgets::dot(tone.color(c), 8.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child(title))
+                .child(div().text_xs().text_color(c.text_muted).child(hint)),
+        )
+        .into_any_element()
+}
+
+const SIDEBAR_EXPANDED: f32 = 236.;
+/// Ширина свёрнутого меню: отступы 12 + кнопка 40 + 12.
+const SIDEBAR_COLLAPSED: f32 = 65.;
+
+/// Всплывающая подсказка (для свёрнутого меню).
+fn tip(c: &ThemeColors, text: impl Into<SharedString>) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
+    let text = text.into();
+    let colors = *c;
+    move |_, cx| cx.new(|_| Tip { text: text.clone(), colors }).into()
+}
+
+struct Tip {
+    text: SharedString,
+    colors: ThemeColors,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        let c = &self.colors;
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(widgets::RADIUS_CONTROL))
+            .bg(c.bg_elevated)
+            .border_1()
+            .border_color(c.border_subtle)
+            .shadow_md()
+            .text_xs()
+            .text_color(c.text_primary)
+            .child(self.text.clone())
+    }
+}
+
+/// Счётчик в навигации: число приглушённым текстом; если требует внимания —
+/// цветная точка перед ним. Без заливок, чтобы меню оставалось спокойным.
+fn counter_pill(c: &ThemeColors, n: u32, tone: Tone, selected: bool) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
         .text_xs()
-        .text_color(c.text_muted)
-        .child(div().size(px(8.)).rounded_full().bg(tone.color(c)))
-        .child(text)
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(if selected { c.text_primary } else { c.text_muted })
+        .when(tone != Tone::Neutral, |d| d.child(widgets::dot(tone.color(c), 6.)))
+        .child(if n > 99 { "99+".to_string() } else { n.to_string() })
+}
+
+/// Плашка уведомления/подтверждения: обычная поверхность и цветная полоса слева.
+fn banner(c: &ThemeColors, color: Rgba) -> gpui::Div {
+    div()
+        .relative()
+        .overflow_hidden()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_3()
+        .pl_5()
+        .pr_2()
+        .py_2()
+        .min_h(px(48.))
+        .rounded(px(widgets::RADIUS_CARD))
+        .bg(c.bg_surface)
+        .border_1()
+        .border_color(c.border_subtle)
+        .shadow_xs()
+        .child(div().absolute().left_0().top_0().bottom_0().w(px(4.)).bg(color))
+}
+
+pub fn screen_icon(screen: Screen) -> Icon {
+    match screen {
+        Screen::Overview => Icon::ShieldCheck,
+        Screen::Processes => Icon::Activity,
+        Screen::Network => Icon::Globe,
+        Screen::Scanner => Icon::Scan,
+        Screen::Autorun => Icon::Autorun,
+        Screen::Quarantine => Icon::Archive,
+        Screen::Settings => Icon::Settings,
+    }
+}
+
+fn screen_subtitle(screen: Screen) -> &'static str {
+    match screen {
+        Screen::Overview => "Состояние защиты и последние события",
+        Screen::Processes => "Запущенные программы и оценка их риска",
+        Screen::Network => "Сетевые соединения, блокировки и правила фаервола",
+        Screen::Scanner => "Проверка файлов и папок по требованию",
+        Screen::Autorun => "Что запускается вместе с Windows и что изменилось",
+        Screen::Quarantine => "Изолированные файлы: зашифрованы и не могут запуститься",
+        Screen::Settings => "Внешний вид, уведомления, источники угроз и VirusTotal",
+    }
 }
 
 impl Render for MainView {
@@ -353,9 +524,18 @@ impl Render for MainView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .p_5()
-                    .gap_3()
-                    .child(div().text_2xl().font_weight(gpui::FontWeight::SEMIBOLD).child(screen.title()))
+                    .px_8()
+                    .pt_6()
+                    .pb_5()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(div().text_size(px(26.)).font_weight(gpui::FontWeight::SEMIBOLD).child(screen.title()))
+                            .child(div().text_sm().text_color(c.text_muted).child(screen_subtitle(screen))),
+                    )
                     .children(confirm)
                     .children(notice)
                     .child(div().flex().flex_col().flex_1().min_h_0().child(body)),
@@ -365,7 +545,14 @@ impl Render for MainView {
 
 fn offline_screen(c: &ThemeColors) -> AnyElement {
     widgets::card(c)
-        .child(widgets::heading(c, "Служба Heimdall недоступна"))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(widgets::icon_tile(c, Icon::ShieldOff, Tone::Danger, 40.))
+                .child(widgets::heading(c, "Служба Heimdall недоступна")),
+        )
         .child(widgets::muted(
             c,
             "Интерфейс не нашёл службу heimdalld. Проверьте, что она установлена и запущена \

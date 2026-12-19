@@ -6,6 +6,7 @@ use heimdall_core::inspect::{FileInspection, PeKind, PeReport};
 use super::{Confirm, MainView};
 use crate::app::AppState;
 use crate::format;
+use crate::icons::Icon;
 use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
 
@@ -21,10 +22,10 @@ pub fn card(c: &ThemeColors, state: &AppState, i: &FileInspection, cx: &Context<
         .flex()
         .flex_wrap()
         .gap_2()
-        .child(widgets::button(c, "export-html", "Экспорт HTML…", Tone::Accent).on_click(
+        .child(widgets::button_icon(c, "export-html", Icon::Download, "Экспорт HTML…", Tone::Accent).on_click(
             cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.export_report(true, cx))),
         ))
-        .child(widgets::button(c, "export-json", "Экспорт JSON…", Tone::Neutral).on_click(
+        .child(widgets::button_icon(c, "export-json", Icon::Download, "Экспорт JSON…", Tone::Neutral).on_click(
             cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.export_report(false, cx))),
         ))
         .child(widgets::button(c, "inspect-close", "Закрыть", Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
@@ -37,7 +38,7 @@ pub fn card(c: &ThemeColors, state: &AppState, i: &FileInspection, cx: &Context<
     match &state.sandbox {
         Some(Ok(())) => {
             let (path, sha256) = (i.path.clone(), i.sha256);
-            actions = actions.child(widgets::button(c, "sandbox-run", "Запустить в песочнице…", Tone::Warn).on_click(
+            actions = actions.child(widgets::button_icon(c, "sandbox-run", Icon::Flask, "Запустить в песочнице…", Tone::Warn).on_click(
                 cx.listener(move |this, _, _, cx| {
                     this.confirm = Some(Confirm::Sandbox { path: path.clone(), sha256 });
                     cx.notify();
@@ -54,10 +55,11 @@ pub fn card(c: &ThemeColors, state: &AppState, i: &FileInspection, cx: &Context<
                 .flex()
                 .items_center()
                 .gap_2()
+                .child(widgets::icon_tile(c, Icon::Eye, Tone::Accent, 32.))
                 .child(div().flex_1().min_w_0().truncate().child(widgets::heading(c, format!("Инспектор: {name}"))))
                 .child(widgets::badge(c, sig_tone, i.signature.to_string())),
         )
-        .child(div().text_xs().text_color(c.text_muted).truncate().child(i.path.display().to_string()))
+        .child(widgets::path_line(c, i.path.display().to_string()))
         .child(div().text_xs().text_color(c.text_muted).child(format!(
             "SHA-256 {} · {} · энтропия {:.2}",
             i.sha256,

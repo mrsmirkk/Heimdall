@@ -154,10 +154,61 @@ impl ThemeColors {
         self.bg_surface.mix(self.text_primary, 0.06)
     }
 
+    /// Нейтральный фон активного пункта навигации и плашек — без примеси акцента.
+    pub fn bg_active(&self) -> Rgba {
+        self.bg_surface.mix(self.text_primary, 0.08)
+    }
+
     /// Фон выбранной строки/пункта.
     pub fn bg_selected(&self) -> Rgba {
         self.bg_surface.mix(self.accent, 0.16)
     }
+
+    /// Палитра, подтянутая до минимальной читаемости интерфейса.
+    ///
+    /// Цвета сторонних палитр подбирались для редакторов кода, а не для мелких
+    /// подписей и цветных плашек: пастельный жёлтый на кремовом фоне или серый
+    /// вторичный текст там часто ниже 3:1. Здесь каждый цвет, который становится
+    /// текстом, затемняется (на светлой теме) или осветляется (на тёмной) до
+    /// порога — оттенок сохраняется, меняется только яркость. Сами фоны не трогаем.
+    pub fn for_ui(self) -> Self {
+        let bgs = [self.bg_surface, self.bg_base, self.bg_elevated];
+        let mut c = self;
+        c.text_muted = ensure_contrast(c.text_muted, &bgs, MIN_SECONDARY_CONTRAST);
+        for status in [&mut c.status_safe, &mut c.status_warn, &mut c.status_danger, &mut c.status_info] {
+            *status = ensure_contrast(*status, &[self.bg_surface], MIN_STATUS_CONTRAST);
+        }
+        c.accent = ensure_contrast(c.accent, &[self.bg_surface], MIN_ACCENT_CONTRAST);
+        c.border_subtle = ensure_contrast(c.border_subtle, &[self.bg_surface], MIN_BORDER_CONTRAST);
+        c
+    }
+}
+
+/// Вторичный текст (подписи, пути): WCAG AA для обычного текста.
+pub const MIN_SECONDARY_CONTRAST: f64 = 4.5;
+/// Цвета статусов — текст плашек и кнопок.
+pub const MIN_STATUS_CONTRAST: f64 = 4.5;
+/// Акцент — иконки, активные заголовки, рамка фокуса (WCAG для нетекстовых элементов).
+pub const MIN_ACCENT_CONTRAST: f64 = 3.0;
+/// Рамки карточек и разделители должны быть различимы.
+pub const MIN_BORDER_CONTRAST: f64 = 1.3;
+
+/// Сдвигает яркость цвета от фона, пока контраст со всеми `bgs` не станет ≥ `target`.
+fn ensure_contrast(color: Rgba, bgs: &[Rgba], target: f64) -> Rgba {
+    let worst = |c: Rgba| bgs.iter().map(|b| c.contrast(*b)).fold(f64::INFINITY, f64::min);
+    if worst(color) >= target {
+        return color;
+    }
+    let light_bg = bgs[0].luminance() > 0.18;
+    let pole = if light_bg { Rgba::rgb(0x000000) } else { Rgba::rgb(0xFFFFFF) };
+    let mut out = color;
+    for step in 1..=40 {
+        out = color.mix(pole, step as f32 * 0.025);
+        if worst(out) >= target {
+            break;
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -683,6 +734,32 @@ mod tests {
 
     /// Читаемость: основной текст ≥ 4.5:1 (WCAG AA) на всех фонах,
     /// вторичный ≥ 3:1 на рабочей поверхности.
+    /// После `for_ui` у каждой встроенной темы весь цветной текст читаем.
+    #[test]
+    fn ui_palette_meets_minimum_contrast() {
+        let mut failures = Vec::new();
+        for v in all_variants() {
+            let c = v.colors.for_ui();
+            let check = |name: &str, color: Rgba, bg: Rgba, min: f64, failures: &mut Vec<String>| {
+                let r = color.contrast(bg);
+                if r < min {
+                    failures.push(format!("{}: {name} = {r:.2}", v.id));
+                }
+            };
+            for bg in [c.bg_surface, c.bg_base, c.bg_elevated] {
+                check("text_muted", c.text_muted, bg, MIN_SECONDARY_CONTRAST, &mut failures);
+            }
+            for (name, color) in [("safe", c.status_safe), ("warn", c.status_warn), ("danger", c.status_danger), ("info", c.status_info)] {
+                check(name, color, c.bg_surface, MIN_STATUS_CONTRAST, &mut failures);
+            }
+            check("accent", c.accent, c.bg_surface, MIN_ACCENT_CONTRAST, &mut failures);
+            check("border", c.border_subtle, c.bg_surface, MIN_BORDER_CONTRAST, &mut failures);
+            // Фоны и основной текст не меняются.
+            assert_eq!((c.bg_base, c.bg_surface, c.text_primary), (v.colors.bg_base, v.colors.bg_surface, v.colors.text_primary));
+        }
+        assert!(failures.is_empty(), "недостаточный контраст после for_ui:\n{}", failures.join("\n"));
+    }
+
     #[test]
     fn builtin_themes_are_readable() {
         let mut failures = Vec::new();

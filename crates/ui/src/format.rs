@@ -21,6 +21,19 @@ pub fn bytes(n: u64) -> String {
     if unit == 0 { format!("{n} {}", UNITS[0]) } else { format!("{v:.1} {}", UNITS[unit]) }
 }
 
+/// Целое с неразрывными пробелами между разрядами: «12 431».
+pub fn count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 * 2);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push('\u{00A0}');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub fn duration(d: Duration) -> String {
     let s = d.as_secs();
     match s {
@@ -120,6 +133,14 @@ pub fn autorun_location(l: &AutorunLocation) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn counts_are_grouped() {
+        assert_eq!(count(7), "7");
+        assert_eq!(count(1786), "1\u{a0}786");
+        assert_eq!(count(1234567), "1\u{a0}234\u{a0}567");
+    }
+
     use super::*;
 
     #[test]

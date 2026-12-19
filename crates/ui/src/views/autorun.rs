@@ -1,12 +1,13 @@
 //! «Автозагрузка»: отличия от эталона (baseline).
 
-use gpui::{div, prelude::*, px, AnyElement, Context};
+use gpui::{div, prelude::*, AnyElement, Context};
 use heimdall_core::baseline::{AutorunEntry, BaselineDiff};
 use heimdall_core::process::SignatureStatus;
 
 use super::{Confirm, MainView};
 use crate::app::{now, AppState};
 use crate::format;
+use crate::icons::Icon;
 use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
 
@@ -19,7 +20,19 @@ pub fn render(_view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(div().flex_1().child(widgets::heading(c, format!("Изменений относительно эталона: {changes}"))))
+                .child(widgets::icon_tile(c, Icon::Autorun, if changes > 0 { Tone::Warn } else { Tone::Safe }, 40.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .child(widgets::heading(c, if changes > 0 {
+                            format!("Изменений относительно эталона: {changes}")
+                        } else {
+                            "Автозагрузка не менялась".to_owned()
+                        }))
+                        .child(div().text_xs().text_color(c.text_muted).child("Реестр, папки автозапуска, службы и планировщик")),
+                )
                 .when(changes > 0, |d| {
                     d.child(widgets::button(c, "baseline-accept", "Принять как эталон…", Tone::Accent).on_click(cx.listener(
                         move |this, _, _, cx| {
@@ -86,7 +99,7 @@ fn diff_row(c: &ThemeColors, d: &BaselineDiff, now: heimdall_core::time::Timesta
     if let Some(b) = before
         && b.command != entry.command
     {
-        col = col.child(div().pl(px(4.)).text_xs().text_color(c.text_muted).child(format!("было: {}", b.command)));
+        col = col.child(widgets::field(c, "Было", b.command.clone()).text_color(c.text_muted));
     }
     col
 }

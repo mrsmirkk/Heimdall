@@ -13,7 +13,11 @@ use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingl
 
 use crate::app::AppState;
 
+// Отладочная сборка — отдельный экземпляр: не мешает установленной версии.
+#[cfg(not(debug_assertions))]
 const EVENT_NAME: &str = r"Local\Heimdall.UI.Show";
+#[cfg(debug_assertions)]
+const EVENT_NAME: &str = r"Local\Heimdall.UI.Show.Debug";
 
 /// `None` внутри — событие создать не удалось: работаем без защиты от второго экземпляра.
 pub struct Instance(Option<OwnedHandle>);

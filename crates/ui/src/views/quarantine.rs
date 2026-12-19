@@ -1,18 +1,26 @@
 //! «Карантин»: убранные файлы, восстановление и удаление навсегда.
 
-use gpui::{div, prelude::*, AnyElement, Context, SharedString};
+use gpui::{div, prelude::*, px, AnyElement, Context, SharedString};
 use heimdall_core::quarantine::QuarantineEntry;
 
 use super::{Confirm, MainView};
 use crate::app::{now, AppState};
 use crate::format;
+use crate::icons::Icon;
 use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
 
 pub fn render(_view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
     let active = state.quarantine.iter().filter(|e| e.is_active()).count();
     let intro = widgets::card(c)
-        .child(widgets::heading(c, format!("Файлов в карантине: {active}")))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(widgets::icon_tile(c, Icon::Archive, Tone::Accent, 40.))
+                .child(widgets::heading(c, format!("Файлов в карантине: {active}"))),
+        )
         .child(widgets::muted(
             c,
             "Файл в карантине удалён со своего места и хранится зашифрованным в каталоге службы: \
@@ -21,7 +29,7 @@ pub fn render(_view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
              лишь то, что ваша учётная запись и так могла бы удалить.",
         ));
 
-    let mut list = widgets::card(c).child(widgets::heading(c, "Записи"));
+    let mut list = widgets::card(c).child(widgets::card_header(c, Icon::List, "Записи", None));
     if state.quarantine.is_empty() {
         list = list.child(widgets::empty_state(c, "Карантин пуст"));
     }
@@ -54,7 +62,7 @@ fn entry_row(c: &ThemeColors, e: &QuarantineEntry, i: usize, cx: &Context<MainVi
     if e.is_active() {
         actions = actions
             .child(
-                widgets::button(c, SharedString::from(format!("q-restore-{i}")), "Восстановить…", Tone::Neutral).on_click(
+                widgets::button_icon(c, SharedString::from(format!("q-restore-{i}")), Icon::Undo, "Восстановить…", Tone::Neutral).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.confirm = Some(Confirm::Restore { id, path: path.clone() });
                         cx.notify();
@@ -62,7 +70,7 @@ fn entry_row(c: &ThemeColors, e: &QuarantineEntry, i: usize, cx: &Context<MainVi
                 ),
             )
             .child(
-                widgets::button(c, SharedString::from(format!("q-delete-{i}")), "Удалить…", Tone::Danger).on_click(
+                widgets::button_icon(c, SharedString::from(format!("q-delete-{i}")), Icon::Trash, "Удалить…", Tone::Danger).on_click(
                     cx.listener({
                         let name = name.clone();
                         move |this, _, _, cx| {
@@ -78,10 +86,13 @@ fn entry_row(c: &ThemeColors, e: &QuarantineEntry, i: usize, cx: &Context<MainVi
         .flex()
         .items_start()
         .gap_3()
-        .p_3()
-        .rounded_md()
+        .p_4()
+        .rounded(px(widgets::RADIUS_CARD - 2.))
         .bg(c.bg_base)
+        .border_1()
+        .border_color(c.border_subtle)
         .when(!e.is_active(), |d| d.opacity(0.65))
+        .child(widgets::icon_tile(c, Icon::File, if e.is_active() { Tone::Warn } else { Tone::Neutral }, 36.))
         .child(
             div()
                 .flex()
@@ -97,7 +108,7 @@ fn entry_row(c: &ThemeColors, e: &QuarantineEntry, i: usize, cx: &Context<MainVi
                         .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(name))
                         .children(e.restored_at.map(|t| widgets::badge(c, Tone::Neutral, format!("восстановлен {}", format::ago(t, now))))),
                 )
-                .child(div().text_xs().text_color(c.text_muted).truncate().child(e.original_path.display().to_string()))
+                .child(widgets::path_line(c, e.original_path.display().to_string()))
                 .child(div().text_xs().text_color(c.text_muted).child(format!("Причина: {}", e.reason)))
                 .child(div().text_xs().text_color(c.text_muted).child(format!("{} · SHA-256 {}", meta.join(" · "), e.sha256))),
         )

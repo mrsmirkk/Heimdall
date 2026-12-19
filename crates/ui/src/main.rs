@@ -13,6 +13,7 @@
 mod app;
 mod config;
 mod format;
+mod icons;
 mod ipc_client;
 #[cfg(all(feature = "sandbox", windows))]
 mod sandbox;
