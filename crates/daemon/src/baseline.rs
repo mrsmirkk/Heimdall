@@ -89,7 +89,7 @@ fn alert_for(d: &BaselineDiff, fp: &str, now: Timestamp) -> SecurityAlert {
     if let BaselineDiff::Modified { before, .. } = d {
         details.push(format!("Было: {}", before.command));
     }
-    details.push(format!("Подпись: {:?}", entry.signature));
+    details.push(format!("Подпись: {}", entry.signature));
     a.details = details.join("\n");
     a.process_path = entry.image_path.as_ref().map(Into::into);
     a.sha256 = entry.sha256;

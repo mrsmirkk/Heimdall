@@ -1,15 +1,26 @@
-//! `heimdall` — клиент Heimdall (без прав администратора).
+//! `heimdall` — интерфейс Heimdall (работает без прав администратора).
 //!
-//! Шаг 1: только система тем и конфиг. GPUI-окно, трей и IPC-клиент — шаг 2.
-//! Пока бинарник умеет показать доступные темы и то, какая тема будет выбрана:
+//! Без аргументов открывает окно и значок в трее. Для диагностики тем:
 //!
 //! ```text
 //! heimdall --list-themes
 //! heimdall --show-theme
 //! ```
 
+// Окно без консоли в release; в debug консоль оставлена для логов.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
 mod config;
+mod format;
+mod ipc_client;
+#[cfg(windows)]
+mod single_instance;
 mod theme;
+#[cfg(windows)]
+mod tray;
+mod views;
+mod widgets;
 
 use theme::{Appearance, ThemeRegistry, BUILTIN_FAMILIES};
 
@@ -38,8 +49,7 @@ fn main() {
             }
             println!("\nПапка пользовательских тем: {}", themes_dir.display());
         }
-        _ => {
-            // До GPUI системная яркость неизвестна — считаем тёмной.
+        Some("--show-theme") => {
             let theme = registry.resolve(&cfg.theme, Appearance::Dark);
             println!("Тема: {} ({}, {:?})", theme.name, theme.id, theme.appearance);
             let c = theme.colors;
@@ -58,8 +68,18 @@ fn main() {
             ] {
                 println!("  {name:<14} {color}");
             }
-            println!("  {:<14} {} (производный)", "bg_hover", c.bg_hover());
-            println!("  {:<14} {} (производный)", "bg_selected", c.bg_selected());
+        }
+        Some(other) => {
+            eprintln!("неизвестный аргумент: {other}\nиспользование: heimdall [--list-themes | --show-theme]");
+            std::process::exit(2);
+        }
+        None => {
+            #[cfg(windows)]
+            match single_instance::acquire() {
+                Some(instance) => single_instance::keep(instance),
+                None => return, // окно покажет уже запущенный экземпляр
+            }
+            app::run(cfg, registry);
         }
     }
 }

@@ -38,6 +38,11 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 sha2 = "0.11"
 goblin = { version = "0.10", default-features = false, features = ["std", "pe32", "pe64"] }
 
+# UI
+gpui = "0.3"
+gpui_platform = "0.3"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+
 # Windows
 windows-service = "0.8"
 windows-sys = "0.101"
@@ -49,3 +54,10 @@ strip = "symbols"
 
 [profile.dev.package."*"]
 opt-level = 1     # SQLite/TLS в debug иначе слишком медленные
+
+# gpui 0.3.0 при debug_assertions включает инспектор, а его макрос использует
+# `str::trim_prefix`, ещё не стабильный в Rust 1.99. Release не затронут.
+[profile.dev.package.gpui]
+debug-assertions = false
+[profile.dev.package.gpui-macros]
+debug-assertions = false

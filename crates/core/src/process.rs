@@ -18,6 +18,18 @@ pub enum SignatureStatus {
     Unknown,
 }
 
+/// Человекочитаемый вид для UI и текстов тревог.
+impl std::fmt::Display for SignatureStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Valid { signer } => write!(f, "подписан: {signer}"),
+            Self::Invalid { reason } => write!(f, "подпись недействительна: {reason}"),
+            Self::Unsigned => f.write_str("без подписи"),
+            Self::Unknown => f.write_str("подпись не проверена"),
+        }
+    }
+}
+
 impl SignatureStatus {
     pub fn is_trusted(&self) -> bool {
         matches!(self, Self::Valid { .. })

@@ -1,0 +1,241 @@
+//! «Сеть и фаервол»: активные соединения и правила блокировки WFP.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::rc::Rc;
+
+use gpui::{div, prelude::*, px, uniform_list, AnyElement, Context, SharedString};
+use heimdall_core::ipc::FirewallRuleOrigin;
+use heimdall_core::network::NetworkEvent;
+
+use super::MainView;
+use crate::app::{now, AppState};
+use crate::format;
+use crate::theme::ThemeColors;
+use crate::widgets::{self, Tone};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Connections,
+    Rules,
+}
+
+/// `203.0.113.7`, `198.51.100.0/24`, `2001:db8::/32`. Проверку допустимости
+/// (не loopback, не слишком широкая подсеть) делает служба — здесь только синтаксис.
+pub fn parse_target(s: &str) -> Result<(IpAddr, Option<u8>), String> {
+    let s = s.trim();
+    let (ip, prefix) = match s.split_once('/') {
+        Some((ip, p)) => (ip, Some(p.parse::<u8>().map_err(|_| format!("некорректная длина префикса: {p}"))?)),
+        None => (s, None),
+    };
+    let ip: IpAddr = ip.parse().map_err(|_| format!("некорректный IP-адрес: {ip}"))?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    if prefix.is_some_and(|p| p > max) {
+        return Err(format!("префикс больше /{max}"));
+    }
+    Ok((ip, prefix))
+}
+
+/// Адрес, который имеет смысл предлагать к блокировке.
+fn blockable(ip: IpAddr) -> bool {
+    !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast())
+}
+
+pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
+    let tabs = div()
+        .flex()
+        .gap_2()
+        .child(
+            widgets::choice(c, "tab-conn", format!("Соединения ({})", state.connections.len()), view.network_tab == Tab::Connections)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.network_tab = Tab::Connections;
+                    cx.notify();
+                })),
+        )
+        .child(
+            widgets::choice(c, "tab-rules", format!("Правила фаервола ({})", state.rules.len()), view.network_tab == Tab::Rules)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.network_tab = Tab::Rules;
+                    cx.notify();
+                })),
+        );
+    let body = match view.network_tab {
+        Tab::Connections => connections(c, state, cx),
+        Tab::Rules => rules(view, c, state, cx),
+    };
+    div().flex().flex_col().gap_3().size_full().child(tabs).child(body).into_any_element()
+}
+
+fn connections(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
+    let names: HashMap<u32, String> = state.processes.iter().map(|p| (p.info.pid, p.info.name.clone())).collect();
+    let mut rows: Vec<NetworkEvent> = state.connections.clone();
+    // Сначала исходящие с удалённым адресом, затем прослушиваемые порты.
+    rows.sort_by_key(|n| (n.remote.is_none(), n.pid, n.local.port()));
+    let rows = Rc::new(rows);
+    if rows.is_empty() {
+        return widgets::card(c).child(widgets::empty_state(c, "Соединений нет или список ещё загружается")).into_any_element();
+    }
+    let header = |label: &'static str, w: Option<f32>| {
+        let d = div().text_xs().text_color(c.text_muted).child(label);
+        match w {
+            Some(w) => d.w(px(w)).flex_shrink_0(),
+            None => d.flex_1().min_w_0(),
+        }
+    };
+    let list_rows = Rc::clone(&rows);
+    let colors = *c;
+    let list = uniform_list(
+        "connections",
+        rows.len(),
+        cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
+            let c = &colors;
+            range
+                .map(|ix| {
+                    let n = &list_rows[ix];
+                    let name = names.get(&n.pid).cloned().unwrap_or_else(|| format!("PID {}", n.pid));
+                    let remote_ip = n.remote.map(|r| r.ip()).filter(|ip| blockable(*ip));
+                    div()
+                        .id(("conn", ix))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .h(px(30.))
+                        .px_3()
+                        .text_sm()
+                        .child(div().w(px(180.)).flex_shrink_0().truncate().child(name))
+                        .child(div().w(px(44.)).flex_shrink_0().text_color(c.text_muted).child(format::protocol(n.protocol)))
+                        .child(div().w(px(190.)).flex_shrink_0().truncate().text_color(c.text_muted).child(n.local.to_string()))
+                        .child(div().flex_1().min_w_0().truncate().child(match (&n.remote_host, n.remote) {
+                            (Some(h), Some(r)) => format!("{h} ({r})"),
+                            (None, Some(r)) => r.to_string(),
+                            _ => "—".into(),
+                        }))
+                        .child(div().w(px(96.)).flex_shrink_0().text_color(c.text_muted).child(format::conn_state(n.state)))
+                        .child(div().w(px(110.)).flex_shrink_0().children(remote_ip.map(|ip| {
+                            widgets::button(c, ("block", ix), "Блокировать", Tone::Danger).on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.update(cx, |s, cx| s.block_remote(ip, None, cx))
+                            }))
+                        })))
+                })
+                .collect::<Vec<_>>()
+        }),
+    )
+    .flex_1();
+
+    widgets::card(c)
+        .flex_1()
+        .min_h_0()
+        .p_0()
+        .gap_0()
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(c.border_subtle)
+                .child(header("Процесс", Some(180.)))
+                .child(header("Прот.", Some(44.)))
+                .child(header("Локальный адрес", Some(190.)))
+                .child(header("Удалённый адрес", None))
+                .child(header("Состояние", Some(96.)))
+                .child(header("", Some(110.))),
+        )
+        .child(list)
+        .into_any_element()
+}
+
+fn rules(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
+    let now = now();
+    let add = widgets::card(c)
+        .child(widgets::heading(c, "Заблокировать адрес"))
+        .child(widgets::muted(
+            c,
+            "Входящие и исходящие соединения с адресом будут запрещены на уровне WFP. Правила снимаются, \
+             если служба остановлена (без «вечных» блокировок). Нужны права администратора.",
+        ))
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(div().flex_1().child(view.block_input.clone()))
+                .child(widgets::button(c, "block-add", "Заблокировать", Tone::Accent).on_click(cx.listener(|this, _, _, cx| {
+                    let text = this.block_input.read(cx).text().to_owned();
+                    match parse_target(&text) {
+                        Ok((ip, prefix)) => {
+                            this.block_input.update(cx, |f, cx| f.clear(cx));
+                            this.state.update(cx, |s, cx| s.block_remote(ip, prefix, cx));
+                        }
+                        Err(e) => this.state.update(cx, |s, cx| {
+                            s.set_notice(e, true);
+                            cx.notify();
+                        }),
+                    }
+                }))),
+        );
+
+    let mut list = widgets::card(c).child(widgets::heading(c, "Действующие правила"));
+    if state.rules.is_empty() {
+        list = list.child(widgets::muted(c, "Правил нет"));
+    }
+    for (i, r) in state.rules.iter().enumerate() {
+        let (ip, prefix) = (r.remote, r.prefix);
+        let origin = match &r.origin {
+            FirewallRuleOrigin::User => "вручную".to_owned(),
+            FirewallRuleOrigin::Feed { source_id } => format!("фид {source_id}"),
+        };
+        let row = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .text_sm()
+            .child(div().w(px(260.)).flex_shrink_0().child(format!("{ip}/{prefix}")))
+            .child(widgets::badge(c, if r.active { Tone::Safe } else { Tone::Warn }, if r.active { "активно" } else { "не применено" }))
+            .child(div().flex_1().text_color(c.text_muted).child(format!("{origin} · {}", format::ago(r.created_at, now))));
+        let row = if r.origin == FirewallRuleOrigin::User {
+            row.child(
+                widgets::button(c, SharedString::from(format!("unblock-{i}")), "Снять", Tone::Neutral)
+                    .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.unblock_remote(ip, prefix, cx)))),
+            )
+        } else {
+            // Правила из фидов обновляются вместе с фидом; снять их можно, отключив автоблокировку категории.
+            row
+        };
+        list = list.child(row);
+    }
+
+    div()
+        .id("rules")
+        .flex()
+        .flex_col()
+        .gap_3()
+        .size_full()
+        .overflow_y_scroll()
+        .child(add)
+        .child(list)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_targets() {
+        assert_eq!(parse_target(" 203.0.113.7 ").unwrap(), ("203.0.113.7".parse().unwrap(), None));
+        assert_eq!(parse_target("198.51.100.0/24").unwrap().1, Some(24));
+        assert_eq!(parse_target("2001:db8::/32").unwrap().1, Some(32));
+        assert!(parse_target("10.0.0.1/33").is_err());
+        assert!(parse_target("example.com").is_err());
+        assert!(parse_target("1.2.3.4/x").is_err());
+    }
+
+    #[test]
+    fn local_addresses_are_not_offered_for_blocking() {
+        assert!(!blockable("127.0.0.1".parse().unwrap()));
+        assert!(!blockable("0.0.0.0".parse().unwrap()));
+        assert!(blockable("203.0.113.7".parse().unwrap()));
+    }
+}

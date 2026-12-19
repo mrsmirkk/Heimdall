@@ -1,0 +1,4 @@
+# UI на gpui 0.3 требует Rust ≥ 1.100; закрепляем версию для воспроизводимой сборки.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy"]

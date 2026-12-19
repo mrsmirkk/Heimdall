@@ -1,0 +1,733 @@
+//! Состояние приложения: связь с демоном, данные экранов, трей и уведомления.
+//!
+//! `AppState` живёт всё время работы процесса; окно (`MainView`) можно закрыть
+//! в трей и открыть снова — данные и подписка на события при этом не теряются.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use futures::StreamExt;
+use gpui::{
+    App, AppContext, Bounds, Context, SharedString, SystemNotification, SystemNotificationAction,
+    SystemNotificationResponse, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, px, size,
+};
+use heimdall_core::alert::{AlertAction, SecurityAlert};
+use heimdall_core::baseline::BaselineDiff;
+use heimdall_core::config::{DaemonConfig, UiConfig};
+use heimdall_core::ipc::{
+    ClientRequest, DaemonEvent, DaemonStatus, FirewallRuleInfo, IpcError, Privilege, ProcessAction, ProcessDetails,
+    ProcessRow, ResponseBody, SecretString,
+};
+use heimdall_core::network::NetworkEvent;
+use heimdall_core::time::Timestamp;
+use uuid::Uuid;
+
+use crate::ipc_client::{ClientError, ClientEvent, IpcClient};
+use crate::theme::{Appearance, Theme, ThemeRegistry};
+use crate::views::MainView;
+
+pub const APP_ID: &str = "Heimdall.Security";
+const REFRESH_EVERY: Duration = Duration::from_secs(2);
+const MAX_ALERTS: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Overview,
+    Processes,
+    Network,
+    Scanner,
+    Autorun,
+    Quarantine,
+    Settings,
+}
+
+impl Screen {
+    pub const ALL: [Screen; 7] = [
+        Screen::Overview,
+        Screen::Processes,
+        Screen::Network,
+        Screen::Scanner,
+        Screen::Autorun,
+        Screen::Quarantine,
+        Screen::Settings,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Screen::Overview => "Обзор",
+            Screen::Processes => "Процессы",
+            Screen::Network => "Сеть и фаервол",
+            Screen::Scanner => "Сканер",
+            Screen::Autorun => "Автозагрузка",
+            Screen::Quarantine => "Карантин",
+            Screen::Settings => "Настройки",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Connection {
+    Connecting,
+    Online { daemon_version: String },
+    Offline,
+}
+
+#[derive(Debug, Clone)]
+pub struct Notice {
+    pub text: SharedString,
+    pub error: bool,
+}
+
+/// Что сейчас запрашивается — чтобы медленный демон не получал очередь одинаковых запросов.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Fetch {
+    Status,
+    Alerts,
+    Processes,
+    Details,
+    Connections,
+    Rules,
+    Baseline,
+    Config,
+}
+
+pub struct AppState {
+    client: IpcClient,
+    pub connection: Connection,
+    pub status: Option<DaemonStatus>,
+    pub alerts: Vec<SecurityAlert>,
+    pub processes: Vec<ProcessRow>,
+    pub details: Option<ProcessDetails>,
+    pub selected_pid: Option<u32>,
+    pub connections: Vec<NetworkEvent>,
+    pub rules: Vec<FirewallRuleInfo>,
+    pub baseline: Vec<BaselineDiff>,
+    pub daemon_config: Option<DaemonConfig>,
+    pub screen: Screen,
+    pub ui_config: UiConfig,
+    pub themes: ThemeRegistry,
+    pub notice: Option<Notice>,
+    in_flight: HashSet<Fetch>,
+    window: Option<WindowHandle<MainView>>,
+    #[cfg(windows)]
+    tray: Option<crate::tray::Tray>,
+}
+
+impl AppState {
+    pub fn new(ui_config: UiConfig, themes: ThemeRegistry, cx: &mut Context<Self>) -> Self {
+        let (client, mut events) = IpcClient::start();
+
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = events.next().await {
+                if this.update(cx, |s, cx| s.on_client_event(ev, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let mut tick: u64 = 0;
+            loop {
+                cx.background_executor().timer(REFRESH_EVERY).await;
+                tick += 1;
+                if this.update(cx, |s, cx| s.periodic(tick, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        #[cfg(windows)]
+        let tray = crate::tray::Tray::start("Heimdall — подключение к службе…").map(|(tray, mut rx)| {
+            cx.spawn(async move |this, cx| {
+                while let Some(ev) = rx.next().await {
+                    let _ = this.update(cx, |s, cx| match ev {
+                        crate::tray::TrayEvent::Open => s.show_window(cx),
+                        crate::tray::TrayEvent::Quit => cx.quit(),
+                    });
+                }
+            })
+            .detach();
+            tray
+        });
+
+        Self {
+            client,
+            connection: Connection::Connecting,
+            status: None,
+            alerts: Vec::new(),
+            processes: Vec::new(),
+            details: None,
+            selected_pid: None,
+            connections: Vec::new(),
+            rules: Vec::new(),
+            baseline: Vec::new(),
+            daemon_config: None,
+            screen: Screen::Overview,
+            ui_config,
+            themes,
+            notice: None,
+            in_flight: HashSet::new(),
+            window: None,
+            #[cfg(windows)]
+            tray,
+        }
+    }
+
+    pub fn has_tray(&self) -> bool {
+        #[cfg(windows)]
+        return self.tray.is_some();
+        #[cfg(not(windows))]
+        false
+    }
+
+    pub fn theme(&self, system: Appearance) -> Theme {
+        self.themes.resolve(&self.ui_config.theme, system)
+    }
+
+    pub fn scoring(&self) -> heimdall_core::config::ScoringConfig {
+        self.daemon_config.as_ref().map(|c| c.scoring.clone()).unwrap_or_default()
+    }
+
+    // ───────────── Окно ─────────────
+
+    pub fn show_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.window {
+            let alive = handle.update(cx, |_, window, _| window.activate_window()).is_ok();
+            if alive {
+                return;
+            }
+        }
+        let state = cx.entity();
+        let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some("Heimdall".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        let opening = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| MainView::new(state, window, cx));
+            window.activate_window();
+            view
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = opening.await {
+                let _ = this.update(cx, |s, cx| {
+                    s.window = Some(handle);
+                    s.refresh(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Окно закрыто. Без трея закрытие окна завершает приложение.
+    pub fn window_closed(&mut self, cx: &mut Context<Self>) {
+        self.window = None;
+        if !(self.ui_config.minimize_to_tray && self.has_tray()) {
+            cx.quit();
+        }
+    }
+
+    fn window_open(&self) -> bool {
+        self.window.is_some()
+    }
+
+    // ───────────── Запросы ─────────────
+
+    fn request(
+        &mut self,
+        req: ClientRequest,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Result<ResponseBody, ClientError>, &mut Context<Self>) + 'static,
+    ) {
+        let rx = self.client.request(req);
+        cx.spawn(async move |this, cx| {
+            let result = rx.await.unwrap_or(Err(ClientError::Disconnected));
+            let _ = this.update(cx, |s, cx| {
+                done(s, result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Запрос данных экрана: не более одного одновременно на вид данных.
+    fn fetch(
+        &mut self,
+        kind: Fetch,
+        req: ClientRequest,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Self, ResponseBody) + 'static,
+    ) {
+        if !self.in_flight.insert(kind) {
+            return;
+        }
+        self.request(req, cx, move |s, result, _| {
+            s.in_flight.remove(&kind);
+            if let Ok(body) = result {
+                apply(s, body);
+            }
+        });
+    }
+
+    /// Действие пользователя: результат показывается строкой уведомления.
+    fn act(&mut self, req: ClientRequest, ok_text: String, cx: &mut Context<Self>, after: impl FnOnce(&mut Self, &mut Context<Self>) + 'static) {
+        self.request(req, cx, move |s, result, cx| {
+            match result {
+                Ok(_) => s.set_notice(ok_text, false),
+                Err(e) => s.set_notice(describe_error(&e), true),
+            }
+            after(s, cx);
+        });
+    }
+
+    pub fn set_notice(&mut self, text: impl Into<SharedString>, error: bool) {
+        self.notice = Some(Notice { text: text.into(), error });
+    }
+
+    pub fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn periodic(&mut self, tick: u64, cx: &mut Context<Self>) {
+        if self.connection == Connection::Offline {
+            self.update_tray();
+            return;
+        }
+        if self.window_open() {
+            self.refresh(cx);
+        } else if tick.is_multiple_of(5) {
+            // Окно скрыто: только статус для подсказки трея.
+            self.fetch(Fetch::Status, ClientRequest::GetStatus, cx, |s, b| {
+                if let ResponseBody::Status(st) = b {
+                    s.status = Some(st);
+                    s.update_tray();
+                }
+            });
+        }
+    }
+
+    /// Обновляет данные текущего экрана (и статус — он нужен везде).
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.fetch(Fetch::Status, ClientRequest::GetStatus, cx, |s, b| {
+            if let ResponseBody::Status(st) = b {
+                s.status = Some(st);
+                s.update_tray();
+            }
+        });
+        if self.daemon_config.is_none() {
+            self.fetch(Fetch::Config, ClientRequest::GetConfig, cx, |s, b| {
+                if let ResponseBody::Config(c) = b {
+                    s.daemon_config = Some(*c);
+                }
+            });
+        }
+        match self.screen {
+            Screen::Overview => {}
+            Screen::Processes => {
+                self.fetch_processes(cx);
+                self.fetch_details(cx);
+            }
+            Screen::Network => {
+                self.fetch_processes(cx);
+                self.fetch(Fetch::Connections, ClientRequest::ListConnections, cx, |s, b| {
+                    if let ResponseBody::Connections(c) = b {
+                        s.connections = c;
+                    }
+                });
+                self.fetch(Fetch::Rules, ClientRequest::ListFirewallRules, cx, |s, b| {
+                    if let ResponseBody::FirewallRules(r) = b {
+                        s.rules = r;
+                    }
+                });
+            }
+            Screen::Autorun => self.fetch_baseline(cx),
+            Screen::Scanner | Screen::Quarantine | Screen::Settings => {}
+        }
+    }
+
+    fn fetch_processes(&mut self, cx: &mut Context<Self>) {
+        self.fetch(Fetch::Processes, ClientRequest::ListProcesses, cx, |s, b| {
+            if let ResponseBody::Processes(p) = b {
+                s.processes = p;
+            }
+        });
+    }
+
+    fn fetch_details(&mut self, cx: &mut Context<Self>) {
+        let Some(pid) = self.selected_pid else { return };
+        self.fetch(Fetch::Details, ClientRequest::GetProcessDetails { pid }, cx, move |s, b| {
+            if let ResponseBody::ProcessDetails(d) = b
+                && s.selected_pid == Some(pid)
+            {
+                s.details = Some(*d);
+            }
+        });
+    }
+
+    fn fetch_baseline(&mut self, cx: &mut Context<Self>) {
+        self.fetch(Fetch::Baseline, ClientRequest::GetBaselineDiff, cx, |s, b| {
+            if let ResponseBody::Baseline(d) = b {
+                s.baseline = d;
+            }
+        });
+    }
+
+    fn fetch_alerts(&mut self, cx: &mut Context<Self>) {
+        self.fetch(Fetch::Alerts, ClientRequest::ListAlerts { since: None, limit: 200 }, cx, |s, b| {
+            if let ResponseBody::Alerts(a) = b {
+                s.alerts = a;
+            }
+        });
+    }
+
+    // ───────────── Навигация и действия ─────────────
+
+    pub fn navigate(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        self.screen = screen;
+        self.notice = None;
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    pub fn select_process(&mut self, pid: Option<u32>, cx: &mut Context<Self>) {
+        if self.selected_pid == pid {
+            return;
+        }
+        self.selected_pid = pid;
+        self.details = None;
+        self.fetch_details(cx);
+        cx.notify();
+    }
+
+    pub fn open_process(&mut self, pid: u32, cx: &mut Context<Self>) {
+        self.navigate(Screen::Processes, cx);
+        self.select_process(Some(pid), cx);
+    }
+
+    pub fn process_action(&mut self, pid: u32, action: ProcessAction, cx: &mut Context<Self>) {
+        let verb = match action {
+            ProcessAction::Freeze => "заморожен",
+            ProcessAction::Resume => "возобновлён",
+            ProcessAction::Kill => "завершён",
+        };
+        self.act(ClientRequest::ProcessAction { pid, action }, format!("Процесс {pid} {verb}"), cx, |s, cx| {
+            s.fetch_processes(cx);
+            s.fetch_details(cx);
+        });
+    }
+
+    pub fn acknowledge(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.request(ClientRequest::AcknowledgeAlert { id }, cx, move |s, result, cx| match result {
+            Ok(_) => {
+                if let Some(a) = s.alerts.iter_mut().find(|a| a.id == id) {
+                    a.acknowledged = true;
+                }
+                if let Some(st) = s.status.as_mut() {
+                    st.unacknowledged_alerts = st.unacknowledged_alerts.saturating_sub(1);
+                }
+                s.update_tray();
+                cx.dismiss_system_notification(&id.to_string()).detach();
+            }
+            Err(e) => s.set_notice(describe_error(&e), true),
+        });
+    }
+
+    pub fn block_remote(&mut self, ip: std::net::IpAddr, prefix: Option<u8>, cx: &mut Context<Self>) {
+        let text = match prefix {
+            Some(p) => format!("Заблокировано: {ip}/{p}"),
+            None => format!("Заблокировано: {ip}"),
+        };
+        self.act(ClientRequest::BlockRemote { ip, prefix }, text, cx, |s, cx| {
+            s.in_flight.remove(&Fetch::Rules);
+            s.refresh(cx);
+        });
+    }
+
+    pub fn unblock_remote(&mut self, ip: std::net::IpAddr, prefix: u8, cx: &mut Context<Self>) {
+        self.act(ClientRequest::UnblockRemote { ip, prefix: Some(prefix) }, format!("Разблокировано: {ip}/{prefix}"), cx, |s, cx| {
+            s.refresh(cx)
+        });
+    }
+
+    pub fn accept_baseline(&mut self, cx: &mut Context<Self>) {
+        self.act(ClientRequest::AcceptBaseline, "Текущая автозагрузка принята как эталон".into(), cx, |s, cx| {
+            s.fetch_baseline(cx)
+        });
+    }
+
+    pub fn update_feeds(&mut self, cx: &mut Context<Self>) {
+        self.act(ClientRequest::UpdateFeedsNow, "Обновление фидов запущено".into(), cx, |_, _| {});
+    }
+
+    pub fn set_feed_key(&mut self, source_id: String, key: String, cx: &mut Context<Self>) {
+        let text = if key.is_empty() { format!("Ключ «{source_id}» удалён") } else { format!("Ключ «{source_id}» сохранён") };
+        self.act(ClientRequest::SetFeedAuthKey { source_id, key: SecretString::new(key) }, text, cx, |_, _| {});
+    }
+
+    pub fn set_vt_key(&mut self, key: String, cx: &mut Context<Self>) {
+        let text = if key.is_empty() { "Ключ VirusTotal удалён" } else { "Ключ VirusTotal сохранён" };
+        self.act(ClientRequest::VtSetApiKey { api_key: SecretString::new(key) }, text.into(), cx, |_, _| {});
+    }
+
+    pub fn update_ui_config(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut UiConfig)) {
+        change(&mut self.ui_config);
+        if let Err(e) = crate::config::save(&self.ui_config) {
+            self.set_notice(format!("Не удалось сохранить настройки: {e}"), true);
+        }
+        cx.notify();
+    }
+
+    // ───────────── События демона ─────────────
+
+    fn on_client_event(&mut self, ev: ClientEvent, cx: &mut Context<Self>) {
+        match ev {
+            ClientEvent::Connected { daemon_version } => {
+                self.connection = Connection::Online { daemon_version };
+                self.in_flight.clear();
+                self.daemon_config = None;
+                self.fetch_alerts(cx);
+                self.refresh(cx);
+            }
+            ClientEvent::Disconnected => {
+                self.connection = Connection::Offline;
+                // Счётчики и списки устарели: служба могла перезапуститься с другими данными.
+                self.status = None;
+                self.update_tray();
+            }
+            ClientEvent::Daemon(ev) => self.on_daemon_event(ev, cx),
+        }
+        cx.notify();
+    }
+
+    fn on_daemon_event(&mut self, ev: DaemonEvent, cx: &mut Context<Self>) {
+        match ev {
+            DaemonEvent::Alert(alert) => {
+                let alert = *alert;
+                self.alerts.retain(|a| a.id != alert.id);
+                if !alert.acknowledged {
+                    self.notify_alert(&alert, cx);
+                    if let Some(st) = self.status.as_mut() {
+                        st.unacknowledged_alerts += 1;
+                    }
+                }
+                self.alerts.insert(0, alert);
+                self.alerts.truncate(MAX_ALERTS);
+                self.update_tray();
+            }
+            DaemonEvent::AlertUpdated { id, count, last_seen, escalated_to } => {
+                if let Some(a) = self.alerts.iter_mut().find(|a| a.id == id) {
+                    a.count = count;
+                    a.last_seen = last_seen;
+                    if let Some(sev) = escalated_to {
+                        a.severity = sev;
+                        let a = a.clone();
+                        // Эскалация — повод показать уведомление снова (тот же тег заменит старое).
+                        self.notify_alert(&a, cx);
+                    }
+                }
+            }
+            DaemonEvent::FeedUpdated(feed) => {
+                if let Some(st) = self.status.as_mut() {
+                    match st.feeds.iter_mut().find(|f| f.source_id == feed.source_id) {
+                        Some(f) => *f = feed,
+                        None => st.feeds.push(feed),
+                    }
+                }
+            }
+            DaemonEvent::BaselineChanged(_) => {
+                if self.screen == Screen::Autorun {
+                    self.fetch_baseline(cx);
+                }
+            }
+            DaemonEvent::Resources(r) => {
+                if let Some(st) = self.status.as_mut() {
+                    st.resources = r;
+                }
+            }
+            DaemonEvent::ScanProgress { .. } => {}
+        }
+    }
+
+    fn update_tray(&self) {
+        #[cfg(windows)]
+        if let Some(tray) = &self.tray {
+            tray.set_tooltip(&tray_tooltip(&self.connection, self.status.as_ref()));
+        }
+    }
+
+    // ───────────── Уведомления ─────────────
+
+    fn notify_alert(&self, alert: &SecurityAlert, cx: &mut Context<Self>) {
+        if alert.severity < self.ui_config.toast_min_severity {
+            return;
+        }
+        cx.show_system_notification(alert_notification(alert));
+    }
+
+    pub fn on_notification(&mut self, response: SystemNotificationResponse, cx: &mut Context<Self>) {
+        let Ok(id) = Uuid::parse_str(&response.tag) else { return };
+        let alert = self.alerts.iter().find(|a| a.id == id).cloned();
+        match (response.action_id.as_deref(), alert) {
+            (Some("freeze"), Some(alert)) => {
+                let Some(pid) = alert.pid else { return };
+                let window_open = self.window_open();
+                self.request(ClientRequest::ProcessAction { pid, action: ProcessAction::Freeze }, cx, move |s, result, cx| {
+                    let (text, error) = match result {
+                        Ok(_) => (format!("Процесс {pid} заморожен. Решите, что с ним делать, в разделе «Процессы»."), false),
+                        Err(e) => (format!("Не удалось заморозить процесс {pid}: {}", describe_error(&e)), true),
+                    };
+                    if window_open {
+                        s.set_notice(text, error);
+                    } else {
+                        cx.show_system_notification(SystemNotification {
+                            tag: format!("{id}-result").into(),
+                            title: if error { "Действие не выполнено" } else { "Процесс заморожен" }.into(),
+                            body: text.into(),
+                            actions: vec![],
+                        });
+                    }
+                });
+            }
+            (_, alert) => {
+                self.show_window(cx);
+                match alert.and_then(|a| a.pid) {
+                    Some(pid) => self.open_process(pid, cx),
+                    None => self.navigate(Screen::Overview, cx),
+                }
+            }
+        }
+    }
+}
+
+/// Уведомление о тревоге. «Завершить» здесь сознательно нет: необратимое действие —
+/// только в окне, с подтверждением. Заморозка обратима.
+fn alert_notification(alert: &SecurityAlert) -> SystemNotification {
+    let mut actions = vec![SystemNotificationAction { id: "open".into(), label: "Открыть".into() }];
+    if alert.pid.is_some() && alert.actions.contains(&AlertAction::Freeze) {
+        actions.push(SystemNotificationAction { id: "freeze".into(), label: "Заморозить".into() });
+    }
+    let mut body = alert.details.clone();
+    if let Some(score) = alert.risk_score {
+        body = format!("Риск {score}. {body}");
+    }
+    SystemNotification {
+        tag: alert.id.to_string().into(),
+        title: format!("{}: {}", crate::format::severity(alert.severity), alert.title).into(),
+        body: body.into(),
+        actions,
+    }
+}
+
+fn tray_tooltip(conn: &Connection, status: Option<&DaemonStatus>) -> String {
+    match (conn, status) {
+        (Connection::Offline, _) => "Heimdall — служба недоступна".into(),
+        (Connection::Connecting, _) | (_, None) => "Heimdall — подключение…".into(),
+        (Connection::Online { .. }, Some(st)) => {
+            let state = if st.protection_active { "защита активна" } else { "защита выключена" };
+            match st.unacknowledged_alerts {
+                0 => format!("Heimdall — {state}"),
+                n => format!("Heimdall — {state}, тревог: {n}"),
+            }
+        }
+    }
+}
+
+pub fn describe_error(e: &ClientError) -> String {
+    match e {
+        ClientError::Daemon(IpcError::PermissionDenied { required: Privilege::Admin }) => {
+            "Нужны права администратора: запустите Heimdall от имени администратора".into()
+        }
+        ClientError::Daemon(IpcError::PermissionDenied { .. }) => {
+            "Недостаточно прав: служба разрешает это действие только для ваших процессов".into()
+        }
+        ClientError::Daemon(IpcError::NotImplemented) => "Эта функция ещё не реализована в службе".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Время, видимое пользователю «сейчас» (для «5 мин назад»).
+pub fn now() -> Timestamp {
+    Timestamp::now()
+}
+
+struct AppGlobal(#[allow(dead_code)] gpui::Entity<AppState>);
+
+impl gpui::Global for AppGlobal {}
+
+pub fn run(ui_config: UiConfig, themes: ThemeRegistry) {
+    // Выход решаем сами (`window_closed`): по умолчанию gpui на Windows завершает
+    // приложение с закрытием последнего окна, и трей бы не работал.
+    gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit).run(move |cx: &mut App| {
+        cx.set_app_identity(APP_ID, "Heimdall");
+        let state = cx.new(|cx| AppState::new(ui_config, themes, cx));
+        // Состояние живёт до выхода, а не до закрытия окна: трей и подписка на события
+        // должны работать и со свёрнутым в трей интерфейсом.
+        cx.set_global(AppGlobal(state.clone()));
+        let weak = state.downgrade();
+        cx.on_system_notification_response(move |response, cx| {
+            let _ = weak.update(cx, |s, cx| s.on_notification(response, cx));
+        });
+        #[cfg(windows)]
+        crate::single_instance::listen(state.downgrade(), cx);
+        state.update(cx, |s, cx| s.show_window(cx));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heimdall_core::alert::{AlertKind, DedupKey, Severity};
+
+    fn alert(actions: Vec<AlertAction>, pid: Option<u32>) -> SecurityAlert {
+        let now = Timestamp::from_millis(0);
+        SecurityAlert {
+            id: Uuid::nil(),
+            severity: Severity::Critical,
+            kind: AlertKind::PotentialMiner,
+            title: "xmrig".into(),
+            details: "пул".into(),
+            dedup_key: DedupKey::Custom("k".into()),
+            pid,
+            process_path: None,
+            remote: None,
+            sha256: None,
+            risk_score: Some(90),
+            rule_ids: vec![],
+            actions,
+            first_seen: now,
+            last_seen: now,
+            count: 1,
+            acknowledged: false,
+        }
+    }
+
+    #[test]
+    fn notification_never_offers_kill() {
+        let n = alert_notification(&alert(vec![AlertAction::Freeze, AlertAction::Kill], Some(42)));
+        let ids: Vec<_> = n.actions.iter().map(|a| a.id.to_string()).collect();
+        assert_eq!(ids, ["open", "freeze"]);
+        assert_eq!(n.title.as_ref(), "Критично: xmrig");
+        assert!(n.body.starts_with("Риск 90."));
+    }
+
+    #[test]
+    fn freeze_needs_a_pid() {
+        let n = alert_notification(&alert(vec![AlertAction::Freeze], None));
+        assert_eq!(n.actions.len(), 1);
+    }
+
+    #[test]
+    fn admin_errors_are_explained() {
+        let e = ClientError::Daemon(IpcError::PermissionDenied { required: Privilege::Admin });
+        assert!(describe_error(&e).contains("администратора"));
+    }
+
+    #[test]
+    fn tooltip_reflects_state() {
+        assert!(tray_tooltip(&Connection::Offline, None).contains("недоступна"));
+    }
+}
