@@ -1,34 +1,43 @@
 //! Сборка демона: общее состояние и запуск фоновых задач.
 //! Одинаково используется в режиме службы и в консольном режиме (`--console`).
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use heimdall_core::config::DaemonConfig;
 use heimdall_core::ipc::DaemonEvent;
-use heimdall_core::{SecurityAlert, Timestamp};
+use heimdall_core::{BaselineDiff, Sha256, Timestamp};
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::analysis::FileAnalyzer;
+use crate::baseline::BaselineCommand;
 use crate::feed_updater::{FeedTrigger, FeedUpdater};
+use crate::firewall::FirewallCommand;
 use crate::intel::IntelStore;
+use crate::monitor::{AutorunWrites, MonitorView};
 use crate::paths::DataPaths;
+use crate::secrets::Secrets;
 use crate::storage::Storage;
 use crate::{alerts, config};
 
 /// Состояние, разделяемое между IPC и модулями.
-/// `paths`, `intel`, `alerts` начнут читать модули мониторинга и сканер на шаге 2.
-#[allow(dead_code)]
 pub struct DaemonState {
     pub paths: DataPaths,
     pub config: Arc<ArcSwap<DaemonConfig>>,
     pub storage: Storage,
-    pub intel: Arc<IntelStore>,
+    pub secrets: Secrets,
     pub events: broadcast::Sender<DaemonEvent>,
-    /// Вход шины алертов для модулей-детекторов.
-    pub alerts: mpsc::Sender<SecurityAlert>,
     pub feed_trigger: mpsc::Sender<FeedTrigger>,
+    pub monitor: Arc<ArcSwap<MonitorView>>,
+    pub baseline: Arc<ArcSwap<Vec<BaselineDiff>>>,
+    pub baseline_cmd: mpsc::Sender<BaselineCommand>,
+    pub firewall_cmd: mpsc::Sender<FirewallCommand>,
+    pub allowlist: Arc<ArcSwap<HashSet<Sha256>>>,
     pub started_at: Timestamp,
+    /// Предыдущий замер CPU демона: (время CPU в 100 нс, момент).
+    pub self_cpu: Mutex<Option<(u64, Instant)>>,
 }
 
 pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
@@ -52,26 +61,82 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     let (events, _) = broadcast::channel(256);
     let (alert_tx, bus) = alerts::channel(storage.clone(), events.clone(), dedup_window);
     let (feed_tx, feed_rx) = mpsc::channel(8);
+    let (baseline_tx, baseline_rx) = mpsc::channel(4);
+    let (firewall_tx, firewall_rx) = mpsc::channel(32);
+    let secrets = Secrets::new(storage.clone());
+
+    let analyzer = Arc::new(Mutex::new(FileAnalyzer::new(storage.clone())));
+    let monitor_view = Arc::new(ArcSwap::from_pointee(MonitorView::default()));
+    let baseline_view = Arc::new(ArcSwap::from_pointee(Vec::new()));
+    let allowlist = Arc::new(ArcSwap::from_pointee(storage.allowlist().await?));
+    let autorun_writes = AutorunWrites::default();
 
     let state = Arc::new(DaemonState {
         paths: paths.clone(),
         config: Arc::clone(&config),
         storage: storage.clone(),
-        intel: Arc::clone(&intel),
-        events,
-        alerts: alert_tx,
+        secrets: secrets.clone(),
+        events: events.clone(),
         feed_trigger: feed_tx,
+        monitor: Arc::clone(&monitor_view),
+        baseline: Arc::clone(&baseline_view),
+        baseline_cmd: baseline_tx,
+        firewall_cmd: firewall_tx,
+        allowlist: Arc::clone(&allowlist),
         started_at: Timestamp::now(),
+        self_cpu: Mutex::new(None),
     });
 
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(bus.run(shutdown.clone()));
 
-    let updater = FeedUpdater::new(storage, intel, config, paths.feeds_tmp.clone())?;
+    let updater = FeedUpdater::new(storage.clone(), Arc::clone(&intel), Arc::clone(&config), secrets, paths.feeds_tmp.clone())?;
     tasks.spawn(updater.run(feed_rx, shutdown.clone()));
 
     #[cfg(windows)]
     {
+        use crate::win;
+
+        let monitor = crate::monitor::Monitor::new(
+            Box::new(win::process::WinProcessSource::new()),
+            Box::new(win::net::WinSocketSource::new()),
+            crate::monitor::MonitorDeps {
+                storage: storage.clone(),
+                analyzer: Arc::clone(&analyzer),
+                intel: Arc::clone(&intel),
+                config: Arc::clone(&config),
+                view: monitor_view,
+                allowlist,
+                autorun_writes: autorun_writes.clone(),
+            },
+        );
+        tasks.spawn(monitor.run(alert_tx.clone(), shutdown.clone()));
+
+        let baseline = crate::baseline::BaselineService::new(
+            Box::new(win::autorun::WinAutorunSource::new()),
+            Arc::clone(&analyzer),
+            storage.clone(),
+            Arc::clone(&config),
+            baseline_view,
+            autorun_writes,
+            events,
+        );
+        tasks.spawn(baseline.run(baseline_rx, alert_tx.clone(), shutdown.clone()));
+
+        let fw: Option<Box<dyn heimdall_core::platform::Firewall>> = if config.load().firewall.enabled {
+            match tokio::task::spawn_blocking(win::wfp::WfpFirewall::open).await? {
+                Ok(fw) => Some(Box::new(fw)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "фаервол WFP недоступен (нужны права администратора) — правила только сохраняются");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let firewall = crate::firewall::FirewallService::new(fw, storage.clone(), Arc::clone(&config));
+        tasks.spawn(firewall.run(Arc::clone(&intel), firewall_rx, shutdown.clone()));
+
         let state = Arc::clone(&state);
         let sd = shutdown.clone();
         tasks.spawn(async move {
@@ -81,7 +146,8 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
         });
     }
     #[cfg(not(windows))]
-    let _ = &state;
+    let _ = (&state, analyzer, monitor_view, baseline_view, allowlist, autorun_writes, baseline_rx, firewall_rx, events);
+    drop(alert_tx);
 
     tracing::info!("Heimdall daemon работает");
     let _ = shutdown.changed().await;

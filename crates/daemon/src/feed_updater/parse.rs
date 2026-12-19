@@ -10,7 +10,7 @@ use std::io::BufRead;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
-use heimdall_core::config::{FeedFormat, FeedKind, HashAlgo, IndicatorCategory};
+use heimdall_core::config::{FeedFormat, FeedKind, HashAlgo, IndicatorCategory, ValueTransform};
 use heimdall_core::{Md5, Sha256};
 
 /// Максимальная доля отклонённых строк, при которой фид ещё принимается.
@@ -162,14 +162,56 @@ fn extract<'a>(format: &FeedFormat, line: &'a str) -> Option<&'a str> {
             let _sink = it.next()?; // 0.0.0.0 / 127.0.0.1
             it.next()
         }
-        FeedFormat::Csv { column, strip_port } => {
-            // Достаточно для первых колонок; полноценный CSV-парсер не нужен,
-            // т.к. запятые в кавычках встречаются только в поздних колонках.
-            let raw = line.split(',').nth(*column)?.trim().trim_matches('"').trim();
-            if *strip_port { Some(strip_port_suffix(raw)) } else { Some(raw) }
+        FeedFormat::Csv { column, transform, filter } => {
+            let fields = csv_fields(line);
+            if let Some(f) = filter
+                && fields.get(f.column).is_none_or(|v| !v.eq_ignore_ascii_case(&f.equals))
+            {
+                return None;
+            }
+            let raw = *fields.get(*column)?;
+            Some(match transform {
+                ValueTransform::None => raw,
+                ValueTransform::StripPort => strip_port_suffix(raw),
+                ValueTransform::UrlHost => url_host(raw)?,
+            })
         }
         FeedFormat::Zip { .. } | FeedFormat::YaraZip { .. } => None,
     }
+}
+
+/// Поля CSV-строки с учётом кавычек (запятые внутри `"..."` не разделяют поля).
+/// Удвоенные кавычки внутри поля не раскрываются: для IP, хешей и доменов они
+/// всё равно означают мусор, который отклонит валидатор.
+fn csv_fields(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    for (i, b) in line.bytes().enumerate() {
+        match b {
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => {
+                out.push(line[start..i].trim().trim_matches('"').trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(line[start..].trim().trim_matches('"').trim());
+    out
+}
+
+/// `https://user@evil.example:8080/a?b` → `evil.example`; `http://[2001:db8::1]/` → `2001:db8::1`.
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    (!host.is_empty()).then_some(host)
 }
 
 fn strip_port_suffix(s: &str) -> &str {
@@ -263,6 +305,7 @@ pub fn parse_feed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use heimdall_core::config::CsvFilter;
 
     const SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -321,7 +364,11 @@ mod tests {
                    \"2026-12-01 10:06:00\", \"3\", \"[2001:db8:1::5]:443\", \"botnet_cc\"\n";
         let (parsed, _) = parse_feed(
             &FeedKind::NetIndicators { category: IndicatorCategory::C2 },
-            &FeedFormat::Csv { column: 2, strip_port: true },
+            &FeedFormat::Csv {
+                column: 2,
+                transform: ValueTransform::StripPort,
+                filter: Some(CsvFilter { column: 3, equals: "botnet_cc".into() }),
+            },
             csv.as_bytes(),
         )
         .unwrap();
@@ -329,5 +376,23 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].to_string(), "203.0.113.9");
         assert_eq!(items[1].to_string(), "2001:db8:1::5");
+    }
+
+    #[test]
+    fn csv_url_hosts_and_filter() {
+        let csv = "\"1\",\"2026-12-01\",\"http://evil.example.com:8080/a,b.exe\",\"online\"\n\
+                   \"2\",\"2026-12-01\",\"https://user@[2001:db8::7]/x\",\"online\"\n\
+                   \"3\",\"2026-12-01\",\"http://skip.example.org/\",\"offline\"\n";
+        let fmt = FeedFormat::Csv {
+            column: 2,
+            transform: ValueTransform::UrlHost,
+            filter: Some(CsvFilter { column: 3, equals: "online".into() }),
+        };
+        let kind = FeedKind::NetIndicators { category: IndicatorCategory::MalwareDistribution };
+        let (parsed, stats) = parse_feed(&kind, &fmt, csv.as_bytes()).unwrap();
+        let ParsedFeed::Net { items, .. } = parsed else { panic!() };
+        let got: Vec<_> = items.iter().map(ToString::to_string).collect();
+        assert_eq!(got, ["evil.example.com", "2001:db8::7"]);
+        assert_eq!(stats.rejected, 0);
     }
 }

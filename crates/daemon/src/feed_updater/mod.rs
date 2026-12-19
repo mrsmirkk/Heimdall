@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use arc_swap::ArcSwap;
-use heimdall_core::config::{DaemonConfig, FeedKind, FeedSchedule, FeedSource, UpdateMode};
+use heimdall_core::config::{DaemonConfig, FeedAuth, FeedKind, FeedSchedule, FeedSource, UpdateMode};
 use heimdall_core::Timestamp;
 use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use reqwest::StatusCode;
@@ -26,6 +26,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch};
 
 use crate::intel::IntelStore;
+use crate::secrets::{self, Secrets};
 use crate::storage::{self, FeedPayload, Storage};
 use parse::{ParsedFeed, ValidationError};
 
@@ -40,8 +41,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub enum FeedTrigger {
     /// Кнопка «Обновить сейчас» — все включённые источники, игнорируя расписание.
     All,
-    /// Кнопка «Обновить источник» в настройках (IPC-запрос появится вместе с экраном настроек).
-    #[allow(dead_code)]
+    /// Один источник (например, сразу после ввода ключа доступа).
     One(String),
 }
 
@@ -49,7 +49,7 @@ pub enum FeedTrigger {
 pub enum UpdateOutcome {
     NotModified,
     Updated { items: u64 },
-    /// Формат пока не поддерживается (архивы/YARA — шаг 2).
+    /// Источник сейчас не обновляется (формат не поддержан или нет ключа).
     Skipped(&'static str),
 }
 
@@ -71,6 +71,9 @@ pub enum FeedError {
 
 impl From<reqwest::Error> for FeedError {
     fn from(e: reqwest::Error) -> Self {
+        // URL может содержать ключ доступа (abuse.ch кладёт его в путь) —
+        // из ошибки он вырезается до того, как она попадёт в лог или БД.
+        let e = e.without_url();
         if e.is_connect() || e.is_timeout() { Self::Offline(e) } else { Self::Network(e) }
     }
 }
@@ -80,6 +83,7 @@ pub struct FeedUpdater {
     storage: Storage,
     intel: Arc<IntelStore>,
     config: Arc<ArcSwap<DaemonConfig>>,
+    secrets: Secrets,
     tmp_dir: PathBuf,
 }
 
@@ -88,6 +92,7 @@ impl FeedUpdater {
         storage: Storage,
         intel: Arc<IntelStore>,
         config: Arc<ArcSwap<DaemonConfig>>,
+        secrets: Secrets,
         tmp_dir: PathBuf,
     ) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
@@ -97,7 +102,7 @@ impl FeedUpdater {
             .https_only(true)
             .build()
             .context("HTTP-клиент")?;
-        Ok(Self { http, storage, intel, config, tmp_dir })
+        Ok(Self { http, storage, intel, config, secrets, tmp_dir })
     }
 
     /// Главный цикл: тик расписания + ручные триггеры + остановка.
@@ -204,14 +209,27 @@ impl FeedUpdater {
         interval: Duration,
     ) -> Result<UpdateOutcome, FeedError> {
         if !parse::is_text_format(&source.format) {
-            return Ok(UpdateOutcome::Skipped("архивы и YARA подключаются на шаге 2 (zip + yara-x)"));
+            return Ok(UpdateOutcome::Skipped("архивы и YARA подключаются вместе со сканером (zip + yara-x)"));
         }
-        if source.auth_header.is_some() {
-            // TODO(шаг 2): взять значение из DPAPI-секретов (`feed-auth:<id>`); пока ключа нет — не стучимся.
-            return Ok(UpdateOutcome::Skipped("нужен ключ авторизации источника (секреты — шаг 2)"));
-        }
+        let key = match &source.auth {
+            None => None,
+            Some(_) => match self.secrets.get(secrets::feed_key(&source.id)).await? {
+                Some(k) => Some(k),
+                None => return Ok(UpdateOutcome::Skipped("не задан ключ доступа (SetFeedAuthKey)")),
+            },
+        };
 
-        let mut req = self.http.get(&source.url);
+        let mut req = match (&source.auth, &key) {
+            (Some(FeedAuth::UrlPlaceholder), Some(k)) => {
+                self.http.get(source.url.replace(FeedAuth::PLACEHOLDER, &url_path_escape(k.expose())))
+            }
+            (Some(FeedAuth::Header { name }), Some(k)) => {
+                let mut v = reqwest::header::HeaderValue::from_str(k.expose()).context("ключ содержит недопустимые символы")?;
+                v.set_sensitive(true);
+                self.http.get(&source.url).header(name.as_str(), v)
+            }
+            _ => self.http.get(&source.url),
+        };
         // Условный GET имеет смысл, только если прошлое применение было успешным.
         if state.item_count > 0 {
             if let Some(etag) = &state.etag {
@@ -221,8 +239,6 @@ impl FeedUpdater {
                 req = req.header(IF_MODIFIED_SINCE, lm);
             }
         }
-        // TODO(шаг 2): заголовок `source.auth_header` со значением из DPAPI-секретов.
-
         let resp = req.send().await?;
         match resp.status() {
             StatusCode::NOT_MODIFIED => return Ok(UpdateOutcome::NotModified),
@@ -306,6 +322,19 @@ impl FeedUpdater {
 /// `FeedUpdater::apply`, YARA — компиляцию в памяти перед подменой.
 pub async fn import_offline_bundle(_path: &Path) -> anyhow::Result<()> {
     anyhow::bail!("офлайн-импорт будет реализован на шаге 2 вместе с поддержкой zip")
+}
+
+/// Экранирует ключ для подстановки в сегмент пути URL (ключи abuse.ch — hex, но не доверяем).
+fn url_path_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 async fn download_to(mut resp: reqwest::Response, path: &Path, limit: u64) -> Result<(), FeedError> {

@@ -34,16 +34,26 @@ impl IntelSnapshot {
     }
 }
 
-#[derive(Default)]
 pub struct IntelStore {
     current: ArcSwap<IntelSnapshot>,
+    /// Поколение снимка: фаервол подписывается и пересобирает автоблокировки.
+    generation: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for IntelStore {
+    fn default() -> Self {
+        Self { current: ArcSwap::default(), generation: tokio::sync::watch::channel(0).0 }
+    }
 }
 
 impl IntelStore {
-    /// Текущий снимок для скоринга (`&dyn ThreatIntel`) — используется со шага 2.
-    #[allow(dead_code)]
+    /// Текущий снимок для скоринга (`&dyn ThreatIntel`).
     pub fn snapshot(&self) -> Arc<IntelSnapshot> {
         self.current.load_full()
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.generation.subscribe()
     }
 
     /// Перечитывает индикаторы из SQLite и атомарно подменяет снимок.
@@ -69,6 +79,7 @@ impl IntelStore {
         .await?;
         tracing::info!(indicators = snapshot.len(), "индикаторы загружены в память");
         self.current.store(Arc::new(snapshot));
+        self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
 }

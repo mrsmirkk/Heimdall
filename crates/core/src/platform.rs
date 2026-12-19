@@ -1,0 +1,44 @@
+//! Контракты платформенного слоя. Демон под Windows реализует их через Win32
+//! (Toolhelp, IP Helper, реестр, WFP); под Linux — через procfs, netlink,
+//! systemd/cron и nftables. Модули мониторинга видят только эти трейты.
+
+use std::io;
+use std::net::IpAddr;
+
+use crate::baseline::AutorunSnapshot;
+use crate::network::NetworkEvent;
+use crate::process::ProcessInfo;
+use crate::time::Timestamp;
+
+/// Снимок процессов. Реализация может держать состояние между вызовами
+/// (кеш путей, предыдущие счётчики CPU для расчёта процентов).
+pub trait ProcessSource: Send {
+    fn snapshot(&mut self) -> io::Result<Vec<ProcessInfo>>;
+}
+
+/// Снимок сокетов. `first_seen` — момент, когда реализация впервые увидела соединение.
+pub trait SocketSource: Send {
+    fn snapshot(&mut self, now: Timestamp) -> io::Result<Vec<NetworkEvent>>;
+}
+
+/// Все точки автозапуска системы. Недоступные классы перечисляются в
+/// `unavailable`, чтобы Baseline не принял их отсутствие за удаление.
+pub trait AutorunSource: Send {
+    fn collect(&mut self) -> io::Result<AutorunSnapshot>;
+}
+
+/// Идентификатор установленного правила фаервола (может состоять из нескольких фильтров).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FirewallHandle(pub Vec<u64>);
+
+pub trait Firewall: Send {
+    /// Блокирует входящие и исходящие соединения с сетью `addr/prefix`.
+    fn block(&mut self, addr: IpAddr, prefix: u8) -> io::Result<FirewallHandle>;
+    fn remove(&mut self, handle: &FirewallHandle) -> io::Result<()>;
+    /// Атомарно добавляет и снимает пачку правил (тысячи адресов из фидов).
+    fn apply_batch(
+        &mut self,
+        add: &[(IpAddr, u8)],
+        remove: &[FirewallHandle],
+    ) -> io::Result<Vec<FirewallHandle>>;
+}

@@ -8,9 +8,11 @@
 ```
 crates/
   core/     общие типы, IPC-протокол, конфиги, скоринг, контракты (SandboxRunner, ThreatIntel)
-  daemon/   heimdalld: Windows Service, SQLite, feed_updater, шина алертов, Named Pipe
-  ui/       heimdall: система тем (GPUI-окно — шаг 2)
-docs/       план шага 2, пример пользовательской темы
+  daemon/   heimdalld: Windows Service, SQLite, feed_updater, шина алертов, Named Pipe,
+            мониторинг процессов/сети, Baseline автозагрузки, фаервол WFP
+            (весь unsafe Win32 — в src/win/)
+  ui/       heimdall: система тем (GPUI-окно — следующий шаг)
+docs/       план платформенного слоя, пример пользовательской темы
 ```
 
 ## Разработка
@@ -31,6 +33,17 @@ $env:HEIMDALL_DATA_DIR = "$PWD\devdata"; cargo run -p heimdall-daemon -- --conso
 cargo run -p heimdall-daemon --example ipc_ping
 ```
 
+Фаервол WFP и задачи Планировщика требуют прав администратора: без них демон
+работает, но правила только сохраняются в БД, а задачи не попадают в Baseline.
+Проверка WFP из повышенной консоли:
+
+```powershell
+cargo test -p heimdall-daemon wfp -- --ignored
+```
+
+Ключ abuse.ch (MalwareBazaar, URLhaus, ThreatFox) задаётся запросом
+`SetFeedAuthKey`; он шифруется DPAPI и подставляется в URL выгрузки, в логи не попадает.
+
 Темы:
 
 ```powershell
@@ -43,4 +56,19 @@ cargo run -p heimdall-ui -- --list-themes
 четыре слоя детекции майнеров), схема SQLite, обновление фидов (условный GET,
 валидация, атомарное применение), 12 пар тем с проверкой контраста.
 
-Что дальше — в [docs/step-2-platform-plan.md](docs/step-2-platform-plan.md).
+Шаг 2 готов — платформенный слой демона:
+- клиент IPC определяется по токену (имперсонация канала): повышенный админ → `Admin`,
+  обычный пользователь → `User`, действия над процессами — только над своими;
+- каталог данных с защищённым DACL и проверкой владельца, секреты через DPAPI;
+- процессы (Toolhelp, путь, командная строка, владелец, CPU%, память), сокеты TCP/UDP v4/v6
+  с PID, подписи Authenticode (встроенные и каталожные), SHA-256/энтропия/секции PE с кешем;
+- цикл мониторинга: скоринг каждого процесса, алерт только при росте уровня риска;
+- Baseline автозагрузки (Run/RunOnce, Winlogon, IFEO, AppInit, папки Startup, задачи,
+  службы), алерт об изменении один раз, «принять изменения»;
+- фаервол WFP: динамическая сессия, ручные блокировки и автоблокировка C2 из фидов.
+
+Известные ограничения: `.lnk` в Startup не разворачиваются, HKU — только загруженные
+кусты, Large Pages у майнеров пока не проверяются, архивы фидов (zip) и YARA подключаются
+вместе со сканером.
+
+Платформенный план и находки — в [docs/step-2-platform-plan.md](docs/step-2-platform-plan.md).

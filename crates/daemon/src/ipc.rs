@@ -5,34 +5,44 @@
 //!   пользователи — чтение/запись; сетевые, сервисные и анонимные — нет;
 //! * `reject_remote_clients` — никаких подключений по SMB;
 //! * `first_pipe_instance` — если имя уже занято (pipe squatting), демон не стартует;
-//! * каждый запрос проходит `required_privilege()`; до реализации проверки токена
-//!   клиента (шаг 2) все клиенты считаются `ReadOnly` — deny by default.
+//! * личность клиента определяется по его токену (имперсонация после первого
+//!   кадра): повышенный администратор → `Admin`, остальные → `User` (или
+//!   `ReadOnly`, если `ipc.allow_standard_user_actions = false`); при любой
+//!   ошибке определения — `ReadOnly` (deny by default);
+//! * каждый запрос проходит `required_privilege()`; действия над процессами
+//!   уровня `User` разрешены только над собственными процессами клиента.
 
 use std::sync::Arc;
 
 use heimdall_core::ipc::{
-    self, ClientRequest, DaemonMessage, DaemonStatus, DaemonResourceUsage, IpcError, Privilege, RequestEnvelope,
-    ResponseBody, FRAME_HEADER_LEN, PROTOCOL_VERSION,
+    self, ClientRequest, DaemonMessage, DaemonResourceUsage, DaemonStatus, IpcError, Privilege, ProcessAction,
+    RequestEnvelope, ResponseBody, FRAME_HEADER_LEN, PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::app::DaemonState;
 use crate::feed_updater::FeedTrigger;
 
-/// Кто подключился. На шаге 2 заполняется из `GetNamedPipeClientProcessId`
-/// + `OpenProcessToken` + `CheckTokenMembership(BUILTIN\Administrators)`.
+/// Кто подключился.
 #[derive(Debug, Clone)]
 pub struct ClientIdentity {
     pub pid: Option<u32>,
     pub privilege: Privilege,
+    /// Строковый SID пользователя (для проверки владельца процесса).
+    pub sid: Option<String>,
+    pub account: Option<String>,
 }
 
 impl ClientIdentity {
     pub fn unverified() -> Self {
-        Self { pid: None, privilege: Privilege::ReadOnly }
+        Self { pid: None, privilege: Privilege::ReadOnly, sid: None, account: None }
     }
 }
+
+/// Процессы, остановка которых роняет систему (BSOD) или сам Heimdall.
+const PROTECTED_PROCESSES: &[&str] =
+    &["csrss.exe", "smss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe", "system", "registry", "memory compression"];
 
 // ───────────── Транспорт (Windows) ─────────────
 
@@ -42,51 +52,17 @@ mod transport {
     use std::io;
 
     use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+    use crate::win::security::SecurityDescriptor;
 
     /// D:P — защищённый DACL без наследования.
     /// SY/BA — полный доступ; IU (INTERACTIVE) — чтение+запись.
     /// Метка целостности не задаётся → Medium: процессы Low IL (песочницы браузеров) писать не могут.
     const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
 
-    struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
-
-    impl SecurityDescriptor {
-        fn from_sddl(sddl: &str) -> io::Result<Self> {
-            let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
-            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-            // SAFETY: `wide` — NUL-терминированная UTF-16 строка; `sd` получает
-            // буфер, выделенный LocalAlloc, который освобождается в Drop.
-            let ok = unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    wide.as_ptr(),
-                    SDDL_REVISION_1,
-                    &mut sd,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(Self(sd)) }
-        }
-    }
-
-    impl Drop for SecurityDescriptor {
-        fn drop(&mut self) {
-            // SAFETY: указатель получен от ConvertStringSecurityDescriptorToSecurityDescriptorW.
-            unsafe { LocalFree(self.0 as _) };
-        }
-    }
-
     pub fn create(first: bool) -> io::Result<NamedPipeServer> {
         let sd = SecurityDescriptor::from_sddl(PIPE_SDDL)?;
-        let mut sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd.0,
-            bInheritHandle: 0,
-        };
+        let mut sa = sd.attributes();
         // SAFETY: `sa` и дескриптор живут до конца вызова; ядро копирует
         // дескриптор в объект канала при создании.
         unsafe {
@@ -118,9 +94,12 @@ pub async fn serve(state: Arc<DaemonState>, mut shutdown: watch::Receiver<bool>)
                 let connected = std::mem::replace(&mut server, transport::create(false)?);
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    // TODO(шаг 2): идентификация клиента по токену.
-                    let identity = ClientIdentity::unverified();
-                    if let Err(e) = handle_client(connected, state, identity).await {
+                    use std::os::windows::io::AsRawHandle;
+                    // Хэндл живёт, пока жив `connected` (внутри handle_client).
+                    let raw = connected.as_raw_handle() as usize;
+                    let allow_user = state.config.load().ipc.allow_standard_user_actions;
+                    let identify = move || identify_client(raw, allow_user);
+                    if let Err(e) = handle_client(connected, state, identify).await {
                         tracing::debug!(error = %e, "клиент отключился");
                     }
                 });
@@ -129,6 +108,27 @@ pub async fn serve(state: Arc<DaemonState>, mut shutdown: watch::Receiver<bool>)
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn identify_client(raw: usize, allow_user: bool) -> ClientIdentity {
+    match crate::win::security::identify_pipe_client(raw as windows_sys::Win32::Foundation::HANDLE) {
+        Ok(c) => {
+            let privilege = if c.is_admin {
+                Privilege::Admin
+            } else if allow_user {
+                Privilege::User
+            } else {
+                Privilege::ReadOnly
+            };
+            tracing::info!(pid = ?c.pid, account = ?c.account, ?privilege, "клиент IPC подключён");
+            ClientIdentity { pid: c.pid, privilege, sid: Some(c.sid), account: c.account }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "не удалось определить клиента IPC — только чтение");
+            ClientIdentity::unverified()
+        }
+    }
 }
 
 // ───────────── Обработка соединения (кросс-платформенно) ─────────────
@@ -146,10 +146,15 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> anyhow::Result<Option<Ve
     Ok(Some(body))
 }
 
-pub async fn handle_client<S>(stream: S, state: Arc<DaemonState>, identity: ClientIdentity) -> anyhow::Result<()>
+/// `identify` вызывается после первого прочитанного кадра: имперсонация клиента
+/// канала возможна только когда из канала уже что-то прочитано.
+pub async fn handle_client<S, F>(stream: S, state: Arc<DaemonState>, identify: F) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
+    F: FnOnce() -> ClientIdentity + Send,
 {
+    let mut identify = Some(identify);
+    let mut identity = ClientIdentity::unverified();
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (out_tx, mut out_rx) = mpsc::channel::<DaemonMessage>(64);
 
@@ -164,6 +169,9 @@ where
 
     let mut subscribed = false;
     while let Some(body) = read_frame(&mut reader).await? {
+        if let Some(f) = identify.take() {
+            identity = f();
+        }
         let env: RequestEnvelope = match ipc::decode_body(&body) {
             Ok(env) => env,
             Err(e) => {
@@ -217,7 +225,7 @@ pub async fn dispatch(
         tracing::info!(?required, client_pid = ?client.pid, "запрос отклонён: недостаточно прав");
         return Err(IpcError::PermissionDenied { required });
     }
-    let internal = |e: anyhow::Error| IpcError::Internal(e.to_string());
+    let internal = |e: anyhow::Error| IpcError::Internal(format!("{e:#}"));
 
     match request {
         ClientRequest::Hello { protocol_version, .. } => {
@@ -234,17 +242,71 @@ pub async fn dispatch(
             daemon_version: env!("CARGO_PKG_VERSION").into(),
             protection_active: true,
             started_at: state.started_at,
-            // TODO(шаг 2): GetProcessTimes / GetProcessMemoryInfo для собственного процесса.
-            resources: DaemonResourceUsage { cpu_percent: 0.0, memory_bytes: 0, disk_bytes: 0 },
+            resources: resource_usage(state),
             feeds: state.storage.feed_statuses().await.map_err(internal)?,
             unacknowledged_alerts: state.storage.unacknowledged_alerts().await.map_err(internal)?,
-            baseline_changes: 0,
+            baseline_changes: state.baseline.load().len() as u32,
             quarantine_items: 0,
         })),
+
+        // ── Процессы и сеть ──
+        ClientRequest::ListProcesses => Ok(ResponseBody::Processes(state.monitor.load().rows.clone())),
+        ClientRequest::GetProcessDetails { pid } => state
+            .monitor
+            .load()
+            .details
+            .get(&pid)
+            .map(|d| ResponseBody::ProcessDetails(Box::new(d.clone())))
+            .ok_or(IpcError::NotFound),
+        ClientRequest::ListConnections => Ok(ResponseBody::Connections(state.monitor.load().connections.clone())),
+        ClientRequest::ProcessAction { pid, action } => process_action(state, client, pid, action).await,
+
+        // ── Фаервол ──
+        ClientRequest::BlockRemote { ip, prefix } => {
+            check_block_target(ip, prefix)?;
+            let (reply, rx) = oneshot::channel();
+            send(&state.firewall_cmd, crate::firewall::FirewallCommand::Block { ip, prefix, reply }).await?;
+            rx.await.map_err(|_| IpcError::Internal("фаервол остановлен".into()))?.map_err(internal)?;
+            tracing::info!(%ip, ?prefix, account = ?client.account, "адрес заблокирован пользователем");
+            Ok(ResponseBody::Ack)
+        }
+        ClientRequest::UnblockRemote { ip, prefix } => {
+            let (reply, rx) = oneshot::channel();
+            send(&state.firewall_cmd, crate::firewall::FirewallCommand::Unblock { ip, prefix, reply }).await?;
+            let removed = rx.await.map_err(|_| IpcError::Internal("фаервол остановлен".into()))?.map_err(internal)?;
+            if removed { Ok(ResponseBody::Ack) } else { Err(IpcError::NotFound) }
+        }
+        ClientRequest::ListFirewallRules => {
+            let (reply, rx) = oneshot::channel();
+            send(&state.firewall_cmd, crate::firewall::FirewallCommand::List(reply)).await?;
+            let rules = rx.await.map_err(|_| IpcError::Internal("фаервол остановлен".into()))?.map_err(internal)?;
+            Ok(ResponseBody::FirewallRules(rules))
+        }
+        ClientRequest::AllowExecutable { path, sha256 } => {
+            state.storage.allowlist_add(sha256, Some(path.to_string_lossy().into_owned())).await.map_err(internal)?;
+            state.allowlist.store(Arc::new(state.storage.allowlist().await.map_err(internal)?));
+            tracing::info!(path = %path.display(), %sha256, account = ?client.account, "файл добавлен в доверенные");
+            Ok(ResponseBody::Ack)
+        }
+
+        // ── Алерты ──
         ClientRequest::ListAlerts { since, limit } => {
             Ok(ResponseBody::Alerts(state.storage.list_alerts(since, limit).await.map_err(internal)?))
         }
-        ClientRequest::GetConfig => Ok(ResponseBody::Config(Box::new((**state.config.load()).clone()))),
+        ClientRequest::AcknowledgeAlert { id } => {
+            if state.storage.acknowledge_alert(id).await.map_err(internal)? { Ok(ResponseBody::Ack) } else { Err(IpcError::NotFound) }
+        }
+
+        // ── Автозагрузка ──
+        ClientRequest::GetBaselineDiff => Ok(ResponseBody::Baseline((**state.baseline.load()).clone())),
+        ClientRequest::AcceptBaseline => {
+            let (reply, rx) = oneshot::channel();
+            send(&state.baseline_cmd, crate::baseline::BaselineCommand::Accept(reply)).await?;
+            rx.await.map_err(|_| IpcError::Internal("Baseline остановлен".into()))?.map_err(internal)?;
+            Ok(ResponseBody::Ack)
+        }
+
+        // ── Базы и секреты ──
         ClientRequest::UpdateFeedsNow => {
             // Повторное нажатие, пока обновление в очереди, — не ошибка.
             let _ = state.feed_trigger.try_send(FeedTrigger::All);
@@ -254,6 +316,137 @@ pub async fn dispatch(
             crate::feed_updater::import_offline_bundle(&path).await.map_err(internal)?;
             Ok(ResponseBody::Ack)
         }
+        ClientRequest::SetFeedAuthKey { source_id, key } => {
+            let cfg = state.config.load();
+            let source = cfg.feeds.sources.iter().find(|s| s.id == source_id).ok_or(IpcError::NotFound)?;
+            if source.auth.is_none() {
+                return Err(IpcError::BadRequest("источник не использует ключ доступа".into()));
+            }
+            state.secrets.set(crate::secrets::feed_key(&source_id), key).await.map_err(internal)?;
+            tracing::info!(source = %source_id, account = ?client.account, "ключ доступа к фиду обновлён");
+            let _ = state.feed_trigger.try_send(FeedTrigger::One(source_id));
+            Ok(ResponseBody::Ack)
+        }
+        ClientRequest::VtSetApiKey { api_key } => {
+            state.secrets.set(crate::secrets::VT_API_KEY.into(), api_key).await.map_err(internal)?;
+            tracing::info!(account = ?client.account, "ключ VirusTotal обновлён");
+            Ok(ResponseBody::Ack)
+        }
+        ClientRequest::GetConfig => Ok(ResponseBody::Config(Box::new((**state.config.load()).clone()))),
         _ => Err(IpcError::NotImplemented),
     }
+}
+
+async fn send<T>(tx: &mpsc::Sender<T>, cmd: T) -> Result<(), IpcError> {
+    tx.send(cmd).await.map_err(|_| IpcError::Internal("модуль демона остановлен".into()))
+}
+
+/// Блокировка всего интернета одной кнопкой или loopback сломает систему — не даём.
+fn check_block_target(ip: std::net::IpAddr, prefix: Option<u8>) -> Result<(), IpcError> {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return Err(IpcError::BadRequest("этот адрес нельзя блокировать".into()));
+    }
+    let min = if ip.is_ipv4() { 8 } else { 16 };
+    if prefix.is_some_and(|p| p < min || p > if ip.is_ipv4() { 32 } else { 128 }) {
+        return Err(IpcError::BadRequest(format!("префикс должен быть от /{min}")));
+    }
+    Ok(())
+}
+
+async fn process_action(
+    state: &DaemonState,
+    client: &ClientIdentity,
+    pid: u32,
+    action: ProcessAction,
+) -> Result<ResponseBody, IpcError> {
+    let info = state.monitor.load().details.get(&pid).map(|d| d.info.clone()).ok_or(IpcError::NotFound)?;
+    if pid <= 4 || pid == std::process::id() || PROTECTED_PROCESSES.contains(&info.name.to_ascii_lowercase().as_str()) {
+        return Err(IpcError::BadRequest(format!("{} — критический процесс, действие запрещено", info.name)));
+    }
+    // Не администратор может управлять только своими процессами.
+    let owner_required = (client.privilege < Privilege::Admin).then(|| client.sid.clone());
+    let expected_start = info.started_at;
+    tokio::task::spawn_blocking(move || -> Result<(), IpcError> {
+        // PID мог освободиться и достаться другому процессу после снимка.
+        if platform::start_time(pid) != expected_start {
+            return Err(IpcError::NotFound);
+        }
+        if let Some(client_sid) = owner_required {
+            let owner = platform::owner_sid(pid).map_err(|e| IpcError::Internal(e.to_string()))?;
+            if client_sid.as_deref() != Some(owner.as_str()) {
+                return Err(IpcError::PermissionDenied { required: Privilege::Admin });
+            }
+        }
+        platform::act(pid, action).map_err(|e| IpcError::Internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| IpcError::Internal(e.to_string()))??;
+    tracing::info!(pid, name = %info.name, ?action, account = ?client.account, "действие над процессом выполнено");
+    Ok(ResponseBody::Ack)
+}
+
+#[cfg(windows)]
+mod platform {
+    use heimdall_core::ipc::ProcessAction;
+    use heimdall_core::Timestamp;
+
+    use crate::win::{process, security};
+
+    pub fn start_time(pid: u32) -> Option<Timestamp> {
+        process::start_time(pid)
+    }
+
+    pub fn owner_sid(pid: u32) -> std::io::Result<String> {
+        security::process_owner(pid).map(|(sid, _)| sid)
+    }
+
+    pub fn act(pid: u32, action: ProcessAction) -> std::io::Result<()> {
+        match action {
+            ProcessAction::Freeze => process::suspend(pid),
+            ProcessAction::Resume => process::resume(pid),
+            ProcessAction::Kill => process::terminate(pid),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod platform {
+    use heimdall_core::ipc::ProcessAction;
+    use heimdall_core::Timestamp;
+
+    pub fn start_time(_: u32) -> Option<Timestamp> {
+        None
+    }
+    pub fn owner_sid(_: u32) -> std::io::Result<String> {
+        Err(std::io::Error::other("не реализовано для этой платформы"))
+    }
+    pub fn act(_: u32, _: ProcessAction) -> std::io::Result<()> {
+        Err(std::io::Error::other("не реализовано для этой платформы"))
+    }
+}
+
+fn resource_usage(state: &DaemonState) -> DaemonResourceUsage {
+    #[cfg(windows)]
+    let (memory_bytes, cpu_total) = crate::win::process::self_usage();
+    #[cfg(not(windows))]
+    let (memory_bytes, cpu_total) = (0u64, 0u64);
+
+    let now = std::time::Instant::now();
+    let mut cpu_percent = 0.0;
+    if let Ok(mut prev) = state.self_cpu.lock() {
+        if let Some((p_cpu, p_at)) = *prev {
+            let wall = now.duration_since(p_at).as_secs_f64();
+            let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+            if wall > 0.0 {
+                cpu_percent = (cpu_total.saturating_sub(p_cpu) as f64 / 1e7 / wall / cpus * 100.0) as f32;
+            }
+        }
+        *prev = Some((cpu_total, now));
+    }
+    let disk_bytes = ["heimdall.db", "heimdall.db-wal"]
+        .iter()
+        .filter_map(|f| std::fs::metadata(state.paths.root.join(f)).ok())
+        .map(|m| m.len())
+        .sum();
+    DaemonResourceUsage { cpu_percent, memory_bytes, disk_bytes }
 }

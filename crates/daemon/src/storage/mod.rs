@@ -17,8 +17,11 @@ use uuid::Uuid;
 
 use crate::feed_updater::parse::NetIndicator;
 
+mod platform;
+pub use platform::{hash_cache_get, hash_cache_put, known_hash};
+
 /// Миграции по порядку; индекс + 1 = `PRAGMA user_version` после применения.
-const MIGRATIONS: &[&str] = &[include_str!("schema_v1.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql")];
 
 #[derive(Clone)]
 pub struct Storage {
@@ -165,20 +168,6 @@ impl Storage {
         .await
     }
 
-    /// Первый слой сканера (шаг 2): точное совпадение SHA-256 с фидами.
-    #[allow(dead_code)]
-    pub async fn lookup_hash(&self, sha256: heimdall_core::Sha256) -> anyhow::Result<Option<String>> {
-        self.call(move |c| {
-            Ok(c.query_row(
-                "SELECT COALESCE(family, source_id) FROM known_hashes WHERE hash = ?1 AND algo = 0 LIMIT 1",
-                [&sha256.0[..]],
-                |r| r.get(0),
-            )
-            .optional()?)
-        })
-        .await
-    }
-
     // ───────────── Алерты ─────────────
 
     pub async fn insert_alert(&self, alert: SecurityAlert) -> anyhow::Result<()> {
@@ -252,6 +241,11 @@ impl Storage {
             Ok(out)
         })
         .await
+    }
+
+    pub async fn acknowledge_alert(&self, id: Uuid) -> anyhow::Result<bool> {
+        self.call(move |c| Ok(c.execute("UPDATE alerts SET acknowledged = 1 WHERE id = ?1", [&id.as_bytes()[..]])? > 0))
+            .await
     }
 
     pub async fn unacknowledged_alerts(&self) -> anyhow::Result<u32> {
@@ -465,8 +459,8 @@ mod tests {
             .await
             .unwrap();
         }
-        assert_eq!(s.lookup_hash(h1).await.unwrap().as_deref(), Some("mb-recent"));
-        assert_eq!(s.lookup_hash(h2).await.unwrap().as_deref(), Some("mb-recent"));
+        assert_eq!(s.blocking(|c| known_hash(c, &h1)).unwrap().as_deref(), Some("mb-recent"));
+        assert_eq!(s.blocking(|c| known_hash(c, &h2)).unwrap().as_deref(), Some("mb-recent"));
         assert_eq!(s.feed_state("mb-recent".into()).await.unwrap().item_count, 2);
     }
 }

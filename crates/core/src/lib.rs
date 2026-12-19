@@ -13,6 +13,7 @@ pub mod hash;
 pub mod intel;
 pub mod ipc;
 pub mod network;
+pub mod platform;
 pub mod process;
 pub mod quarantine;
 pub mod sandbox;
@@ -22,7 +23,7 @@ pub mod theme;
 pub mod time;
 
 pub use alert::{AlertAction, AlertKind, DedupKey, SecurityAlert, Severity};
-pub use baseline::{AutorunEntry, AutorunLocation, BaselineDiff};
+pub use baseline::{AutorunClass, AutorunEntry, AutorunLocation, AutorunSnapshot, BaselineDiff};
 pub use hash::{HashParseError, Md5, Sha256};
 pub use network::{ConnectionState, NetworkEvent, Protocol};
 pub use process::{ProcessInfo, SignatureStatus};

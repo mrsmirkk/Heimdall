@@ -2,19 +2,21 @@
 //!
 //! Windows: `%ProgramData%\Heimdall\` (переопределяется `HEIMDALL_DATA_DIR` для разработки).
 //!
-//! TODO(шаг 2, безопасность): `ProgramData` по умолчанию разрешает обычным
-//! пользователям создавать подкаталоги. Если злоумышленник создаст
-//! `Heimdall\` заранее, он станет его владельцем и сможет подменить БД/фиды.
-//! Демон должен создавать корень с защищённым DACL
-//! (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)`), а если каталог
-//! уже существует — проверять владельца (`SYSTEM`/`Administrators`) и отказываться
-//! стартовать иначе. Каталог карантина — без доступа для `BU` вовсе.
+//! Корень по умолчанию создаётся с защищённым DACL (только `SYSTEM` и
+//! `Administrators`, наследуется на БД, фиды, карантин и логи). Если каталог уже
+//! есть, проверяется владелец: `ProgramData` разрешает обычным пользователям
+//! создавать подкаталоги, и заранее созданный `Heimdall\` дал бы им контроль над БД.
+//! Пользовательский UI читает всё только через IPC.
+//!
+//! При `HEIMDALL_DATA_DIR` (разработка) защита не применяется.
 
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct DataPaths {
     pub root: PathBuf,
+    /// Корень задан через `HEIMDALL_DATA_DIR`.
+    pub overridden: bool,
     pub config_file: PathBuf,
     pub database: PathBuf,
     pub feeds_dir: PathBuf,
@@ -25,10 +27,11 @@ pub struct DataPaths {
 
 impl DataPaths {
     pub fn resolve() -> Self {
-        let root = std::env::var_os("HEIMDALL_DATA_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(default_root);
+        let custom = std::env::var_os("HEIMDALL_DATA_DIR").map(PathBuf::from);
+        let overridden = custom.is_some();
+        let root = custom.unwrap_or_else(default_root);
         Self {
+            overridden,
             config_file: root.join("daemon.toml"),
             database: root.join("heimdall.db"),
             feeds_dir: root.join("feeds"),
@@ -40,6 +43,13 @@ impl DataPaths {
     }
 
     pub fn ensure(&self) -> std::io::Result<()> {
+        #[cfg(windows)]
+        if !self.overridden {
+            if let Some(parent) = self.root.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            crate::win::security::secure_directory(&self.root, crate::win::security::DATA_DIR_SDDL)?;
+        }
         for dir in [&self.root, &self.feeds_dir, &self.feeds_tmp, &self.quarantine_dir, &self.logs_dir] {
             std::fs::create_dir_all(dir)?;
         }

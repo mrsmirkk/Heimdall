@@ -150,14 +150,20 @@ impl Rule for MinerBehaviorRule {
         let cfg = ctx.config;
         let sustained = b.sustained_cpu_percent >= cfg.miner_cpu_percent
             && b.sustained_for.as_secs() >= cfg.miner_cpu_sustained_secs;
-        let windowless = ctx.process.has_visible_window == Some(false);
+        // Служба в Session 0 не видит окна пользовательского рабочего стола:
+        // `None` — «не проверено», такой сигнал весит меньше подтверждённого.
+        let window_points = match ctx.process.has_visible_window {
+            Some(false) => Some((25, "без видимого окна")),
+            None => Some((15, "наличие окна не проверено")),
+            Some(true) => None,
+        };
 
         let mut points = 0;
         let mut evidence = Vec::new();
-        if sustained && windowless {
-            points += 25;
+        if let (true, Some((base, window_note))) = (sustained, window_points) {
+            points += base;
             evidence.push(format!(
-                "Фоновая нагрузка CPU {:.0}% в течение {} мин без видимого окна",
+                "Фоновая нагрузка CPU {:.0}% в течение {} мин, {window_note}",
                 b.sustained_cpu_percent,
                 b.sustained_for.as_secs() / 60
             ));

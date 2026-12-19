@@ -41,9 +41,10 @@ fn merge_builtin_sources(cfg: &mut DaemonConfig) {
     for builtin in FeedSource::builtin_defaults() {
         match cfg.feeds.sources.iter_mut().find(|s| s.id == builtin.id) {
             Some(existing) if existing.builtin => {
+                // URL, формат и способ авторизации встроенных источников задаёт код;
+                // сам ключ лежит в секретах и здесь не участвует.
                 let enabled = existing.enabled;
-                let auth = existing.auth_header.take();
-                *existing = FeedSource { enabled, auth_header: auth.or(builtin.auth_header.clone()), ..builtin };
+                *existing = FeedSource { enabled, ..builtin };
             }
             Some(_) => {} // пользователь занял id своим источником — не трогаем
             None => cfg.feeds.sources.push(builtin),

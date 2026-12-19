@@ -6,17 +6,24 @@
 //!   Для теста без прав администратора: `HEIMDALL_DATA_DIR=.\devdata heimdalld --console`.
 
 mod alerts;
+mod analysis;
 mod app;
+mod baseline;
 mod config;
 mod feed_updater;
+mod firewall;
 mod intel;
 mod ipc;
+mod monitor;
 mod paths;
+mod secrets;
 #[cfg(feature = "sandbox")]
 mod sandbox;
 #[cfg(windows)]
 mod service;
 mod storage;
+#[cfg(windows)]
+mod win;
 
 use tracing_subscriber::EnvFilter;
 

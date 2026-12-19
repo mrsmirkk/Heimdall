@@ -1,11 +1,13 @@
 //! Отладочный IPC-клиент: `cargo run -p heimdall-daemon --example ipc_ping`
 //! (демон должен быть запущен: `heimdalld --console`).
-//! Проверяет рукопожатие, чтение статуса и то, что привилегированный запрос
-//! от непроверенного клиента отклоняется (deny by default).
+//!
+//! Проверяет рукопожатие, статус, снимки процессов/сети/автозагрузки/фаервола
+//! и разграничение прав: обычному пользователю карантин недоступен, а действие
+//! над чужим процессом (PID 4 — System) отклоняется.
 
 use std::io::{Read, Write};
 
-use heimdall_core::ipc::{self, ClientRequest, DaemonMessage, RequestEnvelope, PROTOCOL_VERSION};
+use heimdall_core::ipc::{self, ClientRequest, DaemonMessage, ProcessAction, RequestEnvelope, ResponseBody, PROTOCOL_VERSION};
 
 fn call(pipe: &mut std::fs::File, id: u64, request: ClientRequest) -> anyhow::Result<DaemonMessage> {
     pipe.write_all(&ipc::encode_frame(&RequestEnvelope { id, request })?)?;
@@ -16,20 +18,71 @@ fn call(pipe: &mut std::fs::File, id: u64, request: ClientRequest) -> anyhow::Re
     Ok(ipc::decode_body(&body)?)
 }
 
+fn ok(msg: DaemonMessage) -> Option<ResponseBody> {
+    match msg {
+        DaemonMessage::Response { result: Ok(body), .. } => Some(body),
+        other => {
+            println!("                 {other:?}");
+            None
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(ipc::PIPE_NAME)?;
     let hello = ClientRequest::Hello { protocol_version: PROTOCOL_VERSION, client_version: "ipc_ping".into() };
     println!("Hello          → {:?}", call(&mut pipe, 1, hello)?);
-    match call(&mut pipe, 2, ClientRequest::GetStatus)? {
-        DaemonMessage::Response { result: Ok(ipc::ResponseBody::Status(s)), .. } => {
-            println!("GetStatus      → v{}, алертов: {}, фидов: {}", s.daemon_version, s.unacknowledged_alerts, s.feeds.len());
-            for f in s.feeds {
-                println!("                 {:<24} записей: {:>6}  ошибка: {:?}", f.source_id, f.item_count, f.last_error);
+
+    if let Some(ResponseBody::Status(s)) = ok(call(&mut pipe, 2, ClientRequest::GetStatus)?) {
+        println!(
+            "GetStatus      → v{}, алертов: {}, изменений автозагрузки: {}, RAM демона: {} МБ, БД: {} КБ",
+            s.daemon_version,
+            s.unacknowledged_alerts,
+            s.baseline_changes,
+            s.resources.memory_bytes / 1024 / 1024,
+            s.resources.disk_bytes / 1024
+        );
+        for f in s.feeds {
+            println!("                 {:<24} записей: {:>6}  ошибка: {:?}", f.source_id, f.item_count, f.last_error);
+        }
+    }
+
+    if let Some(ResponseBody::Processes(mut rows)) = ok(call(&mut pipe, 3, ClientRequest::ListProcesses)?) {
+        let with_path = rows.iter().filter(|r| r.info.exe_path.is_some()).count();
+        let hashed = rows.iter().filter(|r| r.info.sha256.is_some()).count();
+        println!("ListProcesses  → {} процессов, с путём: {with_path}, проанализировано: {hashed}", rows.len());
+        rows.sort_by_key(|r| std::cmp::Reverse(r.risk_score));
+        for r in rows.iter().take(5) {
+            println!(
+                "                 {:>3} баллов  pid {:<6} {:<28} {:?}",
+                r.risk_score, r.info.pid, r.info.name, r.info.signature
+            );
+        }
+        // Прозрачность: за что начислены баллы самому «рискованному» процессу.
+        if let Some(top) = rows.first().filter(|r| r.risk_score > 0)
+            && let Some(ResponseBody::ProcessDetails(d)) =
+                ok(call(&mut pipe, 30, ClientRequest::GetProcessDetails { pid: top.info.pid })?)
+        {
+            for h in &d.assessment.hits {
+                println!("                   +{} {} {:?}", h.points, h.title, h.evidence);
             }
         }
-        other => println!("GetStatus      → {other:?}"),
     }
+    if let Some(ResponseBody::Connections(c)) = ok(call(&mut pipe, 4, ClientRequest::ListConnections)?) {
+        let est = c.iter().filter(|e| e.is_outbound() && e.remote_is_public()).count();
+        println!("ListConnections→ {} сокетов, исходящих на публичные адреса: {est}", c.len());
+    }
+    if let Some(ResponseBody::Baseline(d)) = ok(call(&mut pipe, 5, ClientRequest::GetBaselineDiff)?) {
+        println!("GetBaselineDiff→ {} изменений относительно эталона", d.len());
+    }
+    if let Some(ResponseBody::FirewallRules(r)) = ok(call(&mut pipe, 6, ClientRequest::ListFirewallRules)?) {
+        let active = r.iter().filter(|x| x.active).count();
+        println!("ListFirewall   → {} правил, установлено в WFP: {active}", r.len());
+    }
+
     let quarantine = ClientRequest::QuarantineFile { path: r"C:\Windows\System32\cmd.exe".into(), alert_id: None };
-    println!("QuarantineFile → {:?}", call(&mut pipe, 3, quarantine)?);
+    println!("QuarantineFile → {:?}", call(&mut pipe, 7, quarantine)?);
+    let freeze_system = ClientRequest::ProcessAction { pid: 4, action: ProcessAction::Freeze };
+    println!("Freeze(PID 4)  → {:?}", call(&mut pipe, 8, freeze_system)?);
     Ok(())
 }

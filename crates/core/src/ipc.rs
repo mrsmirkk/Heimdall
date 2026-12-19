@@ -96,8 +96,10 @@ pub enum ClientRequest {
     ProcessAction { pid: u32, action: ProcessAction },
 
     ListConnections,
-    BlockRemote { ip: IpAddr },
-    UnblockRemote { ip: IpAddr },
+    /// Заблокировать адрес или сеть (`prefix` = `None` — один адрес).
+    BlockRemote { ip: IpAddr, prefix: Option<u8> },
+    UnblockRemote { ip: IpAddr, prefix: Option<u8> },
+    ListFirewallRules,
     /// Добавить исполняемый файл в список доверенных (кнопка «Разрешить»).
     AllowExecutable { path: PathBuf, sha256: Sha256 },
 
@@ -127,6 +129,8 @@ pub enum ClientRequest {
     VtSubmitFile { path: PathBuf, user_confirmed: bool },
     /// Ключ передаётся один раз; демон шифрует его DPAPI и никогда не отдаёт обратно.
     VtSetApiKey { api_key: SecretString },
+    /// Ключ доступа к фиду (abuse.ch Auth-Key). Хранится зашифрованным DPAPI.
+    SetFeedAuthKey { source_id: String, key: SecretString },
 
     GetConfig,
     SetConfig(Box<DaemonConfig>),
@@ -144,6 +148,7 @@ impl ClientRequest {
             | ListProcesses
             | GetProcessDetails { .. }
             | ListConnections
+            | ListFirewallRules
             | ListAlerts { .. }
             | ListQuarantine
             | GetBaselineDiff
@@ -167,6 +172,7 @@ impl ClientRequest {
             | AcceptBaseline
             | ImportOfflineBundle { .. }
             | VtSetApiKey { .. }
+            | SetFeedAuthKey { .. }
             | SetConfig(_) => Privilege::Admin,
         }
     }
@@ -227,6 +233,23 @@ pub struct ProcessDetails {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FirewallRuleOrigin {
+    User,
+    /// Автоблок по фиду.
+    Feed { source_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallRuleInfo {
+    pub remote: IpAddr,
+    pub prefix: u8,
+    pub origin: FirewallRuleOrigin,
+    /// Правило реально установлено в WFP (а не только сохранено в БД).
+    pub active: bool,
+    pub created_at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VtVerdict {
     pub sha256: Sha256,
     pub malicious: u32,
@@ -256,6 +279,7 @@ pub enum ResponseBody {
     /// Хеш поставлен в очередь VT (сети нет).
     VtQueued,
     Config(Box<DaemonConfig>),
+    FirewallRules(Vec<FirewallRuleInfo>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

@@ -52,8 +52,16 @@ pub enum FeedFormat {
     PlainLines,
     /// hosts-файл: `0.0.0.0 example.com`.
     HostsFile,
-    /// CSV: значение из колонки `column` (с нуля); `strip_port` для `ip:port`.
-    Csv { column: usize, strip_port: bool },
+    /// CSV: значение из колонки `column` (с нуля).
+    Csv {
+        column: usize,
+        #[serde(default)]
+        transform: ValueTransform,
+        /// Брать только строки, где колонка `filter.column` равна `filter.equals`
+        /// (ThreatFox смешивает IP, домены, URL и хеши в одном CSV).
+        #[serde(default)]
+        filter: Option<CsvFilter>,
+    },
     /// Zip-архив, каждый текстовый файл внутри разбирается форматом `inner`.
     Zip { inner: Box<FeedFormat> },
     /// Zip-архив репозитория с `.yar`/`.yara` файлами.
@@ -61,6 +69,39 @@ pub enum FeedFormat {
         /// Подкаталог внутри архива, откуда брать правила (например, `yara/rules`).
         subdir: Option<String>,
     },
+}
+
+/// Преобразование значения колонки перед валидацией.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ValueTransform {
+    #[default]
+    None,
+    /// `1.2.3.4:443` → `1.2.3.4`, `[2001:db8::1]:443` → `2001:db8::1`.
+    StripPort,
+    /// `http://evil.example/x.exe` → `evil.example`.
+    UrlHost,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CsvFilter {
+    pub column: usize,
+    pub equals: String,
+}
+
+/// Как источник получает ключ доступа. Сам ключ хранится в секретах демона
+/// (DPAPI) под именем `feed-auth:<id>` и никогда не пишется в конфиг и логи.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum FeedAuth {
+    /// HTTP-заголовок с ключом.
+    Header { name: String },
+    /// Ключ подставляется в URL вместо `{auth_key}` (так устроены выгрузки abuse.ch с 10.2026).
+    UrlPlaceholder,
+}
+
+impl FeedAuth {
+    pub const PLACEHOLDER: &'static str = "{auth_key}";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,9 +136,9 @@ pub struct FeedSource {
     pub enabled: bool,
     /// Встроенный источник: можно отключить, но не удалить.
     pub builtin: bool,
-    /// Имя HTTP-заголовка авторизации (например, `Auth-Key` для abuse.ch).
-    /// Значение хранится в секретах демона под ключом `feed-auth:<id>`.
-    pub auth_header: Option<String>,
+    /// Способ передачи ключа доступа; `None` — публичный источник.
+    #[serde(default)]
+    pub auth: Option<FeedAuth>,
     /// Лимит размера ответа — защита от подмены фида гигантским файлом.
     pub max_bytes: u64,
 }
@@ -127,7 +168,7 @@ impl FeedSource {
             update_mode,
             enabled,
             builtin: true,
-            auth_header: None,
+            auth: None,
             max_bytes: max_mib * MIB,
         }
     }
@@ -136,9 +177,11 @@ impl FeedSource {
     ///
     /// Проверено 19.12.2026:
     /// * abuse.ch с 21.10.2026 отдаёт `410 Gone` на старые URL выгрузок MalwareBazaar,
-    ///   URLhaus и ThreatFox: нужен бесплатный Auth-Key (auth.abuse.ch) и новые URL
-    ///   выгрузок. Эти источники выключены и помечены `auth_header = "Auth-Key"`;
-    ///   URL нужно заменить на новые после получения ключа (шаг 2, вместе с DPAPI-секретами).
+    ///   URLhaus и ThreatFox. Новые выгрузки — `https://<сервис>-api.abuse.ch/v2/files/exports/<Auth-Key>/<файл>`,
+    ///   ключ в пути URL. Имена `recent.csv` (MalwareBazaar, URLhaus) и `full.csv.zip` (ThreatFox)
+    ///   взяты из примеров на страницах abuse.ch; номера колонок CSV не опубликованы без входа —
+    ///   при ошибке валидатор отклонит фид целиком, а не загрузит мусор.
+    ///   Источники выключены, пока не задан ключ (`SetFeedAuthKey`).
     /// * Feodo Tracker и Emerging Threats отвечают без ключа.
     /// * CoinBlockerLists (GitLab Pages) теперь требует авторизацию — выключен,
     ///   источник списка пулов выбираем на шаге 2.
@@ -147,18 +190,19 @@ impl FeedSource {
         use FeedSchedule::*;
         let lines = || PlainLines;
         let abuse_ch = |mut s: FeedSource| {
-            s.auth_header = Some("Auth-Key".into());
+            s.auth = Some(FeedAuth::UrlPlaceholder);
             s.enabled = false;
             s
         };
+        let csv = |column, transform| Csv { column, transform, filter: None };
         vec![
             // ── SHA-256 ──
             abuse_ch(Self::builtin(
                 "malwarebazaar-recent",
                 "MalwareBazaar — SHA-256 за 48 ч",
-                "https://bazaar.abuse.ch/export/txt/sha256/recent/",
+                "https://mb-api.abuse.ch/v2/files/exports/{auth_key}/recent.csv",
                 FeedKind::Hashes { algo: HashAlgo::Sha256 },
-                lines(),
+                csv(1, ValueTransform::None),
                 Light,
                 UpdateMode::Merge { retention_days: 365 },
                 true,
@@ -167,9 +211,10 @@ impl FeedSource {
             abuse_ch(Self::builtin(
                 "malwarebazaar-full",
                 "MalwareBazaar — полный дамп SHA-256",
-                "https://bazaar.abuse.ch/export/txt/sha256/full/",
+                // Имя файла полного дампа не подтверждено — уточнить после входа на bazaar.abuse.ch/export/.
+                "https://mb-api.abuse.ch/v2/files/exports/{auth_key}/full.csv.zip",
                 FeedKind::Hashes { algo: HashAlgo::Sha256 },
-                Zip { inner: Box::new(lines()) },
+                Zip { inner: Box::new(csv(1, ValueTransform::None)) },
                 Heavy,
                 UpdateMode::Replace,
                 false, // ~100+ МБ: включается вручную или через офлайн-импорт
@@ -236,9 +281,9 @@ impl FeedSource {
             abuse_ch(Self::builtin(
                 "urlhaus-hosts",
                 "URLhaus — домены раздачи малвари",
-                "https://urlhaus.abuse.ch/downloads/hostfile/",
+                "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/recent.csv",
                 FeedKind::NetIndicators { category: IndicatorCategory::MalwareDistribution },
-                HostsFile,
+                csv(2, ValueTransform::UrlHost),
                 Light,
                 UpdateMode::Replace,
                 true,
@@ -246,10 +291,16 @@ impl FeedSource {
             )),
             abuse_ch(Self::builtin(
                 "threatfox-ip-port",
-                "ThreatFox — IP:порт (последние)",
-                "https://threatfox.abuse.ch/export/csv/ip-port/recent/",
+                "ThreatFox — IP:порт",
+                "https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/full.csv.zip",
                 FeedKind::NetIndicators { category: IndicatorCategory::C2 },
-                Csv { column: 2, strip_port: true },
+                Zip {
+                    inner: Box::new(Csv {
+                        column: 2,
+                        transform: ValueTransform::StripPort,
+                        filter: Some(CsvFilter { column: 3, equals: "ip:port".into() }),
+                    }),
+                },
                 Light,
                 UpdateMode::Merge { retention_days: 30 },
                 true,
@@ -398,24 +449,44 @@ impl Default for IpcConfig {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct FirewallConfig {
+    pub enabled: bool,
+    /// Категории индикаторов, IP/CIDR которых блокируются автоматически.
+    /// По умолчанию — только C2: у общих блоклистов выше риск ложных срабатываний.
+    pub auto_block: Vec<IndicatorCategory>,
+}
+
+impl Default for FirewallConfig {
+    fn default() -> Self {
+        Self { enabled: true, auto_block: vec![IndicatorCategory::C2] }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DaemonConfig {
     pub process_poll_interval_ms: u64,
+    /// Как часто снимать состояние автозагрузки для Baseline.
+    pub autorun_poll_interval_secs: u64,
     pub feeds: FeedsConfig,
     pub scoring: ScoringConfig,
     pub alerts: AlertConfig,
     pub virustotal: VirusTotalConfig,
     pub ipc: IpcConfig,
+    pub firewall: FirewallConfig,
 }
 
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             process_poll_interval_ms: 2_000,
+            autorun_poll_interval_secs: 30,
             feeds: FeedsConfig::default(),
             scoring: ScoringConfig::default(),
             alerts: AlertConfig::default(),
             virustotal: VirusTotalConfig::default(),
             ipc: IpcConfig::default(),
+            firewall: FirewallConfig::default(),
         }
     }
 }
