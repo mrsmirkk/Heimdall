@@ -163,6 +163,7 @@ impl Storage {
             }
             if reset_reported {
                 tx.execute("DELETE FROM baseline_reported", [])?;
+                tx.execute("DELETE FROM baseline_dismissed", [])?;
             }
             // Храним последние 10 снимков.
             tx.execute(
@@ -186,6 +187,32 @@ impl Storage {
         .await
     }
 
+    /// Изменения, скрытые кнопкой «Очистить историю».
+    pub async fn baseline_dismissed(&self) -> anyhow::Result<std::collections::HashSet<String>> {
+        self.call(|c| {
+            let mut stmt = c.prepare("SELECT fingerprint FROM baseline_dismissed")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn add_baseline_dismissed(&self, fingerprints: Vec<String>) -> anyhow::Result<u64> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let mut n = 0;
+            {
+                let mut stmt = tx.prepare("INSERT OR IGNORE INTO baseline_dismissed (fingerprint) VALUES (?1)")?;
+                for fp in &fingerprints {
+                    n += stmt.execute(params![fp])? as u64;
+                }
+            }
+            tx.commit()?;
+            Ok(n)
+        })
+        .await
+    }
+
     /// Запоминает текущий набор изменений (исчезнувшие отпечатки удаляются).
     pub async fn set_baseline_reported(&self, items: Vec<(String, Timestamp)>) -> anyhow::Result<()> {
         self.call(move |c| {
@@ -197,6 +224,8 @@ impl Storage {
                     stmt.execute(params![fp, at.0])?;
                 }
             }
+            // Скрытое помнится, пока помнится само изменение.
+            tx.execute("DELETE FROM baseline_dismissed WHERE fingerprint NOT IN (SELECT fingerprint FROM baseline_reported)", [])?;
             tx.commit()?;
             Ok(())
         })
@@ -303,6 +332,7 @@ mod tests {
             image_path: Some("c:\\x.exe".into()),
             sha256: Some(Sha256([7; 32])),
             signature: SignatureStatus::Unsigned,
+            disabled: false,
         };
         s.set_baseline_reported(vec![("fp".into(), Timestamp(5))]).await.unwrap();
         s.save_baseline(vec![e.clone()], vec![], None, false).await.unwrap();
@@ -314,6 +344,18 @@ mod tests {
         assert!(s.baseline_reported().await.unwrap().is_empty());
         s.save_baseline(vec![], vec![], Some("второй".into()), true).await.unwrap();
         assert!(s.active_baseline().await.unwrap().unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dismissed_follow_reported() {
+        let s = Storage::open_in_memory().unwrap();
+        s.set_baseline_reported(vec![("a".into(), Timestamp(1)), ("b".into(), Timestamp(1))]).await.unwrap();
+        assert_eq!(s.add_baseline_dismissed(vec!["a".into(), "b".into()]).await.unwrap(), 2);
+        // Отпечаток «b» забыт — забыто и его скрытие.
+        s.set_baseline_reported(vec![("a".into(), Timestamp(1))]).await.unwrap();
+        assert_eq!(s.baseline_dismissed().await.unwrap(), ["a".to_string()].into_iter().collect());
+        s.save_baseline(vec![], vec![], None, true).await.unwrap();
+        assert!(s.baseline_dismissed().await.unwrap().is_empty());
     }
 
     #[tokio::test]

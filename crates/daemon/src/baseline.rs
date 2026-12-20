@@ -10,7 +10,7 @@
 //!   команда и удаление записи Heimdall по-прежнему тревога: так выглядит попытка
 //!   отключить защиту.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use heimdall_core::config::DaemonConfig;
 use heimdall_core::ipc::DaemonEvent;
 use heimdall_core::platform::AutorunSource;
 use heimdall_core::scoring::{normalize_path, AutorunWrite};
-use heimdall_core::{AutorunClass, AutorunEntry, AutorunLocation, AutorunSnapshot, BaselineDiff, SignatureStatus, Timestamp};
+use heimdall_core::{AutorunClass, AutorunEntry, AutorunItem, AutorunLocation, AutorunSnapshot, BaselineDiff, SignatureStatus, Timestamp};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::analysis::FileAnalyzer;
@@ -29,6 +29,11 @@ use crate::storage::Storage;
 
 pub enum BaselineCommand {
     Accept(oneshot::Sender<anyhow::Result<()>>),
+    /// Скрыть показанные изменения; ответ — сколько скрыто.
+    ClearHistory(oneshot::Sender<anyhow::Result<u64>>),
+    /// Запись изменена через редактор: удалённая молча уходит из эталона
+    /// (это решение пользователя, а не «исчезновение»), затем — новый снимок.
+    Edited { key: (AutorunLocation, String), deleted: bool, reply: oneshot::Sender<()> },
 }
 
 pub struct BaselineService {
@@ -37,9 +42,13 @@ pub struct BaselineService {
     storage: Storage,
     config: Arc<ArcSwap<DaemonConfig>>,
     view: Arc<ArcSwap<Vec<BaselineDiff>>>,
+    /// Все записи для редактора.
+    items: Arc<ArcSwap<Vec<AutorunItem>>>,
     autorun_writes: AutorunWrites,
     events: broadcast::Sender<DaemonEvent>,
     last: Option<AutorunSnapshot>,
+    /// Отпечатки изменений, скрытых кнопкой «Очистить историю».
+    dismissed: HashSet<String>,
     /// Нормализованные пути собственных исполняемых файлов: служба и интерфейс рядом с ней.
     own_images: Vec<String>,
 }
@@ -60,6 +69,44 @@ fn location_label(l: &AutorunLocation) -> String {
         AutorunLocation::ScheduledTask => "Планировщик заданий".into(),
         AutorunLocation::Service => "Службы".into(),
     }
+}
+
+/// Файл программы удалён. Проверяются только абсолютные пути на подключённом
+/// диске: программа на отключённой флешке не «удалена», а `ComHandler` и голые
+/// имена не пути.
+fn file_missing(path: &str) -> bool {
+    // Userinit и похожие значения — список через запятую.
+    let path = path.trim_end_matches([',', ' ']);
+    let b = path.as_bytes();
+    if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return false;
+    }
+    if !std::path::Path::new(&path[..3]).exists() {
+        return false;
+    }
+    matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Отпечаток «программы нет» — отдельное пространство (`!`) в `baseline_reported`.
+fn missing_fingerprint(e: &AutorunEntry) -> String {
+    format!("!{:?}|{}|{}", e.location, e.name.to_lowercase(), e.command)
+}
+
+fn missing_alert(e: &AutorunEntry, fp: &str, now: Timestamp) -> SecurityAlert {
+    let mut a = SecurityAlert::new(
+        Severity::Info,
+        AlertKind::AutorunChanged,
+        format!("Программы из автозагрузки больше нет: {}", e.name),
+        DedupKey::Custom(format!("autorun-missing:{fp}")),
+        now,
+    );
+    a.details = format!(
+        "Файл не найден: {}\nГде: {}\nЗапись осталась после удаления программы. Её можно убрать в разделе «Автозагрузка».",
+        e.image_path.as_deref().unwrap_or("?"),
+        location_label(&e.location)
+    );
+    a.actions = vec![AlertAction::OpenDetails];
+    a
 }
 
 /// Сколько помнить уже сообщённое изменение, которого сейчас нет в разнице.
@@ -125,7 +172,25 @@ impl BaselineService {
         autorun_writes: AutorunWrites,
         events: broadcast::Sender<DaemonEvent>,
     ) -> Self {
-        Self { source: Some(source), analyzer, storage, config, view, autorun_writes, events, last: None, own_images: own_images() }
+        Self {
+            source: Some(source),
+            analyzer,
+            storage,
+            config,
+            view,
+            items: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            autorun_writes,
+            events,
+            last: None,
+            dismissed: HashSet::new(),
+            own_images: own_images(),
+        }
+    }
+
+    /// Куда публиковать записи для редактора.
+    pub fn with_items(mut self, items: Arc<ArcSwap<Vec<AutorunItem>>>) -> Self {
+        self.items = items;
+        self
     }
 
     /// Снимок + хеши и подписи образов (в blocking-пуле, по одному файлу под мьютексом).
@@ -158,6 +223,7 @@ impl BaselineService {
         mut shutdown: watch::Receiver<bool>,
     ) {
         let mut reported = self.storage.baseline_reported().await.unwrap_or_default();
+        self.dismissed = self.storage.baseline_dismissed().await.unwrap_or_default();
         let secs = self.config.load().autorun_poll_interval_secs.max(10);
         let mut tick = tokio::time::interval(Duration::from_secs(secs));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -172,14 +238,53 @@ impl BaselineService {
                     BaselineCommand::Accept(reply) => {
                         let res = self.accept().await;
                         if res.is_ok() {
-                            reported.clear();
+                            // «Программы нет» — не изменение эталона: о ней не напоминаем снова.
+                            reported.retain(|fp, _| fp.starts_with('!'));
+                            self.dismissed.clear();
+                            let keep = reported.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                            if let Err(e) = self.storage.set_baseline_reported(keep).await {
+                                tracing::warn!(error = %e, "не удалось сохранить отпечатки автозагрузки");
+                            }
                         }
                         let _ = reply.send(res);
+                    }
+                    BaselineCommand::ClearHistory(reply) => {
+                        let _ = reply.send(self.clear_history().await);
+                    }
+                    BaselineCommand::Edited { key, deleted, reply } => {
+                        if deleted && let Err(e) = self.forget(&key).await {
+                            tracing::warn!(error = %e, "не удалось убрать запись из эталона");
+                        }
+                        if let Err(e) = self.poll(&mut reported, &alerts).await {
+                            tracing::warn!(error = %e, "снимок автозагрузки не удался");
+                        }
+                        let _ = reply.send(());
                     }
                 },
                 _ = shutdown.changed() => break,
             }
         }
+    }
+
+    async fn clear_history(&mut self) -> anyhow::Result<u64> {
+        let fps: Vec<String> = self.view.load().iter().map(fingerprint).collect();
+        let n = fps.len() as u64;
+        self.storage.add_baseline_dismissed(fps.clone()).await?;
+        self.dismissed.extend(fps);
+        self.view.store(Arc::new(Vec::new()));
+        Ok(n)
+    }
+
+    /// Убирает запись из эталона, не трогая остальное.
+    async fn forget(&mut self, key: &(AutorunLocation, String)) -> anyhow::Result<()> {
+        let Some(stored) = self.storage.active_baseline().await? else { return Ok(()) };
+        let mut entries = stored.entries;
+        let before = entries.len();
+        entries.retain(|e| &e.key() != key);
+        if entries.len() != before {
+            self.storage.save_baseline(entries, stored.unavailable, Some("удалено через редактор".into()), false).await?;
+        }
+        Ok(())
     }
 
     async fn accept(&mut self) -> anyhow::Result<()> {
@@ -194,6 +299,36 @@ impl BaselineService {
         Ok(())
     }
 
+    /// Записи для редактора и «программы больше нет» (сообщаем один раз,
+    /// только о том, что редактор может убрать).
+    async fn publish_items(
+        &mut self,
+        current: &AutorunSnapshot,
+        reported: &HashMap<String, Timestamp>,
+        next: &mut HashMap<String, Timestamp>,
+        alerts: &mpsc::Sender<SecurityAlert>,
+        now: Timestamp,
+    ) {
+        let mut items = Vec::with_capacity(current.entries.len());
+        for e in &current.entries {
+            let missing = e.image_path.as_deref().is_some_and(file_missing);
+            if missing && e.caps().delete {
+                let fp = missing_fingerprint(e);
+                let at = match reported.get(&fp) {
+                    Some(at) => *at,
+                    None => {
+                        let _ = alerts.send(missing_alert(e, &fp, now)).await;
+                        now
+                    }
+                };
+                next.insert(fp, at);
+            }
+            let owner_sid = self.source.as_ref().and_then(|s| s.owner_sid(e));
+            items.push(AutorunItem { entry: e.clone(), missing, owner_sid });
+        }
+        self.items.store(Arc::new(items));
+    }
+
     async fn poll(&mut self, reported: &mut HashMap<String, Timestamp>, alerts: &mpsc::Sender<SecurityAlert>) -> anyhow::Result<()> {
         let current = self.collect().await?;
         let now = Timestamp::now();
@@ -202,6 +337,10 @@ impl BaselineService {
             self.storage
                 .save_baseline(current.entries.clone(), current.unavailable.clone(), Some("первоначальный снимок".into()), true)
                 .await?;
+            let mut next = HashMap::new();
+            self.publish_items(&current, reported, &mut next, alerts, now).await;
+            self.storage.set_baseline_reported(next.iter().map(|(k, v)| (k.clone(), *v)).collect()).await?;
+            *reported = next;
             self.last = Some(current);
             return Ok(());
         };
@@ -256,9 +395,12 @@ impl BaselineService {
                     now
                 }
             };
+            if !self.dismissed.contains(&fp) {
+                view.push(with_time(d, at));
+            }
             next.insert(fp, at);
-            view.push(with_time(d, at));
         }
+        self.publish_items(&current, reported, &mut next, alerts, now).await;
         // Запись может на время выпасть из разницы (Windows сама переключает тип
         // запуска служб вроде BITS) — чтобы не сообщать о ней снова, помним
         // отпечаток ещё REPORTED_RETENTION после первого сообщения.
@@ -270,6 +412,7 @@ impl BaselineService {
         if next != *reported {
             self.storage.set_baseline_reported(next.iter().map(|(k, v)| (k.clone(), *v)).collect()).await?;
             *reported = next;
+            self.dismissed.retain(|fp| reported.contains_key(fp));
         }
         self.view.store(Arc::new(view));
         self.last = Some(current);
@@ -353,6 +496,7 @@ mod tests {
             image_path: None,
             sha256: None,
             signature: SignatureStatus::Unknown,
+            disabled: false,
         }
     }
 
@@ -387,6 +531,60 @@ mod tests {
         let mut reported = HashMap::new();
         svc.poll(&mut reported, &tx).await.unwrap();
         assert!(rx.try_recv().is_err(), "после принятия изменений нет");
+    }
+
+    #[tokio::test]
+    async fn cleared_history_stays_hidden_until_new_change() {
+        let storage = Storage::open_in_memory().unwrap();
+        let (mut svc, view) = service(
+            Script(vec![
+                snap(vec![e("a", "a.exe")], vec![]),
+                snap(vec![e("a", "a.exe"), e("b", "b.exe")], vec![]),
+                snap(vec![e("a", "a.exe"), e("b", "b.exe")], vec![]),
+                snap(vec![e("a", "a.exe"), e("b", "b.exe"), e("c", "c.exe")], vec![]),
+            ]),
+            &storage,
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut reported = HashMap::new();
+        svc.poll(&mut reported, &tx).await.unwrap();
+        svc.poll(&mut reported, &tx).await.unwrap();
+        assert_eq!(view.load().len(), 1);
+        assert_eq!(svc.clear_history().await.unwrap(), 1);
+        assert!(view.load().is_empty());
+        svc.poll(&mut reported, &tx).await.unwrap();
+        assert!(view.load().is_empty(), "скрытое не возвращается");
+        svc.poll(&mut reported, &tx).await.unwrap();
+        let v = view.load();
+        assert_eq!(v.len(), 1, "новое изменение видно");
+        assert!(matches!(&v[0], BaselineDiff::Added { entry, .. } if entry.name == "c"));
+        // Эталон очистка не трогает.
+        assert_eq!(storage.active_baseline().await.unwrap().unwrap().entries.len(), 1);
+        while rx.try_recv().is_ok() {}
+    }
+
+    #[tokio::test]
+    async fn missing_program_is_reported_once_and_listed() {
+        let storage = Storage::open_in_memory().unwrap();
+        let gone = AutorunEntry {
+            location: AutorunLocation::Registry { key: r"HKU\S-1-5-21-1\Software\Microsoft\Windows\CurrentVersion\Run".into() },
+            image_path: Some(r"C:\Heimdall-test-absent\gone.exe".into()),
+            ..e("Gone", r"C:\Heimdall-test-absent\gone.exe")
+        };
+        let items = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        let (svc, _view) = service(Script(vec![snap(vec![gone.clone()], vec![])]), &storage);
+        let mut svc = svc.with_items(Arc::clone(&items));
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut reported = HashMap::new();
+        svc.poll(&mut reported, &tx).await.unwrap();
+        let a = rx.try_recv().unwrap();
+        assert!(a.title.contains("Gone"), "{}", a.title);
+        assert_eq!(a.severity, Severity::Info);
+        svc.poll(&mut reported, &tx).await.unwrap();
+        assert!(rx.try_recv().is_err(), "один раз");
+        let listed = items.load();
+        assert!(listed[0].missing);
+        assert_eq!(listed[0].owner_sid.as_deref(), Some("S-1-5-21-1"));
     }
 
     #[tokio::test]

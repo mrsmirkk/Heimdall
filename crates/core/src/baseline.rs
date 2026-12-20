@@ -65,6 +65,37 @@ pub struct AutorunEntry {
     pub image_path: Option<String>,
     pub sha256: Option<Sha256>,
     pub signature: SignatureStatus,
+    /// Запись выключена, но не удалена: для `Run` и папок автозагрузки — отметка
+    /// `StartupApproved`, как в Диспетчере задач; для задач — `<Enabled>false`.
+    /// На сравнение с эталоном не влияет.
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+/// Действие редактора автозагрузки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutorunAction {
+    Enable,
+    Disable,
+    Delete,
+}
+
+/// Что редактор может сделать с записью.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutorunCaps {
+    pub toggle: bool,
+    pub delete: bool,
+}
+
+/// Строка редактора автозагрузки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutorunItem {
+    pub entry: AutorunEntry,
+    /// Файла программы больше нет: запись осталась после удаления программы.
+    pub missing: bool,
+    /// SID пользователя, которому принадлежит запись; `None` — запись всей системы
+    /// (менять её можно только с правами администратора).
+    pub owner_sid: Option<String>,
 }
 
 /// Разделитель, которым к команде службы общего svchost дописывается её ServiceDll.
@@ -74,6 +105,37 @@ impl AutorunEntry {
     /// Уникальный ключ записи внутри снимка.
     pub fn key(&self) -> (AutorunLocation, String) {
         (self.location.clone(), self.name.to_lowercase())
+    }
+
+    /// Что можно делать с записью. Системные точки (Winlogon, IFEO, AppInit, службы)
+    /// только показываются: их правка ломает вход в систему или драйверы.
+    pub fn caps(&self) -> AutorunCaps {
+        match &self.location {
+            AutorunLocation::Registry { key } => {
+                let k = key.to_ascii_lowercase();
+                if k.ends_with(r"\explorer\run") || k.ends_with(r"\runonce") {
+                    // Политика и одноразовый запуск: выключать нечем, удалить можно.
+                    AutorunCaps { toggle: false, delete: true }
+                } else if k.ends_with(r"\currentversion\run") {
+                    AutorunCaps { toggle: true, delete: true }
+                } else {
+                    AutorunCaps::default()
+                }
+            }
+            AutorunLocation::StartupFolder { .. } => AutorunCaps { toggle: true, delete: true },
+            // Задачи Microsoft можно выключить, но не удалить.
+            AutorunLocation::ScheduledTask => {
+                AutorunCaps { toggle: true, delete: !self.name.to_ascii_lowercase().starts_with(r"\microsoft\") }
+            }
+            AutorunLocation::Service => AutorunCaps::default(),
+        }
+    }
+
+    /// SID из пути `HKU\<SID>\...` для записей пользовательского реестра.
+    pub fn registry_owner_sid(&self) -> Option<&str> {
+        let AutorunLocation::Registry { key } = &self.location else { return None };
+        let rest = key.strip_prefix(r"HKU\")?;
+        rest.split('\\').next().filter(|s| s.starts_with("S-1-"))
     }
 
     /// Команда без суффикса ServiceDll.
@@ -148,7 +210,26 @@ mod tests {
             image_path: None,
             sha256: None,
             signature: SignatureStatus::Unknown,
+            disabled: false,
         }
+    }
+
+    #[test]
+    fn editor_capabilities() {
+        let at = |key: &str, name: &str| AutorunEntry { location: AutorunLocation::Registry { key: key.into() }, ..entry(name, "x.exe") };
+        let user_run = at(r"HKU\S-1-5-21-1-2-3-1001\Software\Microsoft\Windows\CurrentVersion\Run", "App");
+        assert_eq!(user_run.caps(), AutorunCaps { toggle: true, delete: true });
+        assert_eq!(user_run.registry_owner_sid(), Some("S-1-5-21-1-2-3-1001"));
+        let wow = at(r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", "App");
+        assert_eq!((wow.caps().toggle, wow.registry_owner_sid()), (true, None));
+        let once = at(r"HKLM\Software\Microsoft\Windows\CurrentVersion\RunOnce", "Setup");
+        assert_eq!(once.caps(), AutorunCaps { toggle: false, delete: true });
+        let winlogon = at(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", "Userinit");
+        assert_eq!(winlogon.caps(), AutorunCaps::default());
+        let ms_task = AutorunEntry { location: AutorunLocation::ScheduledTask, ..entry(r"\Microsoft\Windows\Defrag\ScheduledDefrag", "x") };
+        assert_eq!(ms_task.caps(), AutorunCaps { toggle: true, delete: false });
+        let svc = AutorunEntry { location: AutorunLocation::Service, ..entry("nsi", "x") };
+        assert_eq!(svc.caps(), AutorunCaps::default());
     }
 
     #[test]

@@ -389,6 +389,24 @@ pub async fn dispatch(
             Ok(ResponseBody::Ack)
         }
 
+        ClientRequest::ListAutorun => Ok(ResponseBody::Autorun((**state.autorun.load()).clone())),
+        ClientRequest::EditAutorun { location, name, action } => edit_autorun(state, client, location, name, action).await,
+        ClientRequest::ClearAutorunHistory => {
+            let (reply, rx) = oneshot::channel();
+            send(&state.baseline_cmd, crate::baseline::BaselineCommand::ClearHistory(reply)).await?;
+            let hidden = rx.await.map_err(|_| IpcError::Internal("Baseline остановлен".into()))?.map_err(internal)?;
+            let account = client.account.clone().unwrap_or_else(|| "неизвестная учётная запись".into());
+            tracing::warn!(hidden, %account, "история автозагрузки очищена");
+            let _ = state
+                .alerts
+                .send(audit_alert(
+                    "История автозагрузки очищена",
+                    format!("Скрыто изменений: {hidden}. Эталон не изменился. Учётная запись: {account}."),
+                ))
+                .await;
+            Ok(ResponseBody::Ack)
+        }
+
         // ── Базы и секреты ──
         ClientRequest::UpdateFeedsNow => {
             // Повторное нажатие, пока обновление в очереди, — не ошибка.
@@ -513,6 +531,85 @@ mod platform {
     pub fn act(_: u32, _: ProcessAction) -> std::io::Result<()> {
         Err(std::io::Error::other("не реализовано для этой платформы"))
     }
+}
+
+/// Редактор автозагрузки. Запись берётся из последнего снимка службы; свою
+/// запись пользователь меняет сам, общую для системы — администратор. Реестр и
+/// файлы правятся под имперсонацией клиента (служба не добавляет ему прав),
+/// задачи — `schtasks.exe` от имени службы после проверки прав администратора.
+async fn edit_autorun(
+    state: &DaemonState,
+    client: &ClientIdentity,
+    location: heimdall_core::AutorunLocation,
+    name: String,
+    action: heimdall_core::AutorunAction,
+) -> Result<ResponseBody, IpcError> {
+    use heimdall_core::{AutorunAction, AutorunLocation};
+
+    let key = (location, name.to_lowercase());
+    let item = state.autorun.load().iter().find(|i| i.entry.key() == key).cloned().ok_or(IpcError::NotFound)?;
+    let caps = item.entry.caps();
+    if !(if action == AutorunAction::Delete { caps.delete } else { caps.toggle }) {
+        return Err(IpcError::BadRequest("эту запись нельзя менять из Heimdall".into()));
+    }
+    let own = item.owner_sid.is_some() && item.owner_sid == client.sid;
+    if !own && client.privilege < Privilege::Admin {
+        return Err(IpcError::PermissionDenied { required: Privilege::Admin });
+    }
+
+    #[cfg(windows)]
+    {
+        let entry = item.entry.clone();
+        let res = if entry.location == AutorunLocation::ScheduledTask {
+            tokio::task::spawn_blocking(move || crate::win::autorun::apply(&entry, action)).await
+        } else {
+            let token = client.token.clone().ok_or_else(|| IpcError::AccessDenied("клиент не опознан".into()))?;
+            tokio::task::spawn_blocking(move || token.run_as(|| crate::win::autorun::apply(&entry, action)).and_then(|r| r)).await
+        };
+        match res.map_err(|e| IpcError::Internal(e.to_string()))? {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(IpcError::AccessDenied("учётной записи не хватает прав на эту запись".into()));
+            }
+            Err(e) => return Err(IpcError::Internal(format!("не удалось изменить автозагрузку: {e}"))),
+        }
+    }
+    #[cfg(not(windows))]
+    return Err(IpcError::NotImplemented);
+
+    #[cfg_attr(not(windows), allow(unreachable_code))]
+    {
+        let (reply, rx) = oneshot::channel();
+        let deleted = action == AutorunAction::Delete;
+        send(&state.baseline_cmd, crate::baseline::BaselineCommand::Edited { key, deleted, reply }).await?;
+        let _ = rx.await;
+
+        let account = client.account.clone().unwrap_or_else(|| "неизвестная учётная запись".into());
+        let what = match action {
+            AutorunAction::Enable => "включена",
+            AutorunAction::Disable => "выключена",
+            AutorunAction::Delete => "удалена",
+        };
+        tracing::info!(name = %item.entry.name, ?action, %account, "запись автозагрузки изменена");
+        let _ = state
+            .alerts
+            .send(audit_alert(
+                format!("Запись автозагрузки {what}: {}", item.entry.name),
+                format!("Команда: {}\nИзменено в Heimdall. Учётная запись: {account}.", item.entry.command),
+            ))
+            .await;
+        Ok(ResponseBody::Ack)
+    }
+}
+
+/// Запись о действии пользователя: сведения, уже прочитана.
+fn audit_alert(title: impl Into<String>, details: String) -> heimdall_core::alert::SecurityAlert {
+    use heimdall_core::alert::{AlertKind, DedupKey, SecurityAlert, Severity};
+    let now = heimdall_core::Timestamp::now();
+    let mut a = SecurityAlert::new(Severity::Info, AlertKind::AutorunChanged, title, DedupKey::Custom(format!("audit:{}", uuid::Uuid::new_v4())), now);
+    a.details = details;
+    a.acknowledged = true;
+    a
 }
 
 /// Запись «Журнал событий очищен»: сведения, уже прочитана — внимания не требует,

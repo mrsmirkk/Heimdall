@@ -14,7 +14,7 @@
 
 pub mod payload;
 mod view;
-mod win;
+pub(crate) mod win;
 mod worker;
 
 use std::path::PathBuf;

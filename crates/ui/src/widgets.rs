@@ -400,6 +400,52 @@ pub fn segment(c: &ThemeColors, id: impl Into<ElementId>, label: impl Into<Share
     }
 }
 
+/// Компактный переключатель без подписи (строки таблиц). `enabled = false` —
+/// приглушён и не нажимается.
+pub fn switch(c: &ThemeColors, id: impl Into<ElementId>, on: bool, enabled: bool) -> Stateful<Div> {
+    let track = if on { c.accent } else { c.border_subtle.mix(c.text_muted, 0.35) };
+    let knob = if on { on_accent(c) } else { c.bg_surface };
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .w(px(40.))
+        .h(px(22.))
+        .p(px(3.))
+        .rounded_full()
+        .bg(track)
+        .when(on, |d| d.justify_end())
+        .when(enabled, |d| d.cursor_pointer())
+        .when(!enabled, |d| d.opacity(0.45))
+        .child(div().size(px(16.)).rounded_full().bg(knob).shadow_xs())
+}
+
+/// Прокрутка блока с разной высотой строк (обычный `div`) и ползунок к нему.
+#[derive(Clone, Default)]
+pub struct DivScroll {
+    pub handle: gpui::ScrollHandle,
+    pub bar: ScrollbarState,
+}
+
+/// Блок с прокруткой и ползунком: `content` растягивается на всю ширину,
+/// справа остаётся место под ползунок.
+pub fn scroll_area(c: &ThemeColors, id: impl Into<ElementId>, content: impl IntoElement, scroll: &DivScroll) -> Div {
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .child(
+            div()
+                .id(id)
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&scroll.handle)
+                .child(div().pr(px(SCROLLBAR_GUTTER)).child(content)),
+        )
+        .child(scrollbar(c, scroll.handle.clone(), scroll.bar.clone()))
+}
+
 /// Переключатель «вкл/выкл» с подписью и пояснением.
 pub fn switch_row(
     c: &ThemeColors,

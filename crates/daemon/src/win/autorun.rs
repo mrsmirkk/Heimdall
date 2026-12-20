@@ -14,14 +14,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use heimdall_core::platform::AutorunSource;
-use heimdall_core::{AutorunClass, AutorunEntry, AutorunLocation, AutorunSnapshot, SERVICE_DLL_MARK, SignatureStatus};
-use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+use heimdall_core::{AutorunAction, AutorunClass, AutorunEntry, AutorunLocation, AutorunSnapshot, SERVICE_DLL_MARK, SignatureStatus};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
-    HKEY_USERS, KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
-use super::{from_wide, wide};
+use super::{code_error, from_wide, wide};
 
 // ───────────── Реестр ─────────────
 
@@ -34,6 +35,38 @@ impl Key {
         // SAFETY: путь NUL-терминирован; хэндл закрывается в Drop.
         let rc = unsafe { RegOpenKeyExW(root, w.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut h) };
         (rc == ERROR_SUCCESS).then_some(Key(h))
+    }
+
+    /// Ключ для записи. `create` — создать, если его нет (ключи `StartupApproved`
+    /// появляются только после первого выключения в Диспетчере задач).
+    fn open_write(root: HKEY, path: &str, create: bool) -> io::Result<Key> {
+        let w = wide(path);
+        let mut h: HKEY = std::ptr::null_mut();
+        let access = KEY_SET_VALUE | KEY_QUERY_VALUE | KEY_WOW64_64KEY;
+        // SAFETY: путь NUL-терминирован; хэндл закрывается в Drop.
+        let rc = unsafe {
+            if create {
+                RegCreateKeyExW(root, w.as_ptr(), 0, std::ptr::null(), REG_OPTION_NON_VOLATILE, access, std::ptr::null(), &mut h, std::ptr::null_mut())
+            } else {
+                RegOpenKeyExW(root, w.as_ptr(), 0, access, &mut h)
+            }
+        };
+        if rc == ERROR_SUCCESS { Ok(Key(h)) } else { Err(code_error(rc)) }
+    }
+
+    fn set_binary(&self, value: &str, data: &[u8]) -> io::Result<()> {
+        let w = wide(value);
+        // SAFETY: имя NUL-терминировано, данные и длина передаются явно.
+        let rc = unsafe { RegSetValueExW(self.0, w.as_ptr(), 0, REG_BINARY, data.as_ptr(), data.len() as u32) };
+        if rc == ERROR_SUCCESS { Ok(()) } else { Err(code_error(rc)) }
+    }
+
+    /// Удаляет значение; отсутствующее значение — не ошибка.
+    fn delete_value(&self, value: &str) -> io::Result<()> {
+        let w = wide(value);
+        // SAFETY: имя NUL-терминировано.
+        let rc = unsafe { RegDeleteValueW(self.0, w.as_ptr()) };
+        if rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND { Ok(()) } else { Err(code_error(rc)) }
     }
 
     fn subkeys(&self) -> Vec<String> {
@@ -253,7 +286,7 @@ fn resolve_bare(image: &str) -> String {
 
 fn entry(location: AutorunLocation, name: String, command: String, env: &Env) -> AutorunEntry {
     let image_path = image_from_command(&command, env);
-    AutorunEntry { location, name, command, image_path, sha256: None, signature: SignatureStatus::Unknown }
+    AutorunEntry { location, name, command, image_path, sha256: None, signature: SignatureStatus::Unknown, disabled: false }
 }
 
 // ───────────── Источники ─────────────
@@ -335,6 +368,7 @@ fn startup_folder(out: &mut Vec<AutorunEntry>, dir: &Path, env: &Env) {
             image_path: Some(env.expand(&path)),
             sha256: None,
             signature: SignatureStatus::Unknown,
+            disabled: false,
         });
     }
 }
@@ -364,6 +398,7 @@ fn services(out: &mut Vec<AutorunEntry>, env: &Env) {
             image_path,
             sha256: None,
             signature: SignatureStatus::Unknown,
+            disabled: false,
         });
     }
 }
@@ -420,7 +455,21 @@ fn parse_task(xml: &str) -> Option<(String, Option<String>)> {
     Some((commands.join(" ; "), image))
 }
 
-fn scheduled_tasks(out: &mut Vec<AutorunEntry>, env: &Env) -> io::Result<()> {
+/// Профиль учётной записи, от имени которой запускается задание
+/// (`<Principal><UserId>`: SID или `ДОМЕН\имя`). `%LOCALAPPDATA%` в его команде —
+/// папка этого пользователя, а не профиль службы.
+fn task_profile<'a>(xml: &str, profiles: &'a [(String, String)]) -> Option<&'a str> {
+    // У `<Principal id="Author">` есть атрибуты — ищем внутри `<Principals>`.
+    let principal = tags(xml, "Principals").into_iter().next()?;
+    let user = tags(principal, "UserId").into_iter().next()?.trim().to_string();
+    let name = user.rsplit('\\').next().unwrap_or(&user);
+    profiles
+        .iter()
+        .find(|(sid, prof)| sid.eq_ignore_ascii_case(&user) || prof.rsplit('\\').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case(name)))
+        .map(|(_, prof)| prof.as_str())
+}
+
+fn scheduled_tasks(out: &mut Vec<AutorunEntry>, env: &Env, profiles: &[(String, String)]) -> io::Result<()> {
     let root = PathBuf::from(system_root()).join(r"System32\Tasks");
     let mut stack = vec![root.clone()];
     let mut visited = 0usize;
@@ -444,7 +493,10 @@ fn scheduled_tasks(out: &mut Vec<AutorunEntry>, env: &Env) -> io::Result<()> {
                     continue;
                 }
                 let Ok(bytes) = std::fs::read(e.path()) else { continue };
-                let Some((command, image)) = parse_task(&decode_task_xml(&bytes)) else { continue };
+                let xml = decode_task_xml(&bytes);
+                let Some((command, image)) = parse_task(&xml) else { continue };
+                let user_env = task_profile(&xml, profiles).map(Env::for_profile);
+                let env = user_env.as_ref().unwrap_or(env);
                 let rel = e.path().strip_prefix(&root).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
                 out.push(AutorunEntry {
                     location: AutorunLocation::ScheduledTask,
@@ -453,6 +505,7 @@ fn scheduled_tasks(out: &mut Vec<AutorunEntry>, env: &Env) -> io::Result<()> {
                     image_path: image.and_then(|i| image_from_command(&i, env)),
                     sha256: None,
                     signature: SignatureStatus::Unknown,
+                    disabled: task_disabled(&xml),
                 });
             }
         }
@@ -462,9 +515,158 @@ fn scheduled_tasks(out: &mut Vec<AutorunEntry>, env: &Env) -> io::Result<()> {
 
 // ───────────── Сборка ─────────────
 
+/// Задача выключена: `<Settings><Enabled>false</Enabled>` (у триггеров свои `Enabled`).
+fn task_disabled(xml: &str) -> bool {
+    tags(xml, "Settings").first().and_then(|s| tags(s, "Enabled").first().map(|v| v.trim().eq_ignore_ascii_case("false"))).unwrap_or(false)
+}
+
+// ───────────── Редактор ─────────────
+
+/// Где Проводник и Диспетчер задач хранят отметку «выключено».
+const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
+
+fn split_root(key: &str) -> Option<(HKEY, &str)> {
+    if let Some(r) = key.strip_prefix(r"HKLM\") {
+        Some((HKEY_LOCAL_MACHINE, r))
+    } else {
+        key.strip_prefix(r"HKU\").map(|r| (HKEY_USERS, r))
+    }
+}
+
+/// Безымянное значение реестра показывается как «(по умолчанию)».
+fn value_name(name: &str) -> &str {
+    if name == "(по умолчанию)" { "" } else { name }
+}
+
+/// Папка автозагрузки внутри профиля → SID владельца.
+fn folder_owner(path: &str, profiles: &[(String, String)]) -> Option<String> {
+    let p = path.to_ascii_lowercase();
+    profiles
+        .iter()
+        .find(|(_, prof)| {
+            let prof = prof.to_ascii_lowercase();
+            p.strip_prefix(prof.as_str()).is_some_and(|rest| rest.starts_with('\\'))
+        })
+        .map(|(sid, _)| sid.clone())
+}
+
+pub fn owner_sid(e: &AutorunEntry, profiles: &[(String, String)]) -> Option<String> {
+    match &e.location {
+        AutorunLocation::Registry { .. } => e.registry_owner_sid().map(str::to_string),
+        AutorunLocation::StartupFolder { path } => folder_owner(path, profiles),
+        _ => None,
+    }
+}
+
+/// Ключ `StartupApproved` для записи `Run` или папки автозагрузки.
+fn approved_key(e: &AutorunEntry, profiles: &[(String, String)]) -> Option<(HKEY, String)> {
+    match &e.location {
+        AutorunLocation::Registry { key } => {
+            let (root, rest) = split_root(key)?;
+            let lower = rest.to_ascii_lowercase();
+            if !lower.ends_with(r"\currentversion\run") {
+                return None;
+            }
+            let sub = if lower.contains(r"\wow6432node\") { "Run32" } else { "Run" };
+            if root == HKEY_USERS {
+                let sid = rest.split('\\').next()?;
+                Some((root, format!(r"{sid}\{APPROVED}\{sub}")))
+            } else {
+                Some((root, format!(r"{APPROVED}\{sub}")))
+            }
+        }
+        AutorunLocation::StartupFolder { path } => Some(match folder_owner(path, profiles) {
+            Some(sid) => (HKEY_USERS, format!(r"{sid}\{APPROVED}\StartupFolder")),
+            None => (HKEY_LOCAL_MACHINE, format!(r"{APPROVED}\StartupFolder")),
+        }),
+        _ => None,
+    }
+}
+
+/// Отметка `StartupApproved`: первый байт 02 — включено, 03 — выключено,
+/// затем FILETIME момента выключения.
+fn approved_data(disabled: bool) -> [u8; 12] {
+    let mut d = [0u8; 12];
+    if disabled {
+        d[0] = 3;
+        let mut ft = windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        // SAFETY: выходной параметр.
+        unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut ft) };
+        d[4..8].copy_from_slice(&ft.dwLowDateTime.to_le_bytes());
+        d[8..12].copy_from_slice(&ft.dwHighDateTime.to_le_bytes());
+    } else {
+        d[0] = 2;
+    }
+    d
+}
+
+fn mark_disabled(entries: &mut [AutorunEntry], profiles: &[(String, String)]) {
+    let mut keys: HashMap<String, Option<Key>> = HashMap::new();
+    for e in entries.iter_mut() {
+        let Some((root, path)) = approved_key(e, profiles) else { continue };
+        let key = keys.entry(path.clone()).or_insert_with(|| Key::open(root, &path));
+        if let Some((REG_BINARY, data)) = key.as_ref().and_then(|k| k.raw(value_name(&e.name))) {
+            e.disabled = data.first().is_some_and(|b| b & 1 == 1);
+        }
+    }
+}
+
+/// Выполняет действие редактора. Реестр и файлы IPC-слой вызывает под
+/// имперсонацией клиента: служба не даёт прав сверх его собственных.
+/// Задачи меняет `schtasks.exe` от имени службы — только для администратора.
+pub fn apply(e: &AutorunEntry, action: AutorunAction) -> io::Result<()> {
+    let profiles = user_profiles();
+    match (&e.location, action) {
+        (AutorunLocation::ScheduledTask, a) => schtasks(&e.name, a),
+        (_, AutorunAction::Delete) => {
+            match &e.location {
+                AutorunLocation::Registry { key } => {
+                    let (root, rest) = split_root(key).ok_or_else(|| io::Error::other("неизвестный раздел реестра"))?;
+                    Key::open_write(root, rest, false)?.delete_value(value_name(&e.name))?;
+                }
+                AutorunLocation::StartupFolder { path } => match std::fs::remove_file(Path::new(path).join(&e.name)) {
+                    Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                    _ => {}
+                },
+                _ => return Err(io::Error::new(io::ErrorKind::Unsupported, "эту запись нельзя удалить")),
+            }
+            // Отметка «выключено» больше не нужна.
+            if let Some((root, path)) = approved_key(e, &profiles) {
+                let _ = Key::open_write(root, &path, false).and_then(|k| k.delete_value(value_name(&e.name)));
+            }
+            Ok(())
+        }
+        (_, a) => {
+            let (root, path) =
+                approved_key(e, &profiles).ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "эту запись нельзя выключить"))?;
+            Key::open_write(root, &path, true)?.set_binary(value_name(&e.name), &approved_data(a == AutorunAction::Disable))
+        }
+    }
+}
+
+fn schtasks(name: &str, action: AutorunAction) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = PathBuf::from(system_root()).join(r"System32\schtasks.exe");
+    let mut cmd = std::process::Command::new(exe);
+    match action {
+        AutorunAction::Enable => cmd.args(["/Change", "/TN", name, "/ENABLE"]),
+        AutorunAction::Disable => cmd.args(["/Change", "/TN", name, "/DISABLE"]),
+        AutorunAction::Delete => cmd.args(["/Delete", "/TN", name, "/F"]),
+    };
+    let out = cmd.creation_flags(CREATE_NO_WINDOW).output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("Планировщик заданий отказал (код {})", out.status.code().unwrap_or(-1))))
+    }
+}
+
 #[derive(Default)]
 pub struct WinAutorunSource {
     warned_tasks: bool,
+    /// Профили из последнего обхода: владелец записей папок автозагрузки.
+    profiles: Vec<(String, String)>,
 }
 
 impl WinAutorunSource {
@@ -501,7 +703,7 @@ impl AutorunSource for WinAutorunSource {
         startup_folder(&mut out, &Path::new(&program_data).join(r"Microsoft\Windows\Start Menu\Programs\StartUp"), &sys);
 
         services(&mut out, &sys);
-        if let Err(e) = scheduled_tasks(&mut out, &sys) {
+        if let Err(e) = scheduled_tasks(&mut out, &sys, &profiles) {
             unavailable.push(AutorunClass::ScheduledTask);
             if !self.warned_tasks {
                 self.warned_tasks = true;
@@ -513,7 +715,13 @@ impl AutorunSource for WinAutorunSource {
         // регистрах) оставляем первую.
         let mut seen = std::collections::HashSet::new();
         out.retain(|e| seen.insert(e.key()));
+        mark_disabled(&mut out, &profiles);
+        self.profiles = profiles;
         Ok(AutorunSnapshot { entries: out, unavailable })
+    }
+
+    fn owner_sid(&self, entry: &AutorunEntry) -> Option<String> {
+        owner_sid(entry, &self.profiles)
     }
 }
 
@@ -549,6 +757,58 @@ mod tests {
         let mut utf16 = vec![0xFF, 0xFE];
         utf16.extend("<a>é</a>".encode_utf16().flat_map(u16::to_le_bytes));
         assert_eq!(decode_task_xml(&utf16), "<a>é</a>");
+    }
+
+    #[test]
+    fn editor_helpers() {
+        let profiles = vec![("S-1-5-21-1-1001".to_string(), r"C:\Users\alice".to_string())];
+        let folder = |p: &str| AutorunEntry {
+            location: AutorunLocation::StartupFolder { path: p.into() },
+            name: "app.lnk".into(),
+            command: String::new(),
+            image_path: None,
+            sha256: None,
+            signature: SignatureStatus::Unknown,
+            disabled: false,
+        };
+        let user = folder(r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup");
+        assert_eq!(owner_sid(&user, &profiles).as_deref(), Some("S-1-5-21-1-1001"));
+        assert_eq!(approved_key(&user, &profiles).unwrap().1, format!(r"S-1-5-21-1-1001\{APPROVED}\StartupFolder"));
+        // «C:\Users\alice2» — не профиль alice.
+        assert_eq!(owner_sid(&folder(r"C:\Users\alice2\Startup"), &profiles), None);
+
+        let run = |key: &str| AutorunEntry { location: AutorunLocation::Registry { key: key.into() }, ..folder("x") };
+        let wow = run(r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run");
+        assert_eq!(approved_key(&wow, &profiles).unwrap().1, format!(r"{APPROVED}\Run32"));
+        let hku = run(r"HKU\S-1-5-21-1-1001\Software\Microsoft\Windows\CurrentVersion\Run");
+        assert_eq!(approved_key(&hku, &profiles).unwrap().1, format!(r"S-1-5-21-1-1001\{APPROVED}\Run"));
+        assert!(approved_key(&run(r"HKLM\Software\Microsoft\Windows\CurrentVersion\RunOnce"), &profiles).is_none());
+
+        let xml = r"<Task><Principals><Principal id='Author'><UserId>S-1-5-21-1-1001</UserId></Principal></Principals></Task>";
+        assert_eq!(task_profile(xml, &profiles), Some(r"C:\Users\alice"));
+        let by_name = "<Task><Principals><Principal><UserId>PC\\Alice</UserId></Principal></Principals></Task>";
+        assert_eq!(task_profile(by_name, &profiles), Some(r"C:\Users\alice"));
+        assert_eq!(task_profile("<Task><Principals><Principal><UserId>S-1-5-18</UserId></Principal></Principals></Task>", &profiles), None);
+        assert!(task_disabled("<Task><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers><Settings><Enabled>false</Enabled></Settings></Task>"));
+        assert!(!task_disabled("<Task><Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers><Settings></Settings></Task>"));
+        assert_eq!(approved_data(false)[0], 2);
+        assert_eq!(approved_data(true)[0], 3);
+    }
+
+    /// Выключенные записи и записи без файла на этой машине:
+    /// `cargo test -p heimdall-daemon autorun_state -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn autorun_state_on_this_machine() {
+        let mut src = WinAutorunSource::new();
+        let snap = src.collect().unwrap();
+        for e in snap.entries.iter().filter(|e| e.location.class() != AutorunClass::Service) {
+            let missing = e.image_path.as_deref().is_some_and(|p| !Path::new(p).exists());
+            if e.disabled || missing {
+                println!("{:?} disabled={} missing={} owner={:?} {} -> {:?}", e.location, e.disabled, missing, src.owner_sid(e), e.name, e.image_path);
+            }
+        }
+        println!("всего: {}", snap.entries.len());
     }
 
     #[test]

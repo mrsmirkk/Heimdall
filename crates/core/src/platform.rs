@@ -39,6 +39,12 @@ pub trait SocketSource: Send {
 /// `unavailable`, чтобы Baseline не принял их отсутствие за удаление.
 pub trait AutorunSource: Send {
     fn collect(&mut self) -> io::Result<AutorunSnapshot>;
+
+    /// SID пользователя, которому принадлежит запись (его реестр или его папка
+    /// автозагрузки); `None` — запись всей системы.
+    fn owner_sid(&self, entry: &crate::baseline::AutorunEntry) -> Option<String> {
+        entry.registry_owner_sid().map(str::to_string)
+    }
 }
 
 /// Состояние батарей, дисков и драйверов. `previous` — прошлый снимок:

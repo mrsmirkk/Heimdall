@@ -149,6 +149,7 @@ enum Fetch {
     Connections,
     Rules,
     Baseline,
+    Autorun,
     Config,
     ScanJob,
     ScanHistory,
@@ -178,6 +179,10 @@ pub struct AppState {
     pub system: crate::sysinfo::SystemInfo,
     firewall_polled: Option<Instant>,
     pub baseline: Vec<BaselineDiff>,
+    /// Все записи автозагрузки (редактор); `None` — ещё не получены.
+    pub autorun: Option<Vec<heimdall_core::AutorunItem>>,
+    /// Записи, которые сейчас меняются (ключ записи): кнопки не нажимаются дважды.
+    pub autorun_pending: HashSet<(heimdall_core::AutorunLocation, String)>,
     pub daemon_config: Option<DaemonConfig>,
     pub scan_job: Option<ScanJobStatus>,
     /// Журнал завершённых проверок, новые сначала (вкладка «Защита от угроз»).
@@ -263,6 +268,8 @@ impl AppState {
             firewall_polled: None,
             system: crate::sysinfo::query(),
             baseline: Vec::new(),
+            autorun: None,
+            autorun_pending: HashSet::new(),
             daemon_config: None,
             scan_job: None,
             scan_history: Vec::new(),
@@ -608,6 +615,11 @@ impl AppState {
         self.fetch(Fetch::Baseline, ClientRequest::GetBaselineDiff, cx, |s, b| {
             if let ResponseBody::Baseline(d) = b {
                 s.baseline = d;
+            }
+        });
+        self.fetch(Fetch::Autorun, ClientRequest::ListAutorun, cx, |s, b| {
+            if let ResponseBody::Autorun(items) = b {
+                s.autorun = Some(items);
             }
         });
     }
@@ -995,6 +1007,38 @@ impl AppState {
             }
             s.in_flight.remove(&Fetch::ScanHistory);
             s.fetch_scan_history(cx);
+        });
+    }
+
+    /// Включить, выключить или удалить запись автозагрузки.
+    pub fn edit_autorun(&mut self, entry: &heimdall_core::AutorunEntry, action: heimdall_core::AutorunAction, cx: &mut Context<Self>) {
+        use heimdall_core::AutorunAction;
+        let key = entry.key();
+        if !self.autorun_pending.insert(key.clone()) {
+            return;
+        }
+        let leaf = crate::format::task_leaf(&entry.name).to_owned();
+        let ok = match action {
+            AutorunAction::Enable => format!("«{leaf}» снова запускается при входе"),
+            AutorunAction::Disable => format!("«{leaf}» больше не запускается при входе"),
+            AutorunAction::Delete => format!("«{leaf}» убрана из автозагрузки"),
+        };
+        let req = ClientRequest::EditAutorun { location: entry.location.clone(), name: entry.name.clone(), action };
+        cx.notify();
+        self.act(req, ok, cx, move |s, cx| {
+            s.autorun_pending.remove(&key);
+            s.in_flight.remove(&Fetch::Autorun);
+            s.in_flight.remove(&Fetch::Baseline);
+            s.fetch_baseline(cx);
+        });
+    }
+
+    /// Скрывает показанные изменения автозагрузки (эталон не меняется).
+    pub fn clear_autorun_history(&mut self, cx: &mut Context<Self>) {
+        self.act(ClientRequest::ClearAutorunHistory, "История автозагрузки очищена".into(), cx, |s, cx| {
+            s.baseline.clear();
+            s.in_flight.remove(&Fetch::Baseline);
+            s.fetch_baseline(cx);
         });
     }
 

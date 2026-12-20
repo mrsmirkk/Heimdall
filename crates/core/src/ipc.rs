@@ -141,6 +141,16 @@ pub enum ClientRequest {
     GetBaselineDiff,
     /// Принять текущее состояние автозагрузки как новый эталон.
     AcceptBaseline,
+    /// Все записи автозагрузки для редактора.
+    ListAutorun,
+    /// Включить, выключить или удалить запись. Запись ищется в последнем снимке
+    /// службы (произвольные пути не принимаются); свою запись пользователя может
+    /// менять он сам, общую для системы — только администратор. Правка реестра и
+    /// файлов идёт от имени клиента.
+    EditAutorun { location: crate::baseline::AutorunLocation, name: String, action: crate::baseline::AutorunAction },
+    /// Скрыть уже показанные изменения автозагрузки (эталон не меняется: новое
+    /// изменение появится снова). В журнале остаётся запись об очистке.
+    ClearAutorunHistory,
 
     UpdateFeedsNow,
     /// Офлайн-импорт архива баз (air-gapped).
@@ -176,6 +186,7 @@ impl ClientRequest {
             | ListAlerts { .. }
             | ListQuarantine
             | GetBaselineDiff
+            | ListAutorun
             | GetScanJob
             | ListScanHistory
             | GetDeviceHealth { .. }
@@ -186,6 +197,8 @@ impl ClientRequest {
             | AcknowledgeAlert { .. }
             | ClearAlerts
             | ClearScanHistory
+            | EditAutorun { .. }
+            | ClearAutorunHistory
             | ScanFile { .. }
             | InspectFile { .. }
             | StartScan { .. }
@@ -362,6 +375,7 @@ pub enum ResponseBody {
     Inspection(Box<crate::inspect::FileInspection>),
     Quarantine(Vec<QuarantineEntry>),
     Baseline(Vec<BaselineDiff>),
+    Autorun(Vec<crate::baseline::AutorunItem>),
     Vt(VtVerdict),
     /// Хеш поставлен в очередь VT (сети нет).
     VtQueued,

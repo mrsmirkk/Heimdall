@@ -36,6 +36,7 @@ pub enum Confirm {
     /// `alert_id` — тревога о замороженном процессе: после завершения она прочитана.
     Kill { pid: u32, name: String, alert_id: Option<uuid::Uuid> },
     AcceptBaseline { changes: usize },
+    DeleteAutorun { entry: Box<heimdall_core::AutorunEntry> },
     Quarantine { path: std::path::PathBuf, alert_id: Option<uuid::Uuid> },
     Restore { id: uuid::Uuid, path: std::path::PathBuf },
     DeleteQuarantine { id: uuid::Uuid, name: String },
@@ -48,6 +49,7 @@ pub enum Confirm {
 pub enum ClearTarget {
     Alerts,
     ScanHistory,
+    AutorunHistory,
 }
 
 impl ClearTarget {
@@ -55,6 +57,7 @@ impl ClearTarget {
         match self {
             ClearTarget::Alerts => "Очистить историю событий?",
             ClearTarget::ScanHistory => "Очистить историю проверок?",
+            ClearTarget::AutorunHistory => "Очистить историю автозагрузки?",
         }
     }
 
@@ -67,6 +70,10 @@ impl ClearTarget {
             ClearTarget::ScanHistory => {
                 "Итоги всех завершённых проверок будут удалены без возможности восстановления. \
                  Идущая проверка продолжится."
+            }
+            ClearTarget::AutorunHistory => {
+                "Показанные изменения автозагрузки будут скрыты. Эталон не меняется: если запись \
+                 изменится снова, изменение появится. В журнале событий останется запись об очистке."
             }
         }
     }
@@ -93,6 +100,7 @@ pub struct MainView {
     pub scan_path: Entity<TextField>,
     pub settings: settings::SettingsFields,
     pub events: events::EventsUi,
+    pub autorun: autorun::AutorunUi,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -143,6 +151,7 @@ impl MainView {
             block_input,
             scan_path,
             events: events::EventsUi::default(),
+            autorun: autorun::AutorunUi::default(),
             settings,
             _subscriptions: subs,
         };
@@ -279,6 +288,7 @@ impl MainView {
         self.state.update(cx, |s, cx| match target {
             ClearTarget::Alerts => s.clear_alerts(cx),
             ClearTarget::ScanHistory => s.clear_scan_history(cx),
+            ClearTarget::AutorunHistory => s.clear_autorun_history(cx),
         });
     }
 
@@ -430,6 +440,16 @@ impl MainView {
                 ),
                 "Принять",
             ),
+            Confirm::DeleteAutorun { entry } => (
+                "Убрать из автозагрузки?",
+                Some(crate::format::task_leaf(&entry.name).to_owned()),
+                format!(
+                    "Команда: {}. Запись будет удалена, и программа перестанет запускаться сама. Программа при этом \
+                     не удаляется. Чтобы только приостановить запуск, лучше выключите запись.",
+                    entry.command
+                ),
+                "Убрать",
+            ),
             Confirm::Quarantine { path, .. } => (
                 "Переместить в карантин?",
                 Some(path.display().to_string()),
@@ -497,6 +517,10 @@ impl MainView {
                                 })
                             }
                             Confirm::AcceptBaseline { .. } => this.state.update(cx, |s, cx| s.accept_baseline(cx)),
+                            Confirm::DeleteAutorun { entry } => {
+                                let entry = entry.clone();
+                                this.state.update(cx, |s, cx| s.edit_autorun(&entry, heimdall_core::AutorunAction::Delete, cx))
+                            }
                             Confirm::Quarantine { path, alert_id } => {
                                 let (path, alert_id) = (path.clone(), *alert_id);
                                 this.state.update(cx, |s, cx| s.quarantine_file(path, alert_id, cx))

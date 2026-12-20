@@ -33,6 +33,8 @@ pub struct DaemonState {
     pub feed_trigger: mpsc::Sender<FeedTrigger>,
     pub monitor: Arc<ArcSwap<MonitorView>>,
     pub baseline: Arc<ArcSwap<Vec<BaselineDiff>>>,
+    /// Записи автозагрузки для редактора (обновляет BaselineService).
+    pub autorun: Arc<ArcSwap<Vec<heimdall_core::AutorunItem>>>,
     pub baseline_cmd: mpsc::Sender<BaselineCommand>,
     pub firewall_cmd: mpsc::Sender<FirewallCommand>,
     pub allowlist: Arc<ArcSwap<HashSet<Sha256>>>,
@@ -78,6 +80,7 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     let analyzer = Arc::new(Mutex::new(FileAnalyzer::new(storage.clone())));
     let monitor_view = Arc::new(ArcSwap::from_pointee(MonitorView::default()));
     let baseline_view = Arc::new(ArcSwap::from_pointee(Vec::new()));
+    let autorun_items = Arc::new(ArcSwap::from_pointee(Vec::new()));
     let allowlist = Arc::new(ArcSwap::from_pointee(storage.allowlist().await?));
     let autorun_writes = AutorunWrites::default();
     // Свои файлы служба в карантин не уберёт: данные и каталог исполняемых файлов.
@@ -121,6 +124,7 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
         feed_trigger: feed_tx,
         monitor: Arc::clone(&monitor_view),
         baseline: Arc::clone(&baseline_view),
+        autorun: Arc::clone(&autorun_items),
         baseline_cmd: baseline_tx,
         firewall_cmd: firewall_tx,
         allowlist: Arc::clone(&allowlist),
@@ -190,7 +194,8 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
             baseline_view,
             autorun_writes,
             events,
-        );
+        )
+        .with_items(autorun_items);
         tasks.spawn(baseline.run(baseline_rx, alert_tx.clone(), shutdown.clone()));
 
         let fw: Option<Box<dyn heimdall_core::platform::Firewall>> = if config.load().firewall.enabled {
@@ -216,7 +221,7 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
         });
     }
     #[cfg(not(windows))]
-    let _ = (&state, analyzer, monitor_view, baseline_view, allowlist, autorun_writes, baseline_rx, firewall_rx, events);
+    let _ = (&state, analyzer, monitor_view, baseline_view, autorun_items, allowlist, autorun_writes, baseline_rx, firewall_rx, events);
     drop(alert_tx);
 
     tracing::info!("Heimdall daemon работает");
