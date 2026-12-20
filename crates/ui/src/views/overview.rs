@@ -28,8 +28,6 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .flex()
         .flex_col()
         .gap_4()
-        .size_full()
-        .overflow_y_scroll()
         .child(hero(c, state, critical, warnings, now, narrow, cx))
         .children(state.status.as_ref().map(|st| monitor_card(c, state, st, cx)))
         .children(state.status.as_ref().map(|st| tiles(c, state, st, now, if narrow { 2 } else { 3 }, cx)))

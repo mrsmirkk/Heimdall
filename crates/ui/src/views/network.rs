@@ -262,6 +262,7 @@ fn rules(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainVi
     }
     for (i, r) in state.rules.iter().enumerate() {
         let (ip, prefix) = (r.remote, r.prefix);
+        let app = r.app.clone();
         let origin = match &r.origin {
             FirewallRuleOrigin::User => "вручную".to_owned(),
             FirewallRuleOrigin::Feed { source_id } => format!("фид {source_id}"),
@@ -271,13 +272,34 @@ fn rules(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainVi
             .items_center()
             .gap_3()
             .text_sm()
-            .child(div().w(px(260.)).flex_shrink_0().child(format!("{ip}/{prefix}")))
+            .child(
+                div()
+                    .id(SharedString::from(format!("rule-target-{i}")))
+                    .w(px(260.))
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .truncate()
+                    .child(match &app {
+                        Some(p) => format!(
+                            "Программа: {}",
+                            p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+                        ),
+                        None => format!("{ip}/{prefix}"),
+                    })
+                    .when_some(app.clone(), |d, p| d.tooltip(super::tip(c, p.display().to_string()))),
+            )
             .child(widgets::badge(c, if r.active { Tone::Safe } else { Tone::Warn }, if r.active { "активно" } else { "не применено" }))
             .child(div().flex_1().text_color(c.text_muted).child(format!("{origin} · {}", format::ago(r.created_at, now))));
         let row = if r.origin == FirewallRuleOrigin::User {
             row.child(
                 widgets::button(c, SharedString::from(format!("unblock-{i}")), "Снять", Tone::Neutral)
-                    .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.unblock_remote(ip, prefix, cx)))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let app = app.clone();
+                        this.state.update(cx, |s, cx| match app {
+                            Some(p) => s.unblock_app(p, cx),
+                            None => s.unblock_remote(ip, prefix, cx),
+                        })
+                    })),
             )
         } else {
             // Правила из фидов обновляются вместе с фидом; снять их можно, отключив автоблокировку категории.

@@ -83,7 +83,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Админский запрос без последствий: архива нет, импортировать нечего.
-    let import = ClientRequest::ImportOfflineBundle { path: r"C:\nonexistent\bundle.zip".into() };
+    let import = ClientRequest::ImportFeedFile { source_id: "feodo-ip".into(), path: r"C:\nonexistent\bundle.zip".into() };
     println!("ImportBundle   → {:?}", call(&mut pipe, 7, import)?);
     let freeze_system = ClientRequest::ProcessAction { pid: 4, action: ProcessAction::Freeze };
     println!("Freeze(PID 4)  → {:?}", call(&mut pipe, 8, freeze_system)?);

@@ -442,11 +442,56 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, ful
                 },
             ))
         }))
-        .children(sha.filter(|_| state.vt_enabled()).map(|sha| {
-            widgets::button_icon(c, "act-vt", Icon::Cloud, "VirusTotal", Tone::Neutral)
-                .w_full()
-                .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.vt_check(sha, cx))))
+        .children(sha.map(|sha| {
+            // Кнопка видна всегда: выключенный VirusTotal объясняет, где его включить.
+            widgets::button_icon(c, "act-vt", Icon::Cloud, "Проверить в VT", Tone::Neutral).w_full().on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.state.update(cx, |s, cx| {
+                        if s.vt_enabled() {
+                            s.vt_check(sha, cx)
+                        } else {
+                            s.set_notice("VirusTotal выключен: включите его и задайте свой ключ API в «Настройках»", true);
+                            cx.notify();
+                        }
+                    })
+                },
+            ))
+        }))
+        .children(exe.clone().zip(sha).filter(|_| state.sandbox.is_some()).map(|(path, sha256)| {
+            let ready = state.sandbox.clone();
+            widgets::button_icon(c, "act-sandbox", Icon::Flask, "Windows Sandbox", Tone::Neutral).w_full().on_click(cx.listener(
+                move |this, _, _, cx| match &ready {
+                    Some(Ok(())) => {
+                        this.confirm = Some(Confirm::Sandbox { path: path.clone(), sha256 });
+                        cx.notify();
+                    }
+                    Some(Err(reason)) => this.state.update(cx, |s, cx| {
+                        s.set_notice(format!("Песочница недоступна: {reason}"), true);
+                        cx.notify();
+                    }),
+                    None => {}
+                },
+            ))
         }));
+    let net_blocked = exe.as_deref().is_some_and(|p| state.app_blocked(p));
+    let net_button = exe.clone().map(|path| {
+        if net_blocked {
+            widgets::button_icon(c, "act-net", Icon::Globe, "Разблокировать сеть", Tone::Neutral)
+                .w_full()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let path = path.clone();
+                    this.state.update(cx, |s, cx| s.unblock_app(path, cx))
+                }))
+        } else {
+            let name = name.clone();
+            widgets::button_icon(c, "act-net", Icon::Ban, "Заблокировать сеть", Tone::Warn).w_full().on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.confirm = Some(Confirm::BlockApp { path: path.clone(), name: name.clone() });
+                    cx.notify();
+                },
+            ))
+        }
+    });
     let control = div()
         .grid()
         .grid_cols(2)
@@ -457,6 +502,7 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, ful
         .child(widgets::button(c, "act-resume", "Возобновить", Tone::Neutral).w_full().on_click(cx.listener(move |this, _, _, cx| {
             this.state.update(cx, |s, cx| s.process_action(pid, ProcessAction::Resume, cx))
         })))
+        .children(net_button)
         .child(widgets::button(c, "act-kill", "Завершить…", Tone::Danger).w_full().on_click(cx.listener(move |this, _, _, cx| {
             this.confirm = Some(Confirm::Kill { pid, name: name.clone(), alert_id: None });
             cx.notify();

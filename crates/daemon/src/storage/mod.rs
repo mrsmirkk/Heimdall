@@ -122,6 +122,24 @@ impl Storage {
         .await
     }
 
+    /// Удаляет всё, что загрузил источник (он выключен или удалён): хеши,
+    /// индикаторы, набор YARA и состояние обновления. Возвращает путь
+    /// скомпилированного набора YARA, если он был, — файл удаляет вызывающий.
+    pub async fn purge_feed_source(&self, source_id: String) -> anyhow::Result<Option<String>> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let yara: Option<String> = tx
+                .query_row("SELECT compiled_path FROM yara_rulesets WHERE source_id = ?1", [&source_id], |r| r.get(0))
+                .optional()?;
+            for table in ["known_hashes", "net_indicators", "yara_rulesets", "feed_state"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE source_id = ?1"), [&source_id])?;
+            }
+            tx.commit()?;
+            Ok(yara)
+        })
+        .await
+    }
+
     /// Фиксирует неудачную или пустую (304) проверку без изменения данных.
     pub async fn record_feed_check(
         &self,

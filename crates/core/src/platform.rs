@@ -16,6 +16,12 @@ use crate::time::Timestamp;
 /// (кеш путей, предыдущие счётчики CPU для расчёта процентов).
 pub trait ProcessSource: Send {
     fn snapshot(&mut self) -> io::Result<Vec<ProcessInfo>>;
+    /// Процесс включил Large Pages (привилегия `SeLockMemoryPrivilege` в токене
+    /// включена) — так делают XMRig и другие CPU-майнеры. Опрашивается только
+    /// для процессов с устойчивой нагрузкой.
+    fn large_pages(&mut self, _pid: u32) -> bool {
+        false
+    }
 }
 
 /// Сетевой трафик процесса, накопленный с прошлого опроса.
@@ -67,4 +73,8 @@ pub trait Firewall: Send {
         add: &[(IpAddr, u8)],
         remove: &[FirewallHandle],
     ) -> io::Result<Vec<FirewallHandle>>;
+    /// Блокирует всю сеть программы (входящие и исходящие соединения).
+    fn block_app(&mut self, _app: &std::path::Path) -> io::Result<FirewallHandle> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "блокировка программ не поддерживается"))
+    }
 }

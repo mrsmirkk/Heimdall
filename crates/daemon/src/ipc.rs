@@ -299,6 +299,43 @@ pub async fn dispatch(
             let removed = rx.await.map_err(|_| IpcError::Internal("фаервол остановлен".into()))?.map_err(internal)?;
             if removed { Ok(ResponseBody::Ack) } else { Err(IpcError::NotFound) }
         }
+        ClientRequest::BlockApp { path } => {
+            crate::scanner::check_path(&path)?;
+            check_block_app(&path)?;
+            let (reply, rx) = oneshot::channel();
+            send(&state.firewall_cmd, crate::firewall::FirewallCommand::BlockApp { path: path.clone(), reply }).await?;
+            rx.await.map_err(|_| IpcError::Internal("фаервол остановлен".into()))?.map_err(|e| IpcError::BadRequest(e.to_string()))?;
+            tracing::info!(app = %path.display(), account = ?client.account, "сеть программы заблокирована");
+            let account = client.account.clone().unwrap_or_default();
+            let _ = state
+                .alerts
+                .send(audit_alert_of(
+                    heimdall_core::alert::AlertKind::MaliciousConnection,
+                    "Сеть программы заблокирована",
+                    format!("Программе запрещены все соединения: {}. Учётная запись: {account}.", path.display()),
+                ))
+                .await;
+            Ok(ResponseBody::Ack)
+        }
+        ClientRequest::UnblockApp { path } => {
+            let (reply, rx) = oneshot::channel();
+            send(&state.firewall_cmd, crate::firewall::FirewallCommand::UnblockApp { path: path.clone(), reply }).await?;
+            let removed = rx.await.map_err(|_| IpcError::Internal("фаервол остановлен".into()))?.map_err(internal)?;
+            if !removed {
+                return Err(IpcError::NotFound);
+            }
+            tracing::info!(app = %path.display(), account = ?client.account, "сеть программы разблокирована");
+            let account = client.account.clone().unwrap_or_default();
+            let _ = state
+                .alerts
+                .send(audit_alert_of(
+                    heimdall_core::alert::AlertKind::MaliciousConnection,
+                    "Сеть программы разблокирована",
+                    format!("Программе снова разрешены соединения: {}. Учётная запись: {account}.", path.display()),
+                ))
+                .await;
+            Ok(ResponseBody::Ack)
+        }
         ClientRequest::ListFirewallRules => {
             let (reply, rx) = oneshot::channel();
             send(&state.firewall_cmd, crate::firewall::FirewallCommand::List(reply)).await?;
@@ -413,9 +450,37 @@ pub async fn dispatch(
             let _ = state.feed_trigger.try_send(FeedTrigger::All);
             Ok(ResponseBody::Ack)
         }
-        ClientRequest::ImportOfflineBundle { path } => {
-            crate::feed_updater::import_offline_bundle(&path).await.map_err(internal)?;
-            Ok(ResponseBody::Ack)
+        ClientRequest::ImportFeedFile { source_id, path } => {
+            crate::scanner::check_path(&path)?;
+            if !state.config.load().feeds.sources.iter().any(|s| s.id == source_id) {
+                return Err(IpcError::NotFound);
+            }
+            // Файл открывается от имени клиента: через службу нельзя подсунуть
+            // то, что сам пользователь прочитать не может.
+            let token = client.token.clone().ok_or_else(|| IpcError::AccessDenied("клиент не опознан".into()))?;
+            let open_path = path.clone();
+            let file = tokio::task::spawn_blocking(move || token.run_as(|| std::fs::File::open(&open_path)))
+                .await
+                .map_err(|e| IpcError::Internal(e.to_string()))?
+                .map_err(|e| IpcError::Internal(e.to_string()))?
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => IpcError::NotFound,
+                    std::io::ErrorKind::PermissionDenied => {
+                        IpcError::AccessDenied(format!("у вашей учётной записи нет прав на чтение {}", path.display()))
+                    }
+                    _ => IpcError::BadRequest(e.to_string()),
+                })?;
+            if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                return Err(IpcError::BadRequest("нужен файл, а не папка".into()));
+            }
+            let (reply, rx) = oneshot::channel();
+            send(&state.feed_trigger, FeedTrigger::Import { source_id: source_id.clone(), file, reply }).await?;
+            let items = rx
+                .await
+                .map_err(|_| IpcError::Internal("обновление баз остановлено".into()))?
+                .map_err(|e| IpcError::BadRequest(format!("файл не подошёл: {e}")))?;
+            tracing::info!(source = %source_id, items, account = ?client.account, "импорт базы из файла");
+            Ok(ResponseBody::FeedImported { items })
         }
         ClientRequest::SetFeedAuthKey { source_id, key } => {
             let cfg = state.config.load();
@@ -436,10 +501,39 @@ pub async fn dispatch(
         ClientRequest::GetConfig => Ok(ResponseBody::Config(Box::new((**state.config.load()).clone()))),
         ClientRequest::SetConfig(cfg) => {
             let mut cfg = *cfg;
-            crate::config::normalize(&mut cfg);
+            crate::config::normalize(&mut cfg).map_err(IpcError::BadRequest)?;
             crate::config::save(&state.paths.config_file, &cfg).map_err(internal)?;
             tracing::info!(account = ?client.account, virustotal = cfg.virustotal.enabled, "конфигурация изменена");
+            let old = state.config.load_full();
+            // Выключенный или удалённый источник перестаёт влиять на проверки сразу.
+            let gone: Vec<String> = old
+                .feeds
+                .sources
+                .iter()
+                .filter(|o| o.enabled && !cfg.feeds.sources.iter().any(|n| n.id == o.id && n.enabled))
+                .map(|o| o.id.clone())
+                .collect();
+            let added = cfg.feeds.sources.iter().any(|n| n.enabled && !old.feeds.sources.iter().any(|o| o.id == n.id && o.enabled));
             state.config.store(Arc::new(cfg));
+            for id in &gone {
+                match state.storage.purge_feed_source(id.clone()).await {
+                    Ok(yara) => {
+                        if let Some(p) = yara {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        tracing::info!(source = %id, "записи источника удалены");
+                    }
+                    Err(e) => tracing::error!(source = %id, error = %e, "удаление записей источника"),
+                }
+            }
+            if !gone.is_empty()
+                && let Err(e) = state.intel.reload(&state.storage).await
+            {
+                tracing::error!(error = %e, "перезагрузка индикаторов в память");
+            }
+            if added {
+                let _ = state.feed_trigger.try_send(FeedTrigger::All);
+            }
             Ok(ResponseBody::Ack)
         }
     }
@@ -447,6 +541,24 @@ pub async fn dispatch(
 
 async fn send<T>(tx: &mpsc::Sender<T>, cmd: T) -> Result<(), IpcError> {
     tx.send(cmd).await.map_err(|_| IpcError::Internal("модуль демона остановлен".into()))
+}
+
+/// Системные программы Windows и сам Heimdall блокировать нельзя: без сети у
+/// `svchost.exe` перестанут работать DNS, обновления и вход в домен.
+fn check_block_app(path: &std::path::Path) -> Result<(), IpcError> {
+    let lower = path.to_string_lossy().to_lowercase().replace('/', "\\");
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()).to_lowercase();
+    if lower.starts_with(&format!("{}\\", windir.trim_end_matches('\\'))) {
+        return Err(IpcError::BadRequest("системные программы Windows блокировать нельзя — это нарушит работу сети".into()));
+    }
+    let own = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_string_lossy().to_lowercase()));
+    if own.is_some_and(|d| lower.starts_with(&format!("{}\\", d.trim_end_matches('\\')))) {
+        return Err(IpcError::BadRequest("Heimdall нельзя заблокировать им самим".into()));
+    }
+    if !lower.ends_with(".exe") {
+        return Err(IpcError::BadRequest("блокировать можно только программу (.exe)".into()));
+    }
+    Ok(())
 }
 
 /// Блокировка всего интернета одной кнопкой или loopback сломает систему — не даём.
@@ -604,9 +716,18 @@ async fn edit_autorun(
 
 /// Запись о действии пользователя: сведения, уже прочитана.
 fn audit_alert(title: impl Into<String>, details: String) -> heimdall_core::alert::SecurityAlert {
-    use heimdall_core::alert::{AlertKind, DedupKey, SecurityAlert, Severity};
+    audit_alert_of(heimdall_core::alert::AlertKind::AutorunChanged, title, details)
+}
+
+/// Запись аудита: сведения, уже прочитана — для журнала, а не для внимания.
+fn audit_alert_of(
+    kind: heimdall_core::alert::AlertKind,
+    title: impl Into<String>,
+    details: String,
+) -> heimdall_core::alert::SecurityAlert {
+    use heimdall_core::alert::{DedupKey, SecurityAlert, Severity};
     let now = heimdall_core::Timestamp::now();
-    let mut a = SecurityAlert::new(Severity::Info, AlertKind::AutorunChanged, title, DedupKey::Custom(format!("audit:{}", uuid::Uuid::new_v4())), now);
+    let mut a = SecurityAlert::new(Severity::Info, kind, title, DedupKey::Custom(format!("audit:{}", uuid::Uuid::new_v4())), now);
     a.details = details;
     a.acknowledged = true;
     a

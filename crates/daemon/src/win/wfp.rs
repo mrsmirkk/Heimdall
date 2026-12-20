@@ -14,7 +14,9 @@ use heimdall_core::platform::{Firewall, FirewallHandle};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{FWP_E_FILTER_NOT_FOUND, HANDLE};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmProviderAdd0, FwpmSubLayerAdd0,
+    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmFreeMemory0,
+    FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmSubLayerAdd0, FWPM_CONDITION_ALE_APP_ID, FWP_BYTE_BLOB,
+    FWP_BYTE_BLOB_TYPE,
     FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_CONDITION_IP_REMOTE_ADDRESS,
     FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
     FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
@@ -172,6 +174,37 @@ impl WfpFirewall {
         Ok(FirewallHandle(ids))
     }
 
+    /// Фильтры по идентификатору приложения (путь в виде NT-устройства) на все
+    /// четыре слоя ALE: программа не откроет и не примет ни одного соединения.
+    fn block_app_inner(&self, app: &std::path::Path) -> io::Result<FirewallHandle> {
+        let label = format!("Heimdall block app {}", app.display());
+        let path = wide(&app.to_string_lossy());
+        let mut blob: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
+        // SAFETY: строка завершена нулём; память blob освобождает FwpmFreeMemory0.
+        check(unsafe { FwpmGetAppIdFromFileName0(path.as_ptr(), &mut blob) })?;
+        let mut ids = Vec::with_capacity(4);
+        let res = (|| {
+            // SAFETY: объединение заполняется согласно `type`; blob жив до освобождения ниже.
+            let mut cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+            cond.fieldKey = FWPM_CONDITION_ALE_APP_ID;
+            cond.matchType = FWP_MATCH_EQUAL;
+            cond.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
+            cond.conditionValue.Anonymous.byteBlob = blob;
+            for layer in [
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+            ] {
+                ids.push(self.add_filter(layer, &mut cond, &label)?);
+            }
+            Ok(())
+        })();
+        // SAFETY: blob выделен FwpmGetAppIdFromFileName0.
+        unsafe { FwpmFreeMemory0(&mut blob as *mut *mut FWP_BYTE_BLOB as *mut *mut core::ffi::c_void) };
+        res.map(|()| FirewallHandle(ids))
+    }
+
     fn remove_inner(&self, handle: &FirewallHandle) -> io::Result<()> {
         for &id in &handle.0 {
             // SAFETY: движок открыт; несуществующий id — не ошибка.
@@ -200,6 +233,10 @@ impl Firewall for WfpFirewall {
             }
             add.iter().map(|&(a, p)| fw.block_inner(a, p)).collect()
         })
+    }
+
+    fn block_app(&mut self, app: &std::path::Path) -> io::Result<FirewallHandle> {
+        self.in_transaction(|fw| fw.block_app_inner(app))
     }
 }
 
@@ -233,5 +270,12 @@ mod tests {
         }
         // Повторное удаление — не ошибка (FWP_E_FILTER_NOT_FOUND).
         fw.remove(&batch[0]).unwrap();
+
+        // Блокировка программы: четыре слоя ALE.
+        let notepad = std::path::Path::new(r"C:\Windows\System32\notepad.exe");
+        let app = fw.block_app(notepad).unwrap();
+        assert_eq!(app.0.len(), 4);
+        fw.remove(&app).unwrap();
+        assert!(fw.block_app(std::path::Path::new(r"C:\no\such\app.exe")).is_err());
     }
 }

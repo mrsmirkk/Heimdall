@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, IsProcessCritical, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
 };
-use windows_sys::Win32::Security::TOKEN_QUERY;
+use windows_sys::Win32::Security::{GetTokenInformation, TokenPrivileges, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_PRIVILEGES, TOKEN_QUERY};
 
 use super::{filetime_to_timestamp, filetime_u64, from_wide, last_error, owned};
 
@@ -141,6 +141,39 @@ fn owner(h: HANDLE) -> Option<String> {
     }
 }
 
+/// `SE_LOCK_MEMORY_PRIVILEGE` (winnt.h): младшая часть LUID привилегии фиксирована.
+const SE_LOCK_MEMORY_PRIVILEGE: u32 = 4;
+
+/// Включена ли у процесса привилегия блокировки страниц в памяти (Large Pages).
+pub fn large_pages_enabled(pid: u32) -> bool {
+    let Ok(process) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else { return false };
+    let mut token = std::ptr::null_mut();
+    // SAFETY: токен сразу оборачивается; буфер выровнен под TOKEN_PRIVILEGES (u64).
+    unsafe {
+        if OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let Some(token) = owned(token) else { return false };
+        let mut len = 0u32;
+        GetTokenInformation(token.as_raw_handle(), TokenPrivileges, std::ptr::null_mut(), 0, &mut len);
+        if len == 0 || len > 64 * 1024 {
+            return false;
+        }
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        if GetTokenInformation(token.as_raw_handle(), TokenPrivileges, buf.as_mut_ptr().cast(), len, &mut len) == 0 {
+            return false;
+        }
+        let tp = buf.as_ptr().cast::<TOKEN_PRIVILEGES>();
+        let count = (*tp).PrivilegeCount as usize;
+        let first = std::ptr::addr_of!((*tp).Privileges).cast::<LUID_AND_ATTRIBUTES>();
+        let max = (len as usize - std::mem::size_of::<u32>()) / std::mem::size_of::<LUID_AND_ATTRIBUTES>();
+        (0..count.min(max)).any(|i| {
+            let p = &*first.add(i);
+            p.Luid.HighPart == 0 && p.Luid.LowPart == SE_LOCK_MEMORY_PRIVILEGE && p.Attributes & SE_PRIVILEGE_ENABLED != 0
+        })
+    }
+}
+
 fn open(pid: u32, access: u32) -> io::Result<OwnedHandle> {
     // SAFETY: хэндл сразу оборачивается.
     unsafe { owned(OpenProcess(access, 0, pid)) }.ok_or_else(last_error)
@@ -153,6 +186,10 @@ impl Default for WinProcessSource {
 }
 
 impl ProcessSource for WinProcessSource {
+    fn large_pages(&mut self, pid: u32) -> bool {
+        large_pages_enabled(pid)
+    }
+
     fn snapshot(&mut self) -> io::Result<Vec<ProcessInfo>> {
         let entries = toolhelp()?;
         let now = Instant::now();
@@ -289,6 +326,13 @@ pub fn start_time(pid: u32) -> Option<Timestamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_pages_off_for_ordinary_and_missing_processes() {
+        // Обычному процессу SeLockMemoryPrivilege не выдаётся и не включается.
+        assert!(!large_pages_enabled(std::process::id()));
+        assert!(!large_pages_enabled(u32::MAX - 3));
+    }
 
     #[test]
     fn snapshot_contains_current_process_with_details() {

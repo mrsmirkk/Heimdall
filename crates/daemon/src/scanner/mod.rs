@@ -501,6 +501,7 @@ impl ScanService {
                 pe,
                 not_pe,
                 inspected_at: Timestamp::now(),
+                strings: heimdall_core::inspect::extract_strings(&data),
                 path,
             })
         })

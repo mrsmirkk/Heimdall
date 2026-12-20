@@ -115,8 +115,6 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .flex()
         .flex_col()
         .gap_3()
-        .size_full()
-        .overflow_y_scroll()
         .child(actions)
         .children(state.scan_job.as_ref().map(|job| job_card(c, state, job, cx)))
         .children(state.inspection.as_ref().map(|i| super::inspector::card(c, state, i, cx)))

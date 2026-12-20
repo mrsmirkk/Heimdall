@@ -23,7 +23,7 @@ use heimdall_core::Timestamp;
 use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use reqwest::StatusCode;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::intel::IntelStore;
 use crate::secrets::{self, Secrets};
@@ -37,12 +37,14 @@ const OFFLINE_RETRY: Duration = Duration::from_secs(5 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum FeedTrigger {
     /// Кнопка «Обновить сейчас» — все включённые источники, игнорируя расписание.
     All,
     /// Один источник (например, сразу после ввода ключа доступа).
     One(String),
+    /// Офлайн-импорт: файл уже открыт от имени клиента (права проверены при открытии).
+    Import { source_id: String, file: std::fs::File, reply: oneshot::Sender<Result<u64, String>> },
 }
 
 #[derive(Debug)]
@@ -127,6 +129,14 @@ impl FeedUpdater {
                 Some(t) = triggers.recv() => match t {
                     FeedTrigger::All => self.update_due(true, None).await,
                     FeedTrigger::One(id) => self.update_due(true, Some(id)).await,
+                    FeedTrigger::Import { source_id, file, reply } => {
+                        let res = self.import(&source_id, file).await;
+                        match &res {
+                            Ok(items) => tracing::info!(source = %source_id, items, "база импортирована из файла"),
+                            Err(e) => tracing::warn!(source = %source_id, error = %e, "импорт базы отклонён"),
+                        }
+                        let _ = reply.send(res.map_err(|e| e.to_string()));
+                    }
                 },
                 _ = shutdown.changed() => break,
             }
@@ -255,15 +265,60 @@ impl FeedUpdater {
         let tmp = self.tmp_dir.join(format!("{}.{}.part", source.id, uuid::Uuid::new_v4()));
         let _guard = TempFile(tmp.clone());
         download_to(resp, &tmp, source.max_bytes).await?;
+        self.apply_file(source, &tmp, etag, last_modified, interval).await
+    }
 
+    /// Офлайн-импорт: копирует файл во временный и прогоняет тот же конвейер
+    /// проверки и применения, что и скачанный. Ключ доступа и сеть не нужны;
+    /// источник может быть выключен (например, тяжёлый полный дамп).
+    async fn import(&self, source_id: &str, file: std::fs::File) -> Result<u64, FeedError> {
+        let config = self.config.load_full();
+        let source = config
+            .feeds
+            .sources
+            .iter()
+            .find(|s| s.id == source_id)
+            .ok_or_else(|| anyhow::anyhow!("источник {source_id} не найден"))?;
+        tokio::fs::create_dir_all(&self.tmp_dir).await.context("каталог временных файлов")?;
+        let tmp = self.tmp_dir.join(format!("{}.{}.part", source.id, uuid::Uuid::new_v4()));
+        let _guard = TempFile(tmp.clone());
+        let (dst, limit) = (tmp.clone(), source.max_bytes);
+        tokio::task::spawn_blocking(move || copy_limited(file, &dst, limit))
+            .await
+            .map_err(|e| anyhow::anyhow!("копирование прервано: {e}"))??;
+        let interval = Duration::from_secs(match source.schedule {
+            FeedSchedule::Light => config.feeds.light_interval_secs,
+            FeedSchedule::Heavy => config.feeds.heavy_interval_secs,
+        });
+        let items = match self.apply_file(source, &tmp, None, None, interval).await? {
+            UpdateOutcome::Updated { items } => items,
+            _ => 0,
+        };
+        if matches!(source.kind, FeedKind::NetIndicators { .. })
+            && let Err(e) = self.intel.reload(&self.storage).await
+        {
+            tracing::error!(error = %e, "перезагрузка индикаторов в память");
+        }
+        Ok(items)
+    }
+
+    /// Проверка и применение файла фида (скачанного или импортированного).
+    async fn apply_file(
+        &self,
+        source: &FeedSource,
+        tmp: &Path,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        interval: Duration,
+    ) -> Result<UpdateOutcome, FeedError> {
         if let FeedFormat::YaraZip { subdir } = &source.format {
-            let items = self.apply_yara(source, &tmp, subdir.clone(), etag, last_modified, interval).await?;
+            let items = self.apply_yara(source, tmp, subdir.clone(), etag, last_modified, interval).await?;
             return Ok(UpdateOutcome::Updated { items });
         }
 
         // Валидация — CPU-работа, уводим с рантайма.
         let (kind, format) = (source.kind.clone(), source.format.clone());
-        let path = tmp.clone();
+        let path = tmp.to_path_buf();
         let unpacked_limit = source.max_bytes.saturating_mul(UNPACK_RATIO);
         let (parsed, stats) = tokio::task::spawn_blocking(move || {
             let file = BufReader::new(std::fs::File::open(&path)?);
@@ -298,7 +353,7 @@ impl FeedUpdater {
         let (compiled, content_sha256) = tokio::task::spawn_blocking(move || -> Result<_, FeedError> {
             let bytes = std::fs::read(&path).context("чтение архива")?;
             let sha = heimdall_core::Sha256(<sha2::Sha256 as sha2::Digest>::digest(&bytes).into());
-            let compiled = crate::scanner::yara::compile_zip(std::io::Cursor::new(bytes), subdir.as_deref(), limit)?;
+            let compiled = crate::scanner::yara::compile_any(bytes, subdir.as_deref(), limit)?;
             Ok((compiled, sha))
         })
         .await
@@ -378,14 +433,19 @@ impl FeedUpdater {
     }
 }
 
-/// Офлайн-импорт (air-gapped).
-///
-/// Формат пакета (шаг 2): zip с `manifest.toml`
-/// (`[[feed]] source_id = "...", kind = ..., format = ..., file = "..."`) и
-/// файлами `.txt`/`.csv`/`.yar`. Каждый файл проходит тот же `parse_feed` и
-/// `FeedUpdater::apply`, YARA — компиляцию в памяти перед подменой.
-pub async fn import_offline_bundle(_path: &Path) -> anyhow::Result<()> {
-    anyhow::bail!("офлайн-импорт будет реализован на шаге 2 вместе с поддержкой zip")
+/// Копирует открытый файл во временный, не больше `limit` байт.
+fn copy_limited(file: std::fs::File, dst: &Path, limit: u64) -> Result<(), FeedError> {
+    use std::io::Read;
+    if file.metadata().context("размер файла")?.len() > limit {
+        return Err(FeedError::TooLarge { limit });
+    }
+    let mut out = std::fs::File::create(dst).context("создание временного файла")?;
+    // +1 байт: файл мог вырасти после проверки размера.
+    let copied = std::io::copy(&mut file.take(limit + 1), &mut out).context("копирование файла")?;
+    if copied > limit {
+        return Err(FeedError::TooLarge { limit });
+    }
+    Ok(())
 }
 
 /// Экранирует ключ для подстановки в сегмент пути URL (ключи abuse.ch — hex, но не доверяем).
@@ -433,5 +493,56 @@ async fn cleanup_partial(dir: &Path) {
         if entry.path().extension().is_some_and(|e| e == "part") {
             let _ = tokio::fs::remove_file(entry.path()).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn updater(dir: &Path) -> FeedUpdater {
+        let storage = Storage::open_in_memory().unwrap();
+        let config = Arc::new(ArcSwap::from_pointee(DaemonConfig::default()));
+        FeedUpdater::new(
+            storage.clone(),
+            Arc::new(IntelStore::default()),
+            config,
+            Secrets::new(storage),
+            dir.join("tmp"),
+            dir.join("yara"),
+        )
+        .unwrap()
+    }
+
+    fn file_with(dir: &Path, name: &str, body: &str) -> std::fs::File {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::File::open(p).unwrap()
+    }
+
+    #[tokio::test]
+    async fn offline_import_validates_and_applies_like_a_download() {
+        let dir = std::env::temp_dir().join(format!("heimdall-import-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let u = updater(&dir);
+
+        // Feodo: список IP. Источник без ключа, импорт не ходит в сеть.
+        let ips = "# feodo\n198.51.100.7\n203.0.113.9\n";
+        let n = u.import("feodo-ip", file_with(&dir, "ips.txt", ips)).await.unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(u.storage.feed_state("feodo-ip".into()).await.unwrap().item_count, 2);
+        assert_eq!(u.intel.snapshot().len(), 2, "индикаторы сразу в памяти");
+
+        // Мусор вместо списка — отклоняется, прошлые данные остаются.
+        assert!(u.import("feodo-ip", file_with(&dir, "junk.txt", "not an ip\nhello\nworld\n")).await.is_err());
+        assert_eq!(u.storage.feed_state("feodo-ip".into()).await.unwrap().item_count, 2);
+
+        // Одиночный файл YARA для источника-репозитория.
+        let rule = "rule Imported { strings: $a = \"HEIMDALL\" condition: $a }";
+        assert_eq!(u.import("yara-signature-base", file_with(&dir, "r.yar", rule)).await.unwrap(), 1);
+        assert!(dir.join("yara").join("yara-signature-base.yarc").exists());
+
+        assert!(u.import("no-such-source", file_with(&dir, "x.txt", ips)).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

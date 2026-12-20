@@ -70,7 +70,15 @@ const MAX_ALERTS: usize = 500;
 /// Как часто перечитывать состояние брандмауэра Windows.
 const FIREWALL_POLL: Duration = Duration::from_secs(10);
 
+/// Формат экспорта отчёта по файлу.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Html,
+    Markdown,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Screen {
     Overview,
     Protection,
@@ -81,12 +89,13 @@ pub enum Screen {
     Autorun,
     Quarantine,
     ScanHistory,
+    Feeds,
     Health,
     Settings,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 11] = [
+    pub const ALL: [Screen; 12] = [
         Screen::Overview,
         Screen::Protection,
         Screen::Events,
@@ -96,6 +105,7 @@ impl Screen {
         Screen::Autorun,
         Screen::Quarantine,
         Screen::ScanHistory,
+        Screen::Feeds,
         Screen::Health,
         Screen::Settings,
     ];
@@ -111,6 +121,7 @@ impl Screen {
             Screen::Autorun => "Автозагрузка",
             Screen::Quarantine => "Карантин",
             Screen::ScanHistory => "История проверок",
+            Screen::Feeds => "Источники баз",
             Screen::Health => "Здоровье устройства",
             Screen::Settings => "Настройки",
         }
@@ -120,7 +131,7 @@ impl Screen {
     /// «Защита от угроз › Сканер».
     pub fn parent(self) -> Option<Screen> {
         match self {
-            Screen::Scanner | Screen::Quarantine | Screen::ScanHistory => Some(Screen::Protection),
+            Screen::Scanner | Screen::Quarantine | Screen::ScanHistory | Screen::Feeds => Some(Screen::Protection),
             _ => None,
         }
     }
@@ -462,13 +473,15 @@ impl AppState {
                     self.fetch_scan_job(cx);
                 }
             }
-            Screen::Events => {}
+            Screen::Events | Screen::Feeds => {}
             // Ход и итог проверки — на карточке состояния.
             Screen::Protection => self.fetch_scan_job(cx),
             Screen::ScanHistory => self.fetch_scan_history(cx),
             Screen::Processes => {
                 self.system = crate::sysinfo::query();
                 self.fetch_details(cx);
+                // Для кнопки «Заблокировать / Разблокировать сеть».
+                self.fetch_rules(cx);
             }
             Screen::Network => {
                 self.poll_firewall(cx);
@@ -477,11 +490,7 @@ impl AppState {
                         s.connections = c;
                     }
                 });
-                self.fetch(Fetch::Rules, ClientRequest::ListFirewallRules, cx, |s, b| {
-                    if let ResponseBody::FirewallRules(r) = b {
-                        s.rules = r;
-                    }
-                });
+                self.fetch_rules(cx);
             }
             Screen::Autorun => self.fetch_baseline(cx),
             Screen::Scanner => {
@@ -729,6 +738,35 @@ impl AppState {
         });
     }
 
+    /// Правило фаервола для программы (кнопка «Заблокировать сеть» в панели процесса).
+    pub fn app_blocked(&self, path: &std::path::Path) -> bool {
+        self.rules.iter().any(|r| r.app.as_deref().is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str())))
+    }
+
+    pub fn block_app(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let text = format!("Сеть программы «{}» заблокирована", file_name(&path));
+        self.act(ClientRequest::BlockApp { path }, text, cx, |s, cx| {
+            s.in_flight.remove(&Fetch::Rules);
+            s.fetch_rules(cx);
+        });
+    }
+
+    pub fn unblock_app(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let text = format!("Сеть программы «{}» разблокирована", file_name(&path));
+        self.act(ClientRequest::UnblockApp { path }, text, cx, |s, cx| {
+            s.in_flight.remove(&Fetch::Rules);
+            s.fetch_rules(cx);
+        });
+    }
+
+    fn fetch_rules(&mut self, cx: &mut Context<Self>) {
+        self.fetch(Fetch::Rules, ClientRequest::ListFirewallRules, cx, |s, b| {
+            if let ResponseBody::FirewallRules(r) = b {
+                s.rules = r;
+            }
+        });
+    }
+
     // ───────────── Сканер ─────────────
 
     pub fn scan_running(&self) -> bool {
@@ -879,15 +917,23 @@ impl AppState {
     }
 
     /// Сохраняет отчёт туда, куда укажет пользователь (файл пишет UI от его имени).
-    pub fn export_report(&mut self, html: bool, cx: &mut Context<Self>) {
+    pub fn export_report(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
         let Some(report) = self.build_report() else { return };
-        let ext = if html { "html" } else { "json" };
+        let ext = match format {
+            ExportFormat::Html => "html",
+            ExportFormat::Markdown => "md",
+            ExportFormat::Json => "json",
+        };
         let name = report.suggested_name(ext);
         let dir = std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Documents")).unwrap_or_default();
         let rx = cx.prompt_for_new_path(&dir, Some(&name));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = rx.await else { return };
-            let text = if html { Ok(report.to_html()) } else { report.to_json().map_err(|e| e.to_string()) };
+            let text = match format {
+                ExportFormat::Html => Ok(report.to_html()),
+                ExportFormat::Markdown => Ok(report.to_markdown()),
+                ExportFormat::Json => report.to_json().map_err(|e| e.to_string()),
+            };
             let result = text.and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string()));
             let _ = this.update(cx, |s, cx| {
                 match result {
@@ -1052,6 +1098,66 @@ impl AppState {
 
     pub fn update_feeds(&mut self, cx: &mut Context<Self>) {
         self.act(ClientRequest::UpdateFeedsNow, "Обновление фидов запущено".into(), cx, |_, _| {});
+    }
+
+    fn feed_name(&self, id: &str) -> String {
+        self.daemon_config
+            .as_ref()
+            .and_then(|c| c.feeds.sources.iter().find(|s| s.id == id))
+            .map_or_else(|| id.to_owned(), |s| s.name.clone())
+    }
+
+    pub fn set_feed_enabled(&mut self, id: String, enabled: bool, cx: &mut Context<Self>) {
+        let name = self.feed_name(&id);
+        let text = if enabled { format!("«{name}» включён") } else { format!("«{name}» выключен, его записи удалены") };
+        self.update_daemon_config(text, cx, |d| {
+            if let Some(s) = d.feeds.sources.iter_mut().find(|s| s.id == id) {
+                s.enabled = enabled;
+            }
+        });
+    }
+
+    pub fn add_feed(&mut self, source: heimdall_core::config::FeedSource, cx: &mut Context<Self>) {
+        let text = format!("Источник «{}» добавлен, загрузка начнётся в течение минуты", source.name);
+        self.update_daemon_config(text, cx, |d| d.feeds.sources.push(source));
+    }
+
+    pub fn remove_feed(&mut self, id: String, cx: &mut Context<Self>) {
+        let text = format!("Источник «{}» удалён", self.feed_name(&id));
+        self.update_daemon_config(text, cx, |d| d.feeds.sources.retain(|s| s.id != id || s.builtin));
+    }
+
+    /// Офлайн-импорт: системный диалог выбора файла, затем проверка и применение службой.
+    pub fn pick_and_import_feed(&mut self, source_id: String, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Импортировать".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |s, cx| s.import_feed(source_id, path, cx));
+        })
+        .detach();
+    }
+
+    pub fn import_feed(&mut self, source_id: String, path: PathBuf, cx: &mut Context<Self>) {
+        let name = self.feed_name(&source_id);
+        self.set_notice(format!("«{name}»: проверка файла…"), false);
+        cx.notify();
+        self.request(ClientRequest::ImportFeedFile { source_id, path }, cx, move |s, result, cx| {
+            match result {
+                Ok(ResponseBody::FeedImported { items }) => {
+                    s.set_notice(format!("«{name}»: загружено из файла — {}", crate::format::count(items)), false)
+                }
+                Ok(_) => {}
+                Err(e) => s.set_notice(describe_error(&e), true),
+            }
+            s.in_flight.remove(&Fetch::Status);
+            s.refresh(cx);
+        });
     }
 
     pub fn set_feed_key(&mut self, source_id: String, key: String, cx: &mut Context<Self>) {

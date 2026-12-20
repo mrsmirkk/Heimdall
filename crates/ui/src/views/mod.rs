@@ -5,6 +5,7 @@
 
 mod autorun;
 mod events;
+mod feeds;
 mod health;
 mod inspector;
 mod network;
@@ -37,6 +38,8 @@ pub enum Confirm {
     Kill { pid: u32, name: String, alert_id: Option<uuid::Uuid> },
     AcceptBaseline { changes: usize },
     DeleteAutorun { entry: Box<heimdall_core::AutorunEntry> },
+    DeleteFeed { id: String, name: String },
+    BlockApp { path: std::path::PathBuf, name: String },
     Quarantine { path: std::path::PathBuf, alert_id: Option<uuid::Uuid> },
     Restore { id: uuid::Uuid, path: std::path::PathBuf },
     DeleteQuarantine { id: uuid::Uuid, name: String },
@@ -101,6 +104,9 @@ pub struct MainView {
     pub settings: settings::SettingsFields,
     pub events: events::EventsUi,
     pub autorun: autorun::AutorunUi,
+    pub feeds: feeds::FeedsUi,
+    /// Прокрутка страниц из карточек — своя у каждого экрана, с ползунком.
+    page_scroll: std::collections::HashMap<Screen, widgets::DivScroll>,
     /// Ширина области страницы в последнем кадре (для адаптивной вёрстки).
     pub content_w: f32,
     /// Высота окна в последнем кадре.
@@ -159,6 +165,8 @@ impl MainView {
             scan_path,
             events: events::EventsUi::default(),
             autorun: autorun::AutorunUi::default(),
+            feeds: feeds::FeedsUi::new(cx),
+            page_scroll: Screen::ALL.iter().map(|s| (*s, widgets::DivScroll::default())).collect(),
             content_w: 900.,
             viewport_h: 760.,
             narrow_menu: false,
@@ -478,6 +486,22 @@ impl MainView {
                 ),
                 "Убрать",
             ),
+            Confirm::BlockApp { path, name } => (
+                "Заблокировать сеть программы?",
+                Some(name.clone()),
+                format!(
+                    "{}: все входящие и исходящие соединения будут запрещены, в том числе после перезапуска. \
+                     Снять блокировку можно здесь же или во вкладке «Сеть и фаервол» › «Правила».",
+                    path.display()
+                ),
+                "Заблокировать",
+            ),
+            Confirm::DeleteFeed { name, .. } => (
+                "Удалить источник?",
+                Some(name.clone()),
+                "Источник перестанет обновляться, а загруженные из него записи будут удалены из базы.".to_owned(),
+                "Удалить",
+            ),
             Confirm::Quarantine { path, .. } => (
                 "Переместить в карантин?",
                 Some(path.display().to_string()),
@@ -548,6 +572,14 @@ impl MainView {
                             Confirm::DeleteAutorun { entry } => {
                                 let entry = entry.clone();
                                 this.state.update(cx, |s, cx| s.edit_autorun(&entry, heimdall_core::AutorunAction::Delete, cx))
+                            }
+                            Confirm::BlockApp { path, .. } => {
+                                let path = path.clone();
+                                this.state.update(cx, |s, cx| s.block_app(path, cx))
+                            }
+                            Confirm::DeleteFeed { id, .. } => {
+                                let id = id.clone();
+                                this.state.update(cx, |s, cx| s.remove_feed(id, cx))
                             }
                             Confirm::Quarantine { path, alert_id } => {
                                 let (path, alert_id) = (path.clone(), *alert_id);
@@ -677,6 +709,7 @@ pub fn screen_icon(screen: Screen) -> Icon {
         Screen::Autorun => Icon::Autorun,
         Screen::Quarantine => Icon::Archive,
         Screen::ScanHistory => Icon::List,
+        Screen::Feeds => Icon::Database,
         Screen::Health => Icon::HeartPulse,
         Screen::Settings => Icon::Settings,
     }
@@ -693,6 +726,7 @@ fn screen_subtitle(screen: Screen) -> &'static str {
         Screen::Autorun => "Что запускается вместе с Windows и что изменилось",
         Screen::Quarantine => "Изолированные файлы: зашифрованы и не могут запуститься",
         Screen::ScanHistory => "Итоги последних завершённых проверок",
+        Screen::Feeds => "Откуда берутся базы угроз, свои источники и загрузка из файла",
         Screen::Health => "Батарея, диски и драйверы",
         Screen::Settings => "Внешний вид, уведомления, источники угроз и VirusTotal",
     }
@@ -732,8 +766,19 @@ impl Render for MainView {
                 Screen::Scanner => scanner::render(self, &c, state, cx),
                 Screen::Quarantine => quarantine::render(self, &c, state, cx),
                 Screen::ScanHistory => protection::render_history(self, &c, state, cx),
+                Screen::Feeds => feeds::render(self, &c, state, cx),
                 Screen::Health => health::render(self, &c, state, cx),
             }
+        };
+
+        // Страницы из карточек прокручиваются целиком, с ползунком; таблицы
+        // (процессы, сеть, события, автозагрузка) прокручивают свои списки сами.
+        let body = match self.page_scroll.get(&screen) {
+            // Офлайн показывается заглушка, кроме «Настроек».
+            Some(scroll) if screen_max_width(screen).is_some() && (state.connection != Connection::Offline || screen == Screen::Settings) => {
+                widgets::scroll_page(&c, SharedString::from(format!("page-{screen:?}")), body, scroll).into_any_element()
+            }
+            _ => body,
         };
 
         let sidebar = self.sidebar(&c, state, cx);

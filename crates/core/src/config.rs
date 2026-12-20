@@ -173,6 +173,25 @@ impl FeedSource {
         }
     }
 
+    /// Пользовательский источник: публичный (без ключа), список заменяется целиком.
+    /// Наборы YARA обновляются раз в сутки, остальное — по лёгкому расписанию.
+    pub fn custom(id: String, name: String, url: String, kind: FeedKind, format: FeedFormat) -> Self {
+        let schedule = if kind == FeedKind::YaraRules { FeedSchedule::Heavy } else { FeedSchedule::Light };
+        Self {
+            id,
+            name,
+            url,
+            kind,
+            format,
+            schedule,
+            update_mode: UpdateMode::Replace,
+            enabled: true,
+            builtin: false,
+            auth: None,
+            max_bytes: 64 * MIB,
+        }
+    }
+
     /// Встроенные источники.
     ///
     /// Проверено 19.12.2026:

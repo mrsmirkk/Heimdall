@@ -1,10 +1,10 @@
 //! Карточка инспектора на экране «Сканер»: структура PE, экспорт отчёта, песочница.
 
 use gpui::{div, prelude::*, px, AnyElement, Context, SharedString};
-use heimdall_core::inspect::{FileInspection, PeKind, PeReport};
+use heimdall_core::inspect::{FileInspection, FoundString, PeKind, PeReport, StringKind};
 
 use super::{Confirm, MainView};
-use crate::app::AppState;
+use crate::app::{AppState, ExportFormat};
 use crate::format;
 use crate::icons::Icon;
 use crate::theme::ThemeColors;
@@ -13,6 +13,8 @@ use crate::widgets::{self, Tone};
 /// Сколько DLL и имён экспорта показывать на экране (полный список — в отчёте).
 const SHOWN_DLLS: usize = 16;
 const SHOWN_EXPORTS: usize = 20;
+/// Сколько строк каждой группы показывать на экране.
+const SHOWN_STRINGS: usize = 25;
 
 pub fn card(c: &ThemeColors, state: &AppState, i: &FileInspection, cx: &Context<MainView>) -> AnyElement {
     let name = i.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -23,10 +25,13 @@ pub fn card(c: &ThemeColors, state: &AppState, i: &FileInspection, cx: &Context<
         .flex_wrap()
         .gap_2()
         .child(widgets::button_icon(c, "export-html", Icon::Download, "Экспорт HTML…", Tone::Accent).on_click(
-            cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.export_report(true, cx))),
+            cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.export_report(ExportFormat::Html, cx))),
         ))
-        .child(widgets::button_icon(c, "export-json", Icon::Download, "Экспорт JSON…", Tone::Neutral).on_click(
-            cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.export_report(false, cx))),
+        .child(widgets::button_icon(c, "export-md", Icon::Download, "Markdown…", Tone::Neutral).on_click(
+            cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.export_report(ExportFormat::Markdown, cx))),
+        ))
+        .child(widgets::button_icon(c, "export-json", Icon::Download, "JSON…", Tone::Neutral).on_click(
+            cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.export_report(ExportFormat::Json, cx))),
         ))
         .child(widgets::button(c, "inspect-close", "Закрыть", Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
             this.state.update(cx, |s, cx| {
@@ -73,7 +78,47 @@ pub fn card(c: &ThemeColors, state: &AppState, i: &FileInspection, cx: &Context<
         Some(pe) => card = card.child(pe_view(c, pe)),
         None => card = card.child(widgets::muted(c, i.not_pe.clone().unwrap_or_else(|| "не PE-файл".into()))),
     }
+    if !i.strings.is_empty() {
+        card = card.child(strings_view(c, &i.strings));
+    }
     card.into_any_element()
+}
+
+/// Строки файла по группам: заметные (адреса, реестр, команды) первыми.
+fn strings_view(c: &ThemeColors, strings: &[FoundString]) -> impl IntoElement {
+    let mut col = div().flex().flex_col().gap_2().child(subheading(format!("Строки: {}", strings.len()))).child(widgets::muted(
+        c,
+        "Текст, найденный в файле. Адреса и команды внутри программы — повод присмотреться, но не доказательство: \
+         автор файла может вписать что угодно.",
+    ));
+    let mut kinds: Vec<StringKind> = strings.iter().map(|s| s.kind).collect();
+    kinds.dedup();
+    for kind in kinds {
+        let items: Vec<&FoundString> = strings.iter().filter(|s| s.kind == kind).collect();
+        let tone = match kind {
+            StringKind::Url | StringKind::Ip | StringKind::Command => Some(Tone::Warn),
+            _ => None,
+        };
+        let mut group = div().flex().flex_col().gap(px(2.)).child(
+            div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_muted).child(format!("{} · {}", kind.title(), items.len())),
+        );
+        for s in items.iter().take(SHOWN_STRINGS) {
+            group = group.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .font_family(widgets::MONO_FONT)
+                    .text_color(tone.map_or(c.text_primary, |t| t.color(c)))
+                    .child(s.text.clone()),
+            );
+        }
+        if items.len() > SHOWN_STRINGS {
+            group = group.child(widgets::muted(c, format!("и ещё {} — полный список в экспорте", items.len() - SHOWN_STRINGS)));
+        }
+        col = col.child(group);
+    }
+    col
 }
 
 fn pe_view(c: &ThemeColors, pe: &PeReport) -> impl IntoElement {

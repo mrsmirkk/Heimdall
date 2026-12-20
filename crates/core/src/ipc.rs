@@ -34,7 +34,7 @@ use crate::time::Timestamp;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\heimdall.ipc.v1";
 /// 2 — сканер по запросу (шаг 4).
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 /// Верхняя граница кадра: защищает демон от выделения гигабайт памяти по
 /// злонамеренному заголовку.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
@@ -100,6 +100,9 @@ pub enum ClientRequest {
     /// Заблокировать адрес или сеть (`prefix` = `None` — один адрес).
     BlockRemote { ip: IpAddr, prefix: Option<u8> },
     UnblockRemote { ip: IpAddr, prefix: Option<u8> },
+    /// Запретить программе любые сетевые соединения (кнопка «Заблокировать сеть»).
+    BlockApp { path: PathBuf },
+    UnblockApp { path: PathBuf },
     ListFirewallRules,
     /// Добавить исполняемый файл в список доверенных (кнопка «Разрешить»).
     AllowExecutable { path: PathBuf, sha256: Sha256 },
@@ -154,7 +157,10 @@ pub enum ClientRequest {
 
     UpdateFeedsNow,
     /// Офлайн-импорт архива баз (air-gapped).
-    ImportOfflineBundle { path: PathBuf },
+    /// Офлайн-импорт (без сети): файл в том же формате, что отдаёт источник
+    /// (`recent.csv`, zip-архив правил YARA, список IP…), проходит ту же проверку
+    /// и атомарную подмену, что и скачанный. Служба читает файл от имени клиента.
+    ImportFeedFile { source_id: String, path: PathBuf },
 
     VtCheckHash { sha256: Sha256 },
     /// Поставить хеш в очередь до появления сети.
@@ -213,9 +219,11 @@ impl ClientRequest {
 
             BlockRemote { .. }
             | UnblockRemote { .. }
+            | BlockApp { .. }
+            | UnblockApp { .. }
             | AllowExecutable { .. }
             | AcceptBaseline
-            | ImportOfflineBundle { .. }
+            | ImportFeedFile { .. }
             | VtSetApiKey { .. }
             | SetFeedAuthKey { .. }
             | SetConfig(_) => Privilege::Admin,
@@ -333,8 +341,12 @@ pub enum FirewallRuleOrigin {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallRuleInfo {
+    /// Для правила программы — `0.0.0.0/0` (не используется).
     pub remote: IpAddr,
     pub prefix: u8,
+    /// Правило для программы: вся её сеть заблокирована.
+    #[serde(default)]
+    pub app: Option<PathBuf>,
     pub origin: FirewallRuleOrigin,
     /// Правило реально установлено в WFP (а не только сохранено в БД).
     pub active: bool,
@@ -381,6 +393,8 @@ pub enum ResponseBody {
     VtQueued,
     Config(Box<DaemonConfig>),
     FirewallRules(Vec<FirewallRuleInfo>),
+    /// Импорт применён: сколько записей (или правил YARA) в источнике.
+    FeedImported { items: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

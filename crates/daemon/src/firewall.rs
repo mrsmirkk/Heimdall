@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -22,6 +23,8 @@ use crate::storage::{category_code, Storage};
 pub enum FirewallCommand {
     Block { ip: IpAddr, prefix: Option<u8>, reply: oneshot::Sender<anyhow::Result<()>> },
     Unblock { ip: IpAddr, prefix: Option<u8>, reply: oneshot::Sender<anyhow::Result<bool>> },
+    BlockApp { path: PathBuf, reply: oneshot::Sender<anyhow::Result<()>> },
+    UnblockApp { path: PathBuf, reply: oneshot::Sender<anyhow::Result<bool>> },
     List(oneshot::Sender<anyhow::Result<Vec<FirewallRuleInfo>>>),
 }
 
@@ -43,6 +46,27 @@ fn parse_remote(s: &str) -> Option<(IpAddr, u8)> {
         }
     };
     Some((ip, prefix))
+}
+
+/// Правило программы хранится в той же колонке `remote` с префиксом.
+const APP_PREFIX: &str = "app:";
+
+pub fn app_key(path: &std::path::Path) -> String {
+    format!("{APP_PREFIX}{}", path.display())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Target {
+    Net(IpAddr, u8),
+    App(PathBuf),
+}
+
+fn parse_target(s: &str) -> Option<Target> {
+    match s.strip_prefix(APP_PREFIX) {
+        Some(p) if !p.is_empty() => Some(Target::App(PathBuf::from(p))),
+        Some(_) => None,
+        None => parse_remote(s).map(|(ip, p)| Target::Net(ip, p)),
+    }
 }
 
 fn origin_info(origin: &str) -> FirewallRuleOrigin {
@@ -85,19 +109,40 @@ impl FirewallService {
     /// Приводит установленные правила к списку из БД.
     async fn reconcile(&mut self) -> anyhow::Result<()> {
         let rows = self.storage.firewall_rules().await?;
-        let desired: HashMap<RuleKey, (IpAddr, u8)> = rows
+        let desired: HashMap<RuleKey, Target> = rows
             .into_iter()
-            .filter_map(|r| parse_remote(&r.remote).map(|net| ((r.remote, r.origin), net)))
+            .filter_map(|r| parse_target(&r.remote).map(|t| ((r.remote, r.origin), t)))
             .collect();
         let remove_keys: Vec<RuleKey> = self.installed.keys().filter(|k| !desired.contains_key(*k)).cloned().collect();
-        let add: Vec<(RuleKey, (IpAddr, u8))> =
+        let mut add: Vec<(RuleKey, Target)> =
             desired.into_iter().filter(|(k, _)| !self.installed.contains_key(k)).collect();
         if remove_keys.is_empty() && add.is_empty() {
             return Ok(());
         }
+        // Сначала адреса (одной транзакцией), затем программы — в том же порядке, что и handles.
+        add.sort_by_key(|(_, t)| matches!(t, Target::App(_)));
         let remove_handles: Vec<FirewallHandle> = remove_keys.iter().filter_map(|k| self.installed.get(k).cloned()).collect();
-        let nets: Vec<(IpAddr, u8)> = add.iter().map(|(_, n)| *n).collect();
-        match self.with_fw(move |fw| fw.apply_batch(&nets, &remove_handles)).await {
+        let nets: Vec<(IpAddr, u8)> =
+            add.iter().filter_map(|(_, t)| if let Target::Net(ip, p) = t { Some((*ip, *p)) } else { None }).collect();
+        let apps: Vec<PathBuf> =
+            add.iter().filter_map(|(_, t)| if let Target::App(p) = t { Some(p.clone()) } else { None }).collect();
+        let applied = self
+            .with_fw(move |fw| {
+                let mut handles = fw.apply_batch(&nets, &remove_handles)?;
+                for app in &apps {
+                    // Файла программы больше нет — правило остаётся в БД, но не ставится.
+                    match fw.block_app(app) {
+                        Ok(h) => handles.push(h),
+                        Err(e) => {
+                            tracing::warn!(app = %app.display(), error = %e, "блокировка программы не установлена");
+                            handles.push(FirewallHandle::default());
+                        }
+                    }
+                }
+                Ok(handles)
+            })
+            .await;
+        match applied {
             None => Ok(()), // WFP недоступен: только БД
             Some(Ok(handles)) => {
                 for k in &remove_keys {
@@ -105,7 +150,9 @@ impl FirewallService {
                 }
                 let added = add.len();
                 for ((k, _), h) in add.into_iter().zip(handles) {
-                    self.installed.insert(k, h);
+                    if !h.0.is_empty() {
+                        self.installed.insert(k, h);
+                    }
                 }
                 tracing::info!(
                     added,
@@ -136,10 +183,14 @@ impl FirewallService {
             .await?
             .into_iter()
             .filter_map(|r| {
-                let (remote, prefix) = parse_remote(&r.remote)?;
+                let (remote, prefix, app) = match parse_target(&r.remote)? {
+                    Target::Net(ip, p) => (ip, p, None),
+                    Target::App(path) => (IpAddr::from([0, 0, 0, 0]), 0, Some(path)),
+                };
                 Some(FirewallRuleInfo {
                     remote,
                     prefix,
+                    app,
                     origin: origin_info(&r.origin),
                     active: self.installed.contains_key(&(r.remote.clone(), r.origin.clone())),
                     created_at: r.created_at,
@@ -177,6 +228,28 @@ impl FirewallService {
                     FirewallCommand::Unblock { ip, prefix, reply } => {
                         let res = async {
                             let removed = self.storage.delete_firewall_rule(remote_key(ip, prefix), "user".into()).await?;
+                            self.reconcile().await?;
+                            Ok(removed)
+                        }.await;
+                        let _ = reply.send(res);
+                    }
+                    FirewallCommand::BlockApp { path, reply } => {
+                        let res = async {
+                            self.storage.insert_firewall_rule(app_key(&path), "user".into()).await?;
+                            self.reconcile().await?;
+                            let key = (app_key(&path), "user".to_string());
+                            // Без WFP (нет прав) правило только сохранено — это не ошибка.
+                            if self.fw.is_some() && !self.installed.contains_key(&key) {
+                                self.storage.delete_firewall_rule(key.0, key.1).await?;
+                                anyhow::bail!("Windows не приняла правило для этой программы");
+                            }
+                            Ok(())
+                        }.await;
+                        let _ = reply.send(res);
+                    }
+                    FirewallCommand::UnblockApp { path, reply } => {
+                        let res = async {
+                            let removed = self.storage.delete_firewall_rule(app_key(&path), "user".into()).await?;
                             self.reconcile().await?;
                             Ok(removed)
                         }.await;
@@ -241,5 +314,47 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert!(list[0].active);
         assert_eq!(list[0].origin, FirewallRuleOrigin::User);
+    }
+
+    #[tokio::test]
+    async fn app_rules_are_installed_listed_and_removed() {
+        #[derive(Default, Clone)]
+        struct AppFw(Arc<Mutex<Vec<PathBuf>>>);
+        impl Firewall for AppFw {
+            fn block(&mut self, _: IpAddr, _: u8) -> std::io::Result<FirewallHandle> {
+                Ok(FirewallHandle(vec![1]))
+            }
+            fn remove(&mut self, _: &FirewallHandle) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn apply_batch(&mut self, add: &[(IpAddr, u8)], _: &[FirewallHandle]) -> std::io::Result<Vec<FirewallHandle>> {
+                Ok(add.iter().map(|_| FirewallHandle(vec![1])).collect())
+            }
+            fn block_app(&mut self, app: &std::path::Path) -> std::io::Result<FirewallHandle> {
+                if app.ends_with("missing.exe") {
+                    return Err(std::io::ErrorKind::NotFound.into());
+                }
+                self.0.lock().unwrap().push(app.to_path_buf());
+                Ok(FirewallHandle(vec![7, 8, 9, 10]))
+            }
+        }
+        let storage = Storage::open_in_memory().unwrap();
+        let fake = AppFw::default();
+        let mut svc =
+            FirewallService::new(Some(Box::new(fake.clone())), storage, Arc::new(ArcSwap::from_pointee(DaemonConfig::default())));
+        let app = PathBuf::from(r"C:\Tools\miner.exe");
+        svc.storage.insert_firewall_rule(app_key(&app), "user".into()).await.unwrap();
+        svc.storage.insert_firewall_rule("203.0.113.7".into(), "user".into()).await.unwrap();
+        svc.storage.insert_firewall_rule(app_key(std::path::Path::new(r"C:\gone\missing.exe")), "user".into()).await.unwrap();
+        svc.reconcile().await.unwrap();
+        assert_eq!(fake.0.lock().unwrap().as_slice(), std::slice::from_ref(&app));
+
+        let list = svc.list().await.unwrap();
+        let rule = list.iter().find(|r| r.app.as_ref() == Some(&app)).unwrap();
+        assert!(rule.active);
+        let missing = list.iter().find(|r| r.app.as_ref().is_some_and(|p| p.ends_with("missing.exe"))).unwrap();
+        assert!(!missing.active, "файла нет — правило сохранено, но не установлено");
+        assert!(list.iter().any(|r| r.app.is_none() && r.active));
+        assert_eq!(parse_target("app:"), None);
     }
 }

@@ -22,8 +22,6 @@ pub fn render(_view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
         .flex()
         .flex_col()
         .gap_3()
-        .size_full()
-        .overflow_y_scroll()
         .child(summary_card(c, state, cx));
     if let Some(h) = &state.device_health {
         if !h.batteries.is_empty() {

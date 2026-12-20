@@ -55,8 +55,6 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .flex()
         .flex_col()
         .gap_3()
-        .size_full()
-        .overflow_y_scroll()
         .child(realtime_card(c, state, cx))
         .child(theme_card(c, state, cx))
         .child(behaviour_card(c, state, cx))

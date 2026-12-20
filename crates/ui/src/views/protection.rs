@@ -23,11 +23,9 @@ pub fn render(_view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
         .flex()
         .flex_col()
         .gap_3()
-        .size_full()
-        .overflow_y_scroll()
         .child(status_card(c, state, now, cx));
     if let Some(st) = state.status.as_ref() {
-        page = page.child(settings_card(c, state, st, cx)).child(updates_card(c, st, now, cx)).child(vt_card(c, st, cx));
+        page = page.child(settings_card(c, state, st, cx)).child(updates_card(c, state, st, now, cx)).child(vt_card(c, st, cx));
     }
     page.into_any_element()
 }
@@ -204,7 +202,7 @@ fn outcome(job: &ScanJobStatus) -> (Tone, String) {
 
 /// Подстраница «История проверок».
 pub fn render_history(_view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
-    div().id("scan-history").size_full().overflow_y_scroll().child(history_card(c, state, now(), cx)).into_any_element()
+    div().id("scan-history").child(history_card(c, state, now(), cx)).into_any_element()
 }
 
 /// Журнал проверок: последние завершённые проверки, новые сверху.
@@ -307,7 +305,7 @@ fn settings_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, cx: &Cont
         .child(links(c, vec![("settings", "Управление настройками".into(), Screen::Settings)], cx))
 }
 
-fn updates_card(c: &ThemeColors, st: &DaemonStatus, now: Timestamp, cx: &Context<MainView>) -> impl IntoElement {
+fn updates_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, now: Timestamp, cx: &Context<MainView>) -> impl IntoElement {
     let errors = st.feeds.iter().filter(|f| f.last_error.is_some()).count();
     let latest = st.feeds.iter().filter_map(|f| f.last_success).max();
     let (tone, lead) = if st.feeds.is_empty() || latest.is_none() {
@@ -329,8 +327,12 @@ fn updates_card(c: &ThemeColors, st: &DaemonStatus, now: Timestamp, cx: &Context
         if i > 0 {
             sources = sources.child(widgets::divider(c));
         }
+        let source = state.daemon_config.as_ref().and_then(|cfg| cfg.feeds.sources.iter().find(|s| s.id == f.source_id));
+        let yara = source.is_some_and(|s| s.kind == heimdall_core::config::FeedKind::YaraRules);
+        let name = source.map_or_else(|| f.source_id.clone(), |s| s.name.clone());
         let n = f.item_count as usize;
-        let items = plural(n, "запись", "записи", "записей").replacen(&n.to_string(), &format::count(f.item_count), 1);
+        let items = if yara { plural(n, "правило", "правила", "правил") } else { plural(n, "запись", "записи", "записей") }
+            .replacen(&n.to_string(), &format::count(f.item_count), 1);
         sources = sources.child(
             div()
                 .flex()
@@ -339,7 +341,7 @@ fn updates_card(c: &ThemeColors, st: &DaemonStatus, now: Timestamp, cx: &Context
                 .py(px(6.))
                 .text_sm()
                 .child(widgets::dot(dot_tone.color(c), 8.))
-                .child(div().w(px(220.)).flex_shrink_0().text_color(c.text_primary).child(f.source_id.clone()))
+                .child(div().w(px(260.)).flex_shrink_0().min_w_0().truncate().text_color(c.text_primary).child(name))
                 .child(div().w(px(130.)).flex_shrink_0().text_color(c.text_muted).child(items))
                 .child(
                     div()
@@ -359,7 +361,14 @@ fn updates_card(c: &ThemeColors, st: &DaemonStatus, now: Timestamp, cx: &Context
             widgets::small_button_icon(c, "prot-feeds", Icon::Refresh, "Проверить обновления", Tone::Neutral)
                 .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.update_feeds(cx)))),
         ))
-        .child(links(c, vec![("keys", "Ключи доступа к источникам".into(), Screen::Settings)], cx))
+        .child(links(
+            c,
+            vec![
+                ("feeds", "Источники баз и импорт из файла".into(), Screen::Feeds),
+                ("keys", "Ключи доступа к источникам".into(), Screen::Settings),
+            ],
+            cx,
+        ))
 }
 
 /// VirusTotal — только по желанию пользователя: выключенный — это норма, а не предупреждение.

@@ -42,8 +42,6 @@ pub fn render(_view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
         .flex()
         .flex_col()
         .gap_3()
-        .size_full()
-        .overflow_y_scroll()
         .child(intro)
         .child(list)
         .into_any_element()

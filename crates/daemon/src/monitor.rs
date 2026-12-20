@@ -49,6 +49,8 @@ struct CpuTrack {
     samples: u32,
     last: f32,
     throttled: bool,
+    /// Large Pages: проверяется один раз, когда нагрузка стала устойчивой.
+    large_pages: Option<bool>,
 }
 
 type ProcKey = (u32, i64);
@@ -282,11 +284,25 @@ impl Monitor {
             t.high_since = None;
         }
         let sustained_for = t.high_since.map_or(Duration::ZERO, |s| now.duration_since(s));
-        (sustained_for > Duration::ZERO || t.throttled).then(|| BehaviorFacts {
-            sustained_cpu_percent: t.avg,
+        if sustained_for == Duration::ZERO && !t.throttled {
+            return None;
+        }
+        let (avg, throttled) = (t.avg, t.throttled);
+        let large_pages = match t.large_pages {
+            Some(v) => v,
+            None => {
+                let v = self.procs.large_pages(key.0);
+                if let Some(t) = self.cpu.get_mut(&key) {
+                    t.large_pages = Some(v);
+                }
+                v
+            }
+        };
+        Some(BehaviorFacts {
+            sustained_cpu_percent: avg,
             sustained_for,
-            uses_large_pages: false, // TODO: TokenPrivileges → SeLockMemoryPrivilege
-            throttled_on_monitor: t.throttled,
+            uses_large_pages: large_pages,
+            throttled_on_monitor: throttled,
             logical_cpus: std::thread::available_parallelism().map_or(1, |n| n.get()) as u32,
         })
     }

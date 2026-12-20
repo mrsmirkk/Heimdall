@@ -457,6 +457,22 @@ pub fn scroll_area(c: &ThemeColors, id: impl Into<ElementId>, content: impl Into
         .child(scrollbar(c, scroll.handle.clone(), scroll.bar.clone()))
 }
 
+/// Страница целиком с прокруткой и ползунком (экраны из карточек).
+pub fn scroll_page(c: &ThemeColors, id: impl Into<ElementId>, content: impl IntoElement, scroll: &DivScroll) -> Div {
+    div()
+        .relative()
+        .size_full()
+        .child(
+            div()
+                .id(id)
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&scroll.handle)
+                .child(div().pr(px(SCROLLBAR_GUTTER)).child(content)),
+        )
+        .child(scrollbar(c, scroll.handle.clone(), scroll.bar.clone()))
+}
+
 /// Переключатель «вкл/выкл» с подписью и пояснением.
 pub fn switch_row(
     c: &ThemeColors,

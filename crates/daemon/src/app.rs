@@ -28,6 +28,8 @@ pub struct DaemonState {
     pub paths: DataPaths,
     pub config: Arc<ArcSwap<DaemonConfig>>,
     pub storage: Storage,
+    /// IP и домены из фидов в памяти (перезагружается после удаления источника).
+    pub intel: Arc<IntelStore>,
     pub secrets: Secrets,
     pub events: broadcast::Sender<DaemonEvent>,
     pub feed_trigger: mpsc::Sender<FeedTrigger>,
@@ -116,6 +118,7 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     let health = Arc::new(crate::health::HealthService::new(health_source, alert_tx.clone()));
 
     let state = Arc::new(DaemonState {
+        intel: Arc::clone(&intel),
         paths: paths.clone(),
         config: Arc::clone(&config),
         storage: storage.clone(),

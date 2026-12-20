@@ -101,6 +101,34 @@ pub fn compile_zip(
     Ok(CompiledRuleset { serialized, rule_count, files_ok: ok, files_failed: failed, sample_errors })
 }
 
+/// Один файл правил (`.yar` без архива): офлайн-импорт и свои источники.
+pub fn compile_single(source: &[u8]) -> Result<CompiledRuleset, ValidationError> {
+    if source.len() as u64 > MAX_RULE_FILE {
+        return Err(ValidationError::UnpackedTooLarge(MAX_RULE_FILE));
+    }
+    let mut compiler = new_compiler();
+    compiler.new_namespace("rules");
+    if let Err(e) = compiler.add_source(source) {
+        return Err(ValidationError::NoYaraRules(e.to_string().lines().next().unwrap_or_default().to_owned()));
+    }
+    let rules = compiler.build();
+    let rule_count = rules.iter().len();
+    if rule_count == 0 {
+        return Err(ValidationError::NoYaraRules("в файле нет правил".into()));
+    }
+    let serialized = rules.serialize().map_err(|e| ValidationError::Archive(format!("сериализация YARA: {e}")))?;
+    Ok(CompiledRuleset { serialized, rule_count, files_ok: 1, files_failed: 0, sample_errors: Vec::new() })
+}
+
+/// Zip-архив правил или одиночный файл — по сигнатуре содержимого.
+pub fn compile_any(bytes: Vec<u8>, subdir: Option<&str>, unpacked_limit: u64) -> Result<CompiledRuleset, ValidationError> {
+    if bytes.starts_with(b"PK\x03\x04") {
+        compile_zip(std::io::Cursor::new(bytes), subdir, unpacked_limit)
+    } else {
+        compile_single(&bytes)
+    }
+}
+
 /// Набор, загруженный для проверки.
 pub struct LoadedRuleset {
     pub source_id: String,
@@ -219,6 +247,16 @@ rule Test_Marker {
     condition:
         $a and filename != "skip.bin"
 }"#;
+
+    #[test]
+    fn single_file_or_zip_is_detected_by_content() {
+        let single = compile_any(GOOD.as_bytes().to_vec(), None, 1 << 20).unwrap();
+        assert_eq!(single.rule_count, 1);
+        let zipped = compile_any(zip_of(&[("r/good.yar", GOOD)]), None, 1 << 20).unwrap();
+        assert_eq!(zipped.rule_count, 1);
+        assert!(compile_any(b"rule Broken { condition: nope }".to_vec(), None, 1 << 20).is_err());
+        assert!(compile_any(b"// only a comment".to_vec(), None, 1 << 20).is_err());
+    }
 
     #[test]
     fn broken_files_are_skipped_and_good_rules_match() {
