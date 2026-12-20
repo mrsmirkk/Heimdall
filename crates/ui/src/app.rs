@@ -19,6 +19,7 @@ use heimdall_core::ipc::{
     ClientRequest, DaemonEvent, DaemonStatus, FirewallRuleInfo, IpcError, Privilege, ProcessAction, ProcessDetails,
     ProcessRow, ResponseBody, SecretString, VtVerdict,
 };
+use heimdall_core::health::DeviceHealth;
 use heimdall_core::inspect::FileInspection;
 use heimdall_core::quarantine::QuarantineEntry;
 use heimdall_core::report::FileReport;
@@ -80,11 +81,12 @@ pub enum Screen {
     Autorun,
     Quarantine,
     ScanHistory,
+    Health,
     Settings,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 10] = [
+    pub const ALL: [Screen; 11] = [
         Screen::Overview,
         Screen::Protection,
         Screen::Events,
@@ -94,6 +96,7 @@ impl Screen {
         Screen::Autorun,
         Screen::Quarantine,
         Screen::ScanHistory,
+        Screen::Health,
         Screen::Settings,
     ];
 
@@ -108,6 +111,7 @@ impl Screen {
             Screen::Autorun => "Автозагрузка",
             Screen::Quarantine => "Карантин",
             Screen::ScanHistory => "История проверок",
+            Screen::Health => "Здоровье устройства",
             Screen::Settings => "Настройки",
         }
     }
@@ -150,6 +154,7 @@ enum Fetch {
     ScanHistory,
     ScannerInfo,
     Quarantine,
+    Health,
 }
 
 pub struct AppState {
@@ -178,6 +183,10 @@ pub struct AppState {
     /// Журнал завершённых проверок, новые сначала (вкладка «Защита от угроз»).
     pub scan_history: Vec<ScanJobStatus>,
     pub scanner_info: Vec<ScannerModuleInfo>,
+    /// Батареи, диски и драйверы; `None` — служба ещё не закончила первую проверку.
+    pub device_health: Option<DeviceHealth>,
+    /// Идёт проверка по кнопке «Проверить сейчас».
+    pub health_refreshing: bool,
     /// Последняя проверка одного файла: путь и отчёт.
     pub file_report: Option<(PathBuf, MultiScanReport)>,
     pub quarantine: Vec<QuarantineEntry>,
@@ -258,6 +267,8 @@ impl AppState {
             scan_job: None,
             scan_history: Vec::new(),
             scanner_info: Vec::new(),
+            device_health: None,
+            health_refreshing: false,
             file_report: None,
             quarantine: Vec::new(),
             inspection: None,
@@ -472,6 +483,7 @@ impl AppState {
                 }
             }
             Screen::Quarantine => self.fetch_quarantine(cx),
+            Screen::Health => self.fetch_device_health(cx),
             Screen::Settings => {}
         }
     }
@@ -480,6 +492,32 @@ impl AppState {
         self.fetch(Fetch::ScanHistory, ClientRequest::ListScanHistory, cx, |s, b| {
             if let ResponseBody::ScanHistory(h) = b {
                 s.scan_history = h;
+            }
+        });
+    }
+
+    /// Снимок из кеша службы: она сама проверяет раз в 15 минут.
+    fn fetch_device_health(&mut self, cx: &mut Context<Self>) {
+        self.fetch(Fetch::Health, ClientRequest::GetDeviceHealth { refresh: false }, cx, |s, b| {
+            if let ResponseBody::DeviceHealth(Some(h)) = b {
+                s.device_health = Some(*h);
+            }
+        });
+    }
+
+    /// Кнопка «Проверить сейчас»: служба собирает данные заново (не чаще раза в 30 с).
+    pub fn refresh_device_health(&mut self, cx: &mut Context<Self>) {
+        if self.health_refreshing {
+            return;
+        }
+        self.health_refreshing = true;
+        cx.notify();
+        self.request(ClientRequest::GetDeviceHealth { refresh: true }, cx, |s, result, _| {
+            s.health_refreshing = false;
+            match result {
+                Ok(ResponseBody::DeviceHealth(Some(h))) => s.device_health = Some(*h),
+                Ok(_) => {}
+                Err(e) => s.set_notice(describe_error(&e), true),
             }
         });
     }

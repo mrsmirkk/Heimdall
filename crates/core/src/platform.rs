@@ -7,6 +7,7 @@ use std::io;
 use std::net::IpAddr;
 
 use crate::baseline::AutorunSnapshot;
+use crate::health::DeviceHealth;
 use crate::network::NetworkEvent;
 use crate::process::ProcessInfo;
 use crate::time::Timestamp;
@@ -38,6 +39,12 @@ pub trait SocketSource: Send {
 /// `unavailable`, чтобы Baseline не принял их отсутствие за удаление.
 pub trait AutorunSource: Send {
     fn collect(&mut self) -> io::Result<AutorunSnapshot>;
+}
+
+/// Состояние батарей, дисков и драйверов. `previous` — прошлый снимок:
+/// спящий жёсткий диск не будят, а берут его прошлые показатели.
+pub trait HealthSource: Send {
+    fn collect(&mut self, previous: Option<&DeviceHealth>) -> DeviceHealth;
 }
 
 /// Идентификатор установленного правила фаервола (может состоять из нескольких фильтров).

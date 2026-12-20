@@ -33,7 +33,7 @@ pub fn render(_view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
 }
 
 /// Шапка раздела: иконка с отметкой статуса и заголовок.
-fn section(c: &ThemeColors, ic: Icon, tone: Tone, title: &'static str) -> gpui::Div {
+pub(crate) fn section(c: &ThemeColors, ic: Icon, tone: Tone, title: &'static str) -> gpui::Div {
     widgets::card(c).p_4().gap_3().child(
         div()
             .flex()
@@ -45,7 +45,7 @@ fn section(c: &ThemeColors, ic: Icon, tone: Tone, title: &'static str) -> gpui::
 }
 
 /// Строки фактов под заголовком: первая — главная, остальные приглушённые.
-fn facts(c: &ThemeColors, lead: impl Into<SharedString>, lines: Vec<String>) -> gpui::Div {
+pub(crate) fn facts(c: &ThemeColors, lead: impl Into<SharedString>, lines: Vec<String>) -> gpui::Div {
     div()
         .flex()
         .flex_col()

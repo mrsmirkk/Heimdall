@@ -5,6 +5,7 @@
 
 mod autorun;
 mod events;
+mod health;
 mod inspector;
 mod network;
 mod overview;
@@ -608,6 +609,7 @@ pub fn screen_icon(screen: Screen) -> Icon {
         Screen::Autorun => Icon::Autorun,
         Screen::Quarantine => Icon::Archive,
         Screen::ScanHistory => Icon::List,
+        Screen::Health => Icon::HeartPulse,
         Screen::Settings => Icon::Settings,
     }
 }
@@ -623,6 +625,7 @@ fn screen_subtitle(screen: Screen) -> &'static str {
         Screen::Autorun => "Что запускается вместе с Windows и что изменилось",
         Screen::Quarantine => "Изолированные файлы: зашифрованы и не могут запуститься",
         Screen::ScanHistory => "Итоги последних завершённых проверок",
+        Screen::Health => "Батарея, диски и драйверы",
         Screen::Settings => "Внешний вид, уведомления, источники угроз и VirusTotal",
     }
 }
@@ -649,6 +652,7 @@ impl Render for MainView {
                 Screen::Scanner => scanner::render(self, &c, state, cx),
                 Screen::Quarantine => quarantine::render(self, &c, state, cx),
                 Screen::ScanHistory => protection::render_history(self, &c, state, cx),
+                Screen::Health => health::render(self, &c, state, cx),
             }
         };
 

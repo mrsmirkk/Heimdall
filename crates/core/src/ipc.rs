@@ -121,6 +121,9 @@ pub enum ClientRequest {
     ListScanHistory,
     /// Удалить журнал проверок (идущая проверка не затрагивается).
     ClearScanHistory,
+    /// Здоровье устройства. `refresh` — собрать заново (служба делает это
+    /// не чаще раза в 30 с, чтобы клиент не мог без конца опрашивать диски).
+    GetDeviceHealth { refresh: bool },
     /// Готовность модулей сканера.
     GetScannerInfo,
     /// Структура файла (PE, подпись, энтропия) для инспектора и отчёта.
@@ -175,6 +178,7 @@ impl ClientRequest {
             | GetBaselineDiff
             | GetScanJob
             | ListScanHistory
+            | GetDeviceHealth { .. }
             | GetScannerInfo
             | GetConfig => Privilege::ReadOnly,
 
@@ -352,6 +356,8 @@ pub enum ResponseBody {
     ScanReport(Box<MultiScanReport>),
     ScanJob(Option<Box<ScanJobStatus>>),
     ScanHistory(Vec<ScanJobStatus>),
+    /// `None` — первая проверка ещё не закончилась.
+    DeviceHealth(Option<Box<crate::health::DeviceHealth>>),
     ScannerInfo(Vec<ScannerModuleInfo>),
     Inspection(Box<crate::inspect::FileInspection>),
     Quarantine(Vec<QuarantineEntry>),

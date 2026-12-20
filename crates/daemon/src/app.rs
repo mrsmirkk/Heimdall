@@ -40,6 +40,7 @@ pub struct DaemonState {
     pub quarantine: Arc<crate::quarantine::QuarantineService>,
     pub vt: Arc<crate::vt::VtService>,
     pub realtime: Arc<ArcSwap<heimdall_core::ipc::RealtimeStatus>>,
+    pub health: Arc<crate::health::HealthService>,
     pub started_at: Timestamp,
     /// Шина событий (запись об очистке журнала) и номер очистки для дедупликации.
     pub alerts: mpsc::Sender<heimdall_core::alert::SecurityAlert>,
@@ -105,6 +106,12 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     }));
     scanner.restore_last().await;
 
+    #[cfg(windows)]
+    let health_source: Box<dyn heimdall_core::platform::HealthSource> = Box::new(crate::win::health::WinHealthSource);
+    #[cfg(not(windows))]
+    let health_source: Box<dyn heimdall_core::platform::HealthSource> = Box::new(crate::health::UnsupportedHealthSource);
+    let health = Arc::new(crate::health::HealthService::new(health_source, alert_tx.clone()));
+
     let state = Arc::new(DaemonState {
         paths: paths.clone(),
         config: Arc::clone(&config),
@@ -121,6 +128,7 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
         quarantine,
         vt: Arc::clone(&vt),
         realtime: Arc::clone(&realtime_status),
+        health: Arc::clone(&health),
         started_at: Timestamp::now(),
         alerts: alert_tx.clone(),
         alert_epoch,
@@ -132,6 +140,7 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     let scan_engine = scanner.engine();
     tasks.spawn(scanner.run(shutdown.clone()));
     tasks.spawn(vt.run(shutdown.clone()));
+    tasks.spawn(health.run(shutdown.clone()));
     let realtime = crate::realtime::RealtimeService::new(crate::realtime::RealtimeDeps {
         engine: scan_engine,
         storage: storage.clone(),

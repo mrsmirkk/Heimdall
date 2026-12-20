@@ -10,6 +10,7 @@ pub mod alert;
 pub mod baseline;
 pub mod config;
 pub mod hash;
+pub mod health;
 pub mod inspect;
 pub mod intel;
 pub mod ipc;

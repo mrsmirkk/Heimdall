@@ -351,6 +351,14 @@ pub async fn dispatch(
             tracing::info!(removed, account = ?client.account, "журнал проверок очищен");
             Ok(ResponseBody::Ack)
         }
+        ClientRequest::GetDeviceHealth { refresh } => {
+            let health = if refresh {
+                state.health.refresh(crate::health::MIN_REFRESH_AGE).await
+            } else {
+                state.health.current()
+            };
+            Ok(ResponseBody::DeviceHealth(health.map(|h| Box::new((*h).clone()))))
+        }
         ClientRequest::GetScannerInfo => Ok(ResponseBody::ScannerInfo(state.scanner.info().await)),
 
         // ── Карантин ──

@@ -21,6 +21,22 @@ pub fn bytes(n: u64) -> String {
     if unit == 0 { format!("{n} {}", UNITS[0]) } else { format!("{v:.1} {}", UNITS[unit]) }
 }
 
+/// Объём носителя в десятичных единицах, как на коробке: «1 ТБ», «512 ГБ», «18.2 ТБ».
+pub fn disk_size(n: u64) -> String {
+    const UNITS: [&str; 5] = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
+    let mut v = n as f64;
+    let mut unit = 0;
+    while v >= 1000.0 && unit < UNITS.len() - 1 {
+        v /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 || v >= 100.0 || (v - v.round()).abs() < 0.05 {
+        format!("{:.0} {}", v, UNITS[unit])
+    } else {
+        format!("{v:.1} {}", UNITS[unit])
+    }
+}
+
 /// Скорость: «0 КБ/с», «850 Б/с», «12 КБ/с», «1.4 МБ/с».
 pub fn rate(bps: u64) -> String {
     match bps {
@@ -214,6 +230,7 @@ pub fn alert_kind(k: AlertKind) -> &'static str {
         AlertKind::QuarantineEvent => "Карантин",
         AlertKind::FeedUpdate => "Фиды",
         AlertKind::VirusTotalVerdict => "VirusTotal",
+        AlertKind::DeviceHealth => "Здоровье устройства",
         AlertKind::Other => "Прочее",
     }
 }
@@ -271,6 +288,10 @@ mod tests {
         assert_eq!(bytes(512), "512 Б");
         assert_eq!(bytes(1536), "1.5 КБ");
         assert_eq!(bytes(3 * 1024 * 1024 * 1024), "3.0 ГБ");
+        assert_eq!(disk_size(1_024_209_543_168), "1 ТБ");
+        assert_eq!(disk_size(2_000_398_934_016), "2 ТБ");
+        assert_eq!(disk_size(18_225_744_384_000), "18.2 ТБ");
+        assert_eq!(disk_size(512_110_190_592), "512 ГБ");
     }
 
     #[test]

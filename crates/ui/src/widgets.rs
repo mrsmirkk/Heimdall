@@ -185,12 +185,17 @@ pub fn badge(c: &ThemeColors, tone: Tone, text: impl Into<SharedString>) -> Div 
 
 /// Полоса прогресса; `fraction` — от 0 до 1.
 pub fn progress_bar(c: &ThemeColors, fraction: f32) -> Div {
+    meter(c, fraction, c.accent)
+}
+
+/// Полоса уровня заданного цвета (здоровье батареи, ресурс диска).
+pub fn meter(c: &ThemeColors, fraction: f32, color: Rgba) -> Div {
     div()
         .h(px(6.))
         .w_full()
         .rounded_full()
         .bg(c.border_subtle)
-        .child(div().h_full().rounded_full().bg(c.accent).w(gpui::relative(fraction.clamp(0.0, 1.0))))
+        .child(div().h_full().rounded_full().bg(color).w(gpui::relative(fraction.clamp(0.0, 1.0))))
 }
 
 /// Доля проверенных файлов; пока список собирается — 0.

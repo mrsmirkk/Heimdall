@@ -11,6 +11,7 @@ mod app;
 mod baseline;
 mod config;
 mod feed_updater;
+mod health;
 mod firewall;
 mod intel;
 mod ipc;

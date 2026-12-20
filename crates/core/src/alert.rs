@@ -32,6 +32,8 @@ pub enum AlertKind {
     QuarantineEvent,
     FeedUpdate,
     VirusTotalVerdict,
+    /// Диски, батарея, драйверы, защита ядра.
+    DeviceHealth,
     Other,
 }
 
