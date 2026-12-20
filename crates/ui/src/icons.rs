@@ -51,6 +51,7 @@ icons! {
     Globe => "globe",
     HardDrive => "hard-drive",
     HeartPulse => "heart-pulse",
+    Home => "home",
     Info => "info",
     Key => "key",
     List => "list",

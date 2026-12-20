@@ -102,7 +102,7 @@ impl Screen {
 
     pub fn title(self) -> &'static str {
         match self {
-            Screen::Overview => "Обзор",
+            Screen::Overview => "Главная",
             Screen::Protection => "Защита от угроз",
             Screen::Events => "События",
             Screen::Processes => "Процессы",
@@ -164,7 +164,7 @@ pub struct AppState {
     pub status: Option<DaemonStatus>,
     pub alerts: Vec<SecurityAlert>,
     pub processes: Vec<ProcessRow>,
-    /// История нагрузки для графика на «Обзоре», новые замеры в конце.
+    /// История нагрузки для графика на «Главной», новые замеры в конце.
     pub load: VecDeque<LoadSample>,
     last_sample: Option<Instant>,
     pub details: Option<ProcessDetails>,
@@ -321,6 +321,8 @@ impl AppState {
         let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // Меньше этого вёрстка не помещается: таблицы теряют колонки.
+            window_min_size: Some(size(px(crate::views::MIN_WINDOW_W), px(crate::views::MIN_WINDOW_H))),
             titlebar: Some(TitlebarOptions { title: Some("Heimdall".into()), ..Default::default() }),
             ..Default::default()
         };

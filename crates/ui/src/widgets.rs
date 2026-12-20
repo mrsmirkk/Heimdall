@@ -368,11 +368,22 @@ fn small_base(id: impl Into<ElementId>) -> Stateful<Div> {
         .cursor_pointer()
 }
 
-/// Сегментный переключатель (вкладки): подложка с пунктами внутри.
+/// Ширина панели подробностей справа от списка.
+pub const PANEL_W: f32 = 400.;
+
+/// Панель подробностей: справа фиксированной ширины или (`full`, узкое окно)
+/// на всё место вместо списка.
+pub fn panel_width<E: Styled>(e: E, full: bool) -> E {
+    if full { e.flex_1().min_w_0() } else { e.w(px(PANEL_W)).flex_shrink_0() }
+}
+
+/// Сегментный переключатель (вкладки): подложка с пунктами внутри. Если места
+/// не хватает, пункты переносятся на следующую строку, а не вылезают за край.
 pub fn segmented(c: &ThemeColors) -> Div {
     div()
         .flex()
-        .flex_shrink_0()
+        .flex_wrap()
+        .min_w_0()
         .gap(px(2.))
         .p(px(3.))
         .rounded(px(RADIUS_CONTROL + 2.))

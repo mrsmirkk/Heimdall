@@ -134,8 +134,16 @@ fn connections(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
     if rows.is_empty() {
         return widgets::card(c).child(widgets::empty_state(c, "Соединений нет или список ещё загружается")).into_any_element();
     }
+    // Колонки по ширине страницы: в узком окне сначала прячется локальный
+    // адрес, затем состояние, кнопка блокировки становится значком.
+    let cw = view.content_w;
+    let show_local = cw >= 860.;
+    let show_state = cw >= 600.;
+    let icon_block = cw < 760.;
+    let name_w = if cw < 760. { 140. } else { 180. };
+    let block_w = if icon_block { 36. } else { 110. };
     let header = |label: &'static str, w: Option<f32>| {
-        let d = div().child(label);
+        let d = div().whitespace_nowrap().overflow_hidden().text_ellipsis().child(label);
         match w {
             Some(w) => d.w(px(w)).flex_shrink_0(),
             None => d.flex_1().min_w_0(),
@@ -166,19 +174,33 @@ fn connections(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
                         .border_b_1()
                         .border_color(c.border_subtle.with_alpha(0.5))
                         .hover(|s| s.bg(c.bg_hover()))
-                        .child(div().w(px(180.)).flex_shrink_0().truncate().font_weight(gpui::FontWeight::MEDIUM).child(name))
+                        .child(div().w(px(name_w)).flex_shrink_0().truncate().font_weight(gpui::FontWeight::MEDIUM).child(name))
                         .child(div().w(px(44.)).flex_shrink_0().text_color(c.text_muted).child(format::protocol(n.protocol)))
-                        .child(div().w(px(190.)).flex_shrink_0().truncate().text_color(c.text_muted).child(n.local.to_string()))
+                        .when(show_local, |d| {
+                            d.child(div().w(px(190.)).flex_shrink_0().truncate().text_color(c.text_muted).child(n.local.to_string()))
+                        })
                         .child(div().flex_1().min_w_0().truncate().child(match (&n.remote_host, n.remote) {
                             (Some(h), Some(r)) => format!("{h} ({r})"),
                             (None, Some(r)) => r.to_string(),
+                            // Прослушиваемый порт: без удалённой стороны показываем свой адрес.
+                            _ if !show_local => format!("слушает {}", n.local),
                             _ => "—".into(),
                         }))
-                        .child(div().w(px(96.)).flex_shrink_0().text_color(c.text_muted).child(format::conn_state(n.state)))
-                        .child(div().w(px(110.)).flex_shrink_0().children(remote_ip.map(|ip| {
-                            widgets::small_button_icon(c, ("block", ix), Icon::Ban, "Блокировать", Tone::Danger).on_click(cx.listener(move |this, _, _, cx| {
+                        .when(show_state, |d| {
+                            d.child(div().w(px(96.)).flex_shrink_0().truncate().text_color(c.text_muted).child(format::conn_state(n.state)))
+                        })
+                        .child(div().w(px(block_w)).flex_shrink_0().flex().justify_end().children(remote_ip.map(|ip| {
+                            let block = cx.listener(move |this: &mut MainView, _: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut Context<MainView>| {
                                 this.state.update(cx, |s, cx| s.block_remote(ip, None, cx))
-                            }))
+                            });
+                            if icon_block {
+                                widgets::ghost_icon_button(c, ("block", ix), Icon::Ban, 28.)
+                                    .tooltip(super::tip(c, "Блокировать адрес"))
+                                    .on_click(block)
+                                    .into_any_element()
+                            } else {
+                                widgets::small_button_icon(c, ("block", ix), Icon::Ban, "Блокировать", Tone::Danger).on_click(block).into_any_element()
+                            }
                         })))
                 })
                 .collect::<Vec<_>>()
@@ -193,12 +215,12 @@ fn connections(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
         .child(
             widgets::table_header(c)
                 .border_t_0()
-                .child(header("Процесс", Some(180.)))
+                .child(header("Процесс", Some(name_w)))
                 .child(header("Прот.", Some(44.)))
-                .child(header("Локальный адрес", Some(190.)))
-                .child(header("Удалённый адрес", None))
-                .child(header("Состояние", Some(96.)))
-                .child(header("", Some(110.)))
+                .when(show_local, |d| d.child(header("Локальный адрес", Some(190.))))
+                .child(header(if show_local { "Удалённый адрес" } else { "Адрес" }, None))
+                .when(show_state, |d| d.child(header("Состояние", Some(96.))))
+                .child(header("", Some(block_w)))
                 .pr(px(widgets::SCROLLBAR_GUTTER)),
         )
         .child(widgets::with_scrollbar(c, list, &view.connections_scroll))

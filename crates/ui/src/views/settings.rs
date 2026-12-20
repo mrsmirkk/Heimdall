@@ -100,7 +100,7 @@ fn realtime_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> i
                 .items_center()
                 .gap_2()
                 .child(widgets::dot(tone.color(c), 8.))
-                .child(div().text_sm().text_color(c.text_primary).child(text)),
+                .child(div().flex_1().min_w_0().text_sm().text_color(c.text_primary).child(text)),
         );
         for p in &st.problems {
             card = card.child(div().text_xs().text_color(c.status_warn).child(p.clone()));

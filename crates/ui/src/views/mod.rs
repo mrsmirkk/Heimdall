@@ -101,6 +101,13 @@ pub struct MainView {
     pub settings: settings::SettingsFields,
     pub events: events::EventsUi,
     pub autorun: autorun::AutorunUi,
+    /// Ширина области страницы в последнем кадре (для адаптивной вёрстки).
+    pub content_w: f32,
+    /// Высота окна в последнем кадре.
+    pub viewport_h: f32,
+    /// Узкое окно: меню свёрнуто само; `true` — пользователь раскрыл его кнопкой.
+    narrow_menu: bool,
+    narrow: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -152,6 +159,10 @@ impl MainView {
             scan_path,
             events: events::EventsUi::default(),
             autorun: autorun::AutorunUi::default(),
+            content_w: 900.,
+            viewport_h: 760.,
+            narrow_menu: false,
+            narrow: false,
             settings,
             _subscriptions: subs,
         };
@@ -170,12 +181,18 @@ impl MainView {
         let unread = state.status.as_ref().map(|s| s.unacknowledged_alerts).unwrap_or(0);
         let baseline = state.status.as_ref().map(|s| s.baseline_changes).unwrap_or(0);
         let quarantined = state.status.as_ref().map(|s| s.quarantine_items).unwrap_or(0);
-        let collapsed = state.ui_config.sidebar_collapsed;
+        let collapsed = self.sidebar_collapsed(state);
         let hover = c.bg_hover();
         let toggle = widgets::ghost_icon_button(c, "sidebar-toggle", Icon::Menu, 40.)
             .tooltip(tip(c, if collapsed { "Развернуть меню" } else { "Свернуть меню" }))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.sidebar_collapsed = !collapsed))
+                if this.narrow {
+                    // В узком окне раскрытие временное и настройку не трогает.
+                    this.narrow_menu = !this.narrow_menu;
+                    cx.notify();
+                } else {
+                    this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.sidebar_collapsed = !collapsed))
+                }
             }));
         let nav_item = |screen: Screen| {
                 // Подстраницы («Сканер», «Карантин») подсвечивают свой раздел.
@@ -232,6 +249,7 @@ impl MainView {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.confirm = None;
+                        this.narrow_menu = false;
                         this.state.update(cx, |s, cx| s.navigate(screen, cx));
                     }));
                 if collapsed {
@@ -271,6 +289,16 @@ impl MainView {
             // «Настройки» — внизу меню, как в «Безопасности Windows».
             .child(div().flex_1())
             .child(nav_item(Screen::Settings))
+    }
+
+    fn sidebar_collapsed(&self, state: &AppState) -> bool {
+        if self.narrow { !self.narrow_menu } else { state.ui_config.sidebar_collapsed }
+    }
+
+    /// Узкая область страницы: панели подробностей открываются вместо списка,
+    /// а не рядом с ним.
+    pub fn stacked(&self) -> bool {
+        self.content_w < STACK_BELOW
     }
 
     /// Кнопка «Очистить историю»: окно подтверждения или, если оно выключено
@@ -555,11 +583,27 @@ impl MainView {
 }
 
 const SIDEBAR_EXPANDED: f32 = 236.;
+/// Отступ страницы слева и справа (`px_8`).
+const PAGE_PAD_X: f32 = 32.;
+/// Окно уже этого — меню сворачивается само.
+const NARROW_BELOW: f32 = 1100.;
+/// Область страницы уже этого — подробности открываются вместо списка.
+const STACK_BELOW: f32 = 760.;
+pub const MIN_WINDOW_W: f32 = 720.;
+pub const MIN_WINDOW_H: f32 = 520.;
+
+/// Страницы из карточек в широком окне не тянутся во всю ширину; таблицы — тянутся.
+fn screen_max_width(screen: Screen) -> Option<f32> {
+    match screen {
+        Screen::Processes | Screen::Network | Screen::Events | Screen::Autorun => None,
+        _ => Some(1180.),
+    }
+}
 /// Ширина свёрнутого меню: отступы 12 + кнопка 40 + 12.
 const SIDEBAR_COLLAPSED: f32 = 65.;
 
 /// Всплывающая подсказка (для свёрнутого меню).
-fn tip(c: &ThemeColors, text: impl Into<SharedString>) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
+pub(crate) fn tip(c: &ThemeColors, text: impl Into<SharedString>) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
     let text = text.into();
     let colors = *c;
     move |_, cx| cx.new(|_| Tip { text: text.clone(), colors }).into()
@@ -624,7 +668,7 @@ fn banner(c: &ThemeColors, color: Rgba) -> gpui::Div {
 
 pub fn screen_icon(screen: Screen) -> Icon {
     match screen {
-        Screen::Overview => Icon::ShieldCheck,
+        Screen::Overview => Icon::Home,
         Screen::Protection => Icon::Shield,
         Screen::Events => Icon::Bell,
         Screen::Processes => Icon::Activity,
@@ -655,12 +699,24 @@ fn screen_subtitle(screen: Screen) -> &'static str {
 }
 
 impl Render for MainView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cx: &Context<Self> = cx;
         let c = widgets::colors(cx);
         let state = self.state.clone();
         let state = state.read(cx);
         let screen = state.screen;
+
+        // Адаптивная вёрстка: в узком окне меню сворачивается само, страницы
+        // с карточками в широком не растягиваются во всю ширину.
+        let vw = f32::from(window.viewport_size().width);
+        self.viewport_h = f32::from(window.viewport_size().height);
+        self.narrow = vw < NARROW_BELOW;
+        if !self.narrow {
+            self.narrow_menu = false;
+        }
+        let sidebar_w = if self.sidebar_collapsed(state) { SIDEBAR_COLLAPSED } else { SIDEBAR_EXPANDED };
+        let max_w = screen_max_width(screen);
+        self.content_w = (vw - sidebar_w - PAGE_PAD_X * 2.).min(max_w.unwrap_or(f32::INFINITY)).max(0.);
 
         let body: AnyElement = if state.connection == Connection::Offline && screen != Screen::Settings {
             offline_screen(&c)
@@ -695,13 +751,14 @@ impl Render for MainView {
             .text_color(c.text_primary)
             .child(sidebar)
             .child(
+                div().flex().flex_1().min_w_0().h_full().px(px(PAGE_PAD_X)).child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w_0()
+                    .when_some(max_w, |d, w| d.max_w(px(w)))
                     .h_full()
-                    .px_8()
                     .pt_6()
                     .pb_5()
                     .gap_4()
@@ -716,6 +773,7 @@ impl Render for MainView {
                     .children(confirm)
                     .children(notice)
                     .child(div().flex().flex_col().flex_1().min_h_0().child(body)),
+                ),
             )
             .children(modal)
     }

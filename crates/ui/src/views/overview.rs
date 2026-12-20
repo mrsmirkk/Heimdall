@@ -1,4 +1,4 @@
-//! «Обзор»: состояние защиты, мониторинг и базы угроз. Тревоги — на вкладке «События».
+//! «Главная»: состояние защиты, мониторинг и базы угроз. Тревоги — на вкладке «События».
 
 use gpui::{div, prelude::*, px, AnyElement, Context, SharedString};
 use heimdall_core::alert::{SecurityAlert, Severity};
@@ -15,8 +15,9 @@ use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
 
 pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
-    let _ = view;
     let now = now();
+    // Узкая страница: кнопки вердикта под текстом, плитки в две колонки.
+    let narrow = view.content_w < 720.;
 
     let unread: Vec<&SecurityAlert> = state.alerts.iter().filter(|a| !a.acknowledged).collect();
     let critical = unread.iter().filter(|a| a.severity == Severity::Critical).count();
@@ -29,9 +30,9 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .gap_4()
         .size_full()
         .overflow_y_scroll()
-        .child(hero(c, state, critical, warnings, now, cx))
+        .child(hero(c, state, critical, warnings, now, narrow, cx))
         .children(state.status.as_ref().map(|st| monitor_card(c, state, st, cx)))
-        .children(state.status.as_ref().map(|st| tiles(c, state, st, now, cx)))
+        .children(state.status.as_ref().map(|st| tiles(c, state, st, now, if narrow { 2 } else { 3 }, cx)))
         .into_any_element()
 }
 
@@ -66,7 +67,7 @@ fn run(act: Act, this: &mut MainView, cx: &mut Context<MainView>) {
 }
 
 /// Главный блок: общий вердикт по всем разделам, как «Безопасность с первого взгляда».
-fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now: Timestamp, cx: &Context<MainView>) -> impl IntoElement {
+fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now: Timestamp, narrow: bool, cx: &Context<MainView>) -> impl IntoElement {
     let feed_error = state.status.as_ref().is_some_and(|st| st.feeds.iter().any(|f| f.last_error.is_some()));
     let firewall_off = matches!(state.firewall, Some(Some(f)) if f.active_off());
     type Verdict = (Tone, Icon, &'static str, String, Option<(Icon, &'static str, Act)>);
@@ -148,13 +149,38 @@ fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now
     let scanning = state.scan_running();
     let has_primary = primary.is_some();
 
+    let summary = div()
+        .flex()
+        .items_center()
+        .gap_5()
+        .w_full()
+        .flex_1()
+        .min_w_0()
+        .child(icon(ic, if narrow { 44. } else { 56. }, color))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(div().text_size(px(if narrow { 20. } else { 24. })).font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child(title))
+                .child(div().text_sm().text_color(c.text_primary).child(text))
+                .children(meta.map(|m| div().pt_1().text_xs().text_color(c.text_muted).child(m))),
+        );
+    let buttons = div()
+        .flex()
+        .gap_2()
+        .when(narrow, |d| d.flex_wrap())
+        .when(!narrow, |d| d.flex_col().flex_shrink_0());
+
     div()
         .relative()
         .overflow_hidden()
         .flex_shrink_0()
         .flex()
-        .items_center()
-        .gap_5()
+        .when(narrow, |d| d.flex_col().items_start().gap_4())
+        .when(!narrow, |d| d.items_center().gap_5())
         .pl_8()
         .pr_6()
         .py_6()
@@ -165,24 +191,9 @@ fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now
         .shadow_xs()
         // Цвет статуса — только полоса слева и сам щит.
         .child(div().absolute().left_0().top_0().bottom_0().w(px(4.)).bg(color))
-        .child(icon(ic, 56., color))
+        .child(summary)
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .gap_1()
-                .child(div().text_size(px(24.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child(title))
-                .child(div().text_sm().text_color(c.text_primary).child(text))
-                .children(meta.map(|m| div().pt_1().text_xs().text_color(c.text_muted).child(m))),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .gap_2()
+            buttons
                 .children(primary.map(|(ic, label, act)| {
                     widgets::button_icon(c, "hero-primary", ic, label, Tone::Accent)
                         .on_click(cx.listener(move |this, _, _, cx| run(act, this, cx)))
@@ -324,7 +335,7 @@ fn chart_scale(max: f32) -> f32 {
     [10.0, 20.0, 25.0, 40.0, 50.0, 75.0, 100.0].into_iter().find(|s| *s >= max * 1.15).unwrap_or(100.0)
 }
 
-/// Раздел на «Обзоре»: состояние одной строкой и действие, если оно нужно.
+/// Раздел на «Главной»: состояние одной строкой и действие, если оно нужно.
 struct Area {
     screen: Screen,
     icon: Icon,
@@ -336,7 +347,7 @@ struct Area {
 
 /// Плитки «Безопасность с первого взгляда»: у каждого раздела — отметка статуса
 /// на иконке, короткое пояснение и кнопка, если требуется действие.
-fn tiles(c: &ThemeColors, state: &AppState, st: &DaemonStatus, now: Timestamp, cx: &Context<MainView>) -> impl IntoElement {
+fn tiles(c: &ThemeColors, state: &AppState, st: &DaemonStatus, now: Timestamp, cols: u16, cx: &Context<MainView>) -> impl IntoElement {
     let rt = &st.realtime;
     let realtime = if !rt.enabled {
         (Tone::Danger, "Выключена: новые файлы не проверяются".to_string(), Some(("Включить", Act::EnableRealtime)))
@@ -413,7 +424,7 @@ fn tiles(c: &ThemeColors, state: &AppState, st: &DaemonStatus, now: Timestamp, c
         area(Screen::Quarantine, Icon::Archive, "Карантин", quarantine),
     ];
 
-    div().grid().grid_cols(3).gap_4().children(areas.into_iter().map(|a| tile(c, a, cx)))
+    div().grid().grid_cols(cols).gap_4().children(areas.into_iter().map(|a| tile(c, a, cx)))
 }
 
 /// «сегодня 13:15» для завершённой проверки.

@@ -192,7 +192,8 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
     let total = state.processes.len();
     // С открытой панелью деталей таблица узкая: в колонке риска остаётся
     // только балл (уровень виден в панели и по цвету плашки).
-    let compact = selected.is_some();
+    let stacked = view.stacked() && selected.is_some();
+    let compact = selected.is_some() || view.content_w < 880.;
     let risk_w = if compact { RISK_W_COMPACT } else { RISK_W };
     let (cpu_w, mem_w, net_w) = metric_widths(compact);
     let load = Load { memory_total: state.system.memory_total, link_bps: state.system.link_bps };
@@ -320,9 +321,13 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
             widgets::with_scrollbar(c, list, &view.process_scroll).into_any_element()
         });
 
-    let mut layout = div().flex().gap_3().size_full().child(table);
+    // Узкое окно: подробности вместо таблицы (закрываются крестиком).
+    let mut layout = div().flex().gap_3().size_full();
+    if !stacked {
+        layout = layout.child(table);
+    }
     if selected.is_some() {
-        layout = layout.child(details_panel(c, state, &state.scoring(), cx));
+        layout = layout.child(details_panel(c, state, &state.scoring(), stacked, cx));
     }
     layout.into_any_element()
 }
@@ -396,8 +401,8 @@ fn process_row(
         .into_any_element()
 }
 
-fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, cx: &Context<MainView>) -> AnyElement {
-    let panel = widgets::card(c).w(px(420.)).flex_shrink_0().h_full();
+fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, full: bool, cx: &Context<MainView>) -> AnyElement {
+    let panel = widgets::panel_width(widgets::card(c), full).h_full();
     let close = widgets::ghost_icon_button(c, "details-close", Icon::X, 28.)
         .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.select_process(None, cx))));
     let Some(d) = &state.details else {
@@ -478,8 +483,8 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, cx:
         .flex()
         .flex_col()
         .gap_3()
-        .w(px(420.))
-        .flex_shrink_0()
+        .when(full, |d| d.flex_1().min_w_0())
+        .when(!full, |d| d.w(px(widgets::PANEL_W)).flex_shrink_0())
         .h_full()
         .overflow_y_scroll()
         .p_5()

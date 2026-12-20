@@ -217,9 +217,14 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
     };
 
     let table = widgets::card(c).flex_1().min_w_0().p_0().gap_0().child(header).child(body);
-    let mut layout = div().flex().gap_3().size_full().child(table);
+    // Узкое окно: подробности вместо списка (закрываются крестиком).
+    let stacked = view.stacked() && selected.is_some();
+    let mut layout = div().flex().gap_3().size_full();
+    if !stacked {
+        layout = layout.child(table);
+    }
     if let Some(a) = selected {
-        layout = layout.child(details_panel(c, a, now, cx));
+        layout = layout.child(details_panel(c, a, now, stacked, cx));
     }
     layout.into_any_element()
 }
@@ -280,7 +285,7 @@ fn stamp(t: Timestamp, now: Timestamp) -> String {
     format!("{} ({})", format::datetime(t), format::ago(t, now))
 }
 
-fn details_panel(c: &ThemeColors, a: &SecurityAlert, now: Timestamp, cx: &Context<MainView>) -> AnyElement {
+fn details_panel(c: &ThemeColors, a: &SecurityAlert, now: Timestamp, full: bool, cx: &Context<MainView>) -> AnyElement {
     let short = format::compact_title(&a.title);
     let id = a.id;
     let tone = tone(a.severity);
@@ -364,10 +369,8 @@ fn details_panel(c: &ThemeColors, a: &SecurityAlert, now: Timestamp, cx: &Contex
         }
     }));
 
-    widgets::card(c)
+    widgets::panel_width(widgets::card(c), full)
         .id("alert-details")
-        .w(px(420.))
-        .flex_shrink_0()
         .h_full()
         .overflow_y_scroll()
         .child(

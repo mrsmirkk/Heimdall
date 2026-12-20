@@ -63,6 +63,8 @@ pub struct AutorunUi {
     pub tab: Tab,
     pub filter: Filter,
     selected: Option<Key>,
+    /// Предупреждение о записях без файла развёрнуто; `None` — по высоте окна.
+    banner_open: Option<bool>,
     scroll: widgets::ListScroll,
     history_scroll: widgets::DivScroll,
     /// Интерфейс запущен от имени администратора: можно менять записи для всех.
@@ -79,6 +81,7 @@ impl Default for AutorunUi {
             tab: Tab::default(),
             filter: Filter::default(),
             selected: None,
+            banner_open: None,
             scroll: Default::default(),
             history_scroll: Default::default(),
             elevated,
@@ -132,7 +135,11 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .child(div().flex_1());
 
     let body: AnyElement = match ui.tab {
-        Tab::Entries => entries(ui, c, state, items, cx),
+        Tab::Entries => {
+            let disabled = items.iter().filter(|i| i.entry.disabled).count();
+            header = header.when(disabled > 0, |d| d.child(widgets::badge(c, Tone::Neutral, format!("выключено: {disabled}"))));
+            entries(ui, c, state, items, cx)
+        }
         Tab::History => {
             header = header
                 .when(changes > 0, |d| {
@@ -156,9 +163,14 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
     let selected = (ui.tab == Tab::Entries)
         .then(|| ui.selected.as_ref().and_then(|k| items.iter().find(|i| &i.entry.key() == k)))
         .flatten();
-    let mut row = div().flex().gap_3().flex_1().min_h_0().child(table);
+    // Узкое окно: подробности вместо списка (закрываются крестиком).
+    let stacked = view.stacked() && selected.is_some();
+    let mut row = div().flex().gap_3().flex_1().min_h_0();
+    if !stacked {
+        row = row.child(table);
+    }
     if let Some(item) = selected {
-        row = row.child(details_panel(ui, c, state, item, cx));
+        row = row.child(details_panel(ui, c, state, item, stacked, cx));
     }
 
     div()
@@ -166,7 +178,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .flex_col()
         .gap_3()
         .size_full()
-        .children(missing_banner(ui, c, state, items, cx))
+        .children(missing_banner(ui, c, state, items, view.viewport_h >= 760., cx))
         .child(row)
         .into_any_element()
 }
@@ -191,7 +203,6 @@ fn entries(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[AutorunIt
             ),
         );
     }
-    let disabled = items.iter().filter(|i| i.entry.disabled).count();
     let hint = match filter {
         Filter::Services => "Службы только показываются: их отключение может сломать Windows или драйверы.",
         Filter::Tasks => "Задания Microsoft можно выключить, но не удалить.",
@@ -206,9 +217,7 @@ fn entries(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[AutorunIt
         .py_3()
         .border_b_1()
         .border_color(c.border_subtle)
-        .child(div().flex().flex_wrap().items_center().gap_3().child(filters).child(div().flex_1()).when(disabled > 0, |d| {
-            d.child(widgets::badge(c, Tone::Neutral, format!("выключено: {disabled}")))
-        }))
+        .child(div().flex().child(filters))
         .child(div().text_xs().text_color(c.text_muted).child(hint));
 
     if state.autorun.is_none() {
@@ -358,7 +367,7 @@ fn entry_row(ui: &AutorunUi, c: &ThemeColors, i: &AutorunItem, ix: usize, select
         .into_any_element()
 }
 
-fn details_panel(ui: &AutorunUi, c: &ThemeColors, state: &AppState, i: &AutorunItem, cx: &Context<MainView>) -> AnyElement {
+fn details_panel(ui: &AutorunUi, c: &ThemeColors, state: &AppState, i: &AutorunItem, full: bool, cx: &Context<MainView>) -> AnyElement {
     let e = &i.entry;
     let caps = e.caps();
     let busy = state.autorun_pending.contains(&e.key());
@@ -400,9 +409,7 @@ fn details_panel(ui: &AutorunUi, c: &ThemeColors, state: &AppState, i: &AutorunI
         None
     };
 
-    widgets::card(c)
-        .w(px(360.))
-        .flex_shrink_0()
+    widgets::panel_width(widgets::card(c), full)
         .min_h_0()
         .child(
             div()
@@ -446,7 +453,7 @@ fn details_panel(ui: &AutorunUi, c: &ThemeColors, state: &AppState, i: &AutorunI
 }
 
 /// Предупреждение о записях, чьих программ больше нет, с предложением убрать.
-fn missing_banner(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[AutorunItem], cx: &Context<MainView>) -> Option<AnyElement> {
+fn missing_banner(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[AutorunItem], tall: bool, cx: &Context<MainView>) -> Option<AnyElement> {
     let missing: Vec<&AutorunItem> = items.iter().filter(|i| i.missing && i.entry.caps().delete).collect();
     if missing.is_empty() {
         return None;
@@ -485,17 +492,23 @@ fn missing_banner(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[Au
     }
     let rest = missing.len().saturating_sub(MISSING_SHOWN);
     let admin_only = missing.iter().any(|i| !ui.can_edit(i));
+    // В низком окне предупреждение свёрнуто в одну строку: место нужно списку.
+    let open = ui.banner_open.unwrap_or(tall);
+    let fold = widgets::link(c, "autorun-missing-fold", if open { "Свернуть" } else { "Показать" }).on_click(cx.listener(move |this, _, _, cx| {
+        this.autorun.banner_open = Some(!open);
+        cx.notify();
+    }));
     Some(
         widgets::card(c)
-            .p_4()
-            .gap_2()
+            .when(open, |d| d.p_4().gap_2())
+            .when(!open, |d| d.px_4().py_2())
             .border_color(c.status_warn.with_alpha(0.5))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(widgets::icon_tile(c, Icon::AlertTriangle, Tone::Warn, 36.))
+                    .child(widgets::icon_tile(c, Icon::AlertTriangle, Tone::Warn, if open { 36. } else { 28. }))
                     .child(
                         div()
                             .flex()
@@ -507,11 +520,13 @@ fn missing_banner(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[Au
                             } else {
                                 format!("Программ из автозагрузки больше нет: {}", missing.len())
                             }))
-                            .child(div().text_xs().text_color(c.text_muted).child(
-                                "Файлы удалены, а записи остались. Они ничего не запускают — их можно убрать.",
-                            )),
+                            .when(open, |d| {
+                                d.child(div().text_xs().text_color(c.text_muted).child(
+                                    "Файлы удалены, а записи остались. Они ничего не запускают — их можно убрать.",
+                                ))
+                            }),
                     )
-                    .when(rest > 0, |d| {
+                    .when(rest > 0 && open, |d| {
                         d.child(widgets::link(c, "autorun-missing-all", format!("Все ({})", missing.len())).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.autorun.tab = Tab::Entries;
@@ -519,10 +534,11 @@ fn missing_banner(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[Au
                                 cx.notify();
                             },
                         )))
-                    }),
+                    })
+                    .child(fold),
             )
-            .child(rows)
-            .when(admin_only, |d| {
+            .when(open, |d| d.child(rows))
+            .when(open && admin_only, |d| {
                 d.child(widgets::muted(c, "Записи для всех пользователей убираются из окна, запущенного от имени администратора.").text_xs())
             })
             .into_any_element(),
