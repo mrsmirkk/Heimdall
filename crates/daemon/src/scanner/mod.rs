@@ -402,6 +402,20 @@ impl ScanService {
         }
     }
 
+    /// Подхватывает итог последней проверки из БД (после перезапуска службы).
+    pub async fn restore_last(&self) {
+        match self.storage.last_scan_job().await {
+            Ok(Some(last)) => {
+                let mut guard = lock(&self.job);
+                if guard.is_none() {
+                    *guard = Some(last);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "история проверок не прочитана"),
+        }
+    }
+
     pub async fn info(&self) -> Vec<ScannerModuleInfo> {
         self.engine.info().await
     }
@@ -413,6 +427,14 @@ impl ScanService {
 
     pub fn job(&self) -> Option<ScanJobStatus> {
         lock(&self.job).clone()
+    }
+
+    /// Забывает завершённую проверку (после очистки журнала); идущую не трогает.
+    pub fn forget_finished(&self) {
+        let mut job = lock(&self.job);
+        if job.as_ref().is_some_and(|j| !j.state.is_active()) {
+            *job = None;
+        }
     }
 
     pub fn cancel(&self) -> bool {
@@ -546,7 +568,18 @@ impl ScanService {
             allowlist: Arc::clone(&self.allowlist),
             last_emit: Instant::now(),
         };
-        tokio::task::spawn_blocking(move || runner.run(plan, ctx));
+        let (job, storage) = (Arc::clone(&self.job), self.storage.clone());
+        tokio::spawn(async move {
+            if tokio::task::spawn_blocking(move || runner.run(plan, ctx)).await.is_err() {
+                return;
+            }
+            let done = lock(&job).clone().filter(|j| !j.state.is_active());
+            if let Some(done) = done
+                && let Err(e) = storage.save_scan_job(&done).await
+            {
+                tracing::warn!(error = %e, "итог проверки не сохранён");
+            }
+        });
         Ok(status)
     }
 

@@ -13,6 +13,7 @@
 
 mod app;
 mod config;
+mod firewall;
 mod format;
 mod icons;
 mod ipc_client;
@@ -22,6 +23,7 @@ mod setup;
 mod sandbox;
 #[cfg(windows)]
 mod single_instance;
+mod sysinfo;
 mod theme;
 #[cfg(windows)]
 mod tray;

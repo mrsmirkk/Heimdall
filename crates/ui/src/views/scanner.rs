@@ -134,11 +134,7 @@ fn job_card(c: &ThemeColors, state: &AppState, job: &ScanJobStatus, cx: &Context
     let (tone, label) = state_label(&job.state);
     let active = job.state.is_active();
     let elapsed = job.finished_at.unwrap_or_else(now).0.saturating_sub(job.started_at.0).max(0) as u64 / 1000;
-    let progress = match job.total {
-        Some(t) if t > 0 => job.scanned as f32 / t as f32,
-        Some(_) => 1.0,
-        None => 0.0,
-    };
+    let progress = widgets::scan_fraction(job.scanned, job.total);
 
     let mut card = widgets::card(c)
         .child(
@@ -155,25 +151,22 @@ fn job_card(c: &ThemeColors, state: &AppState, job: &ScanJobStatus, cx: &Context
                     })))
                 }),
         )
-        .child(
-            div()
-                .h(px(6.))
-                .w_full()
-                .rounded_full()
-                .bg(c.border_subtle)
-                .child(div().h_full().rounded_full().bg(c.accent).w(gpui::relative(progress.clamp(0.0, 1.0)))),
-        )
-        .child(widgets::muted(
-            c,
-            format!(
-                "Проверено {}{} · пропущено {} · найдено {} · {}",
-                job.scanned,
-                job.total.map(|t| format!(" из {t}")).unwrap_or_default(),
-                job.skipped,
+        .child(widgets::progress_bar(c, progress))
+        .child(widgets::muted(c, {
+            let counts = format!(
+                "проверено {}{} · пропущено {} · найдено {}",
+                format::count(job.scanned),
+                job.total.map(|t| format!(" из {}", format::count(t))).unwrap_or_default(),
+                format::count(job.skipped),
                 job.findings_total,
-                format::duration(std::time::Duration::from_secs(elapsed)),
-            ),
-        ))
+            );
+            let took = format::duration(std::time::Duration::from_secs(elapsed));
+            match job.finished_at.filter(|_| !active) {
+                // Как «Последняя проверка» в «Безопасности Windows»: когда и сколько длилась.
+                Some(at) => format!("Закончена {} · длилась {took} · {counts}", format::when(at, now())),
+                None => format!("Идёт {took} · {counts}"),
+            }
+        }))
         .children(job.current.as_ref().filter(|_| active).map(|p| {
             widgets::path_line(c, p.display().to_string())
         }));

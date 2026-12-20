@@ -66,38 +66,58 @@ pub struct LoadSample {
     pub connections: u32,
 }
 const MAX_ALERTS: usize = 500;
+/// Как часто перечитывать состояние брандмауэра Windows.
+const FIREWALL_POLL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Overview,
+    Protection,
+    Events,
     Processes,
     Network,
     Scanner,
     Autorun,
     Quarantine,
+    ScanHistory,
     Settings,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 7] = [
+    pub const ALL: [Screen; 10] = [
         Screen::Overview,
+        Screen::Protection,
+        Screen::Events,
         Screen::Processes,
         Screen::Network,
         Screen::Scanner,
         Screen::Autorun,
         Screen::Quarantine,
+        Screen::ScanHistory,
         Screen::Settings,
     ];
 
     pub fn title(self) -> &'static str {
         match self {
             Screen::Overview => "Обзор",
+            Screen::Protection => "Защита от угроз",
+            Screen::Events => "События",
             Screen::Processes => "Процессы",
             Screen::Network => "Сеть и фаервол",
             Screen::Scanner => "Сканер",
             Screen::Autorun => "Автозагрузка",
             Screen::Quarantine => "Карантин",
+            Screen::ScanHistory => "История проверок",
             Screen::Settings => "Настройки",
+        }
+    }
+
+    /// Раздел, подстраницей которого является экран: в меню его нет, в заголовке —
+    /// «Защита от угроз › Сканер».
+    pub fn parent(self) -> Option<Screen> {
+        match self {
+            Screen::Scanner | Screen::Quarantine | Screen::ScanHistory => Some(Screen::Protection),
+            _ => None,
         }
     }
 }
@@ -127,6 +147,7 @@ enum Fetch {
     Baseline,
     Config,
     ScanJob,
+    ScanHistory,
     ScannerInfo,
     Quarantine,
 }
@@ -142,11 +163,20 @@ pub struct AppState {
     last_sample: Option<Instant>,
     pub details: Option<ProcessDetails>,
     pub selected_pid: Option<u32>,
+    /// Тревога, открытая на вкладке «События».
+    pub selected_alert: Option<Uuid>,
     pub connections: Vec<NetworkEvent>,
     pub rules: Vec<FirewallRuleInfo>,
+    /// Брандмауэр Windows: `None` — ещё не опрошен, `Some(None)` — недоступен.
+    pub firewall: Option<Option<crate::firewall::FirewallState>>,
+    /// Память и скорость сети машины — для процентов на «Процессах».
+    pub system: crate::sysinfo::SystemInfo,
+    firewall_polled: Option<Instant>,
     pub baseline: Vec<BaselineDiff>,
     pub daemon_config: Option<DaemonConfig>,
     pub scan_job: Option<ScanJobStatus>,
+    /// Журнал завершённых проверок, новые сначала (вкладка «Защита от угроз»).
+    pub scan_history: Vec<ScanJobStatus>,
     pub scanner_info: Vec<ScannerModuleInfo>,
     /// Последняя проверка одного файла: путь и отчёт.
     pub file_report: Option<(PathBuf, MultiScanReport)>,
@@ -217,11 +247,16 @@ impl AppState {
             last_sample: None,
             details: None,
             selected_pid: None,
+            selected_alert: None,
             connections: Vec::new(),
             rules: Vec::new(),
+            firewall: None,
+            firewall_polled: None,
+            system: crate::sysinfo::query(),
             baseline: Vec::new(),
             daemon_config: None,
             scan_job: None,
+            scan_history: Vec::new(),
             scanner_info: Vec::new(),
             file_report: None,
             quarantine: Vec::new(),
@@ -400,9 +435,23 @@ impl AppState {
         // Список процессов нужен всегда: из него строится график мониторинга.
         self.fetch_processes(cx);
         match self.screen {
-            Screen::Overview => {}
-            Screen::Processes => self.fetch_details(cx),
+            Screen::Overview => {
+                self.poll_firewall(cx);
+                // Итог последней проверки — для плитки «Сканер».
+                if self.scan_job.is_none() {
+                    self.fetch_scan_job(cx);
+                }
+            }
+            Screen::Events => {}
+            // Ход и итог проверки — на карточке состояния.
+            Screen::Protection => self.fetch_scan_job(cx),
+            Screen::ScanHistory => self.fetch_scan_history(cx),
+            Screen::Processes => {
+                self.system = crate::sysinfo::query();
+                self.fetch_details(cx);
+            }
             Screen::Network => {
+                self.poll_firewall(cx);
                 self.fetch(Fetch::Connections, ClientRequest::ListConnections, cx, |s, b| {
                     if let ResponseBody::Connections(c) = b {
                         s.connections = c;
@@ -417,11 +466,7 @@ impl AppState {
             Screen::Autorun => self.fetch_baseline(cx),
             Screen::Scanner => {
                 // Ход проверки приходит событиями; запрос — на случай переподключения.
-                self.fetch(Fetch::ScanJob, ClientRequest::GetScanJob, cx, |s, b| {
-                    if let ResponseBody::ScanJob(j) = b {
-                        s.scan_job = j.map(|j| *j);
-                    }
-                });
+                self.fetch_scan_job(cx);
                 if self.scanner_info.is_empty() {
                     self.fetch_scanner_info(cx);
                 }
@@ -429,6 +474,41 @@ impl AppState {
             Screen::Quarantine => self.fetch_quarantine(cx),
             Screen::Settings => {}
         }
+    }
+
+    fn fetch_scan_history(&mut self, cx: &mut Context<Self>) {
+        self.fetch(Fetch::ScanHistory, ClientRequest::ListScanHistory, cx, |s, b| {
+            if let ResponseBody::ScanHistory(h) = b {
+                s.scan_history = h;
+            }
+        });
+    }
+
+    fn fetch_scan_job(&mut self, cx: &mut Context<Self>) {
+        self.fetch(Fetch::ScanJob, ClientRequest::GetScanJob, cx, |s, b| {
+            if let ResponseBody::ScanJob(j) = b {
+                s.scan_job = j.map(|j| *j);
+            }
+        });
+    }
+
+    /// Состояние брандмауэра Windows — не чаще раза в [`FIREWALL_POLL`], в фоновом потоке.
+    fn poll_firewall(&mut self, cx: &mut Context<Self>) {
+        if self.firewall_polled.is_some_and(|t| t.elapsed() < FIREWALL_POLL) {
+            return;
+        }
+        self.firewall_polled = Some(Instant::now());
+        let task = cx.background_executor().spawn(async { crate::firewall::query() });
+        cx.spawn(async move |this, cx| {
+            let state = task.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.firewall != Some(state) {
+                    s.firewall = Some(state);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn fetch_scanner_info(&mut self, cx: &mut Context<Self>) {
@@ -523,6 +603,28 @@ impl AppState {
         self.details = None;
         self.fetch_details(cx);
         cx.notify();
+    }
+
+    pub fn select_alert(&mut self, id: Option<Uuid>, cx: &mut Context<Self>) {
+        if self.selected_alert != id {
+            self.selected_alert = id;
+            cx.notify();
+        }
+    }
+
+    pub fn open_alert(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.navigate(Screen::Events, cx);
+        self.select_alert(Some(id), cx);
+    }
+
+    /// Отмечает прочитанными сразу несколько тревог («Прочитать все», автоматическое
+    /// прочтение просмотренных). Запросы — по одному: так их понимает служба.
+    pub fn acknowledge_many(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
+        for id in ids {
+            if self.alerts.iter().any(|a| a.id == id && !a.acknowledged) {
+                self.acknowledge(id, cx);
+            }
+        }
     }
 
     pub fn open_process(&mut self, pid: u32, cx: &mut Context<Self>) {
@@ -835,6 +937,29 @@ impl AppState {
         });
     }
 
+    /// Очистка журнала событий. Служба оставит в нём запись об очистке.
+    pub fn clear_alerts(&mut self, cx: &mut Context<Self>) {
+        self.act(ClientRequest::ClearAlerts, "История событий очищена".into(), cx, |s, cx| {
+            s.selected_alert = None;
+            s.in_flight.remove(&Fetch::Alerts);
+            s.in_flight.remove(&Fetch::Status);
+            s.fetch_alerts(cx);
+            s.refresh(cx);
+        });
+    }
+
+    /// Очистка журнала проверок; итог последней проверки забывается вместе с ним.
+    pub fn clear_scan_history(&mut self, cx: &mut Context<Self>) {
+        self.act(ClientRequest::ClearScanHistory, "История проверок очищена".into(), cx, |s, cx| {
+            s.scan_history.clear();
+            if s.scan_job.as_ref().is_some_and(|j| !j.state.is_active()) {
+                s.scan_job = None;
+            }
+            s.in_flight.remove(&Fetch::ScanHistory);
+            s.fetch_scan_history(cx);
+        });
+    }
+
     pub fn accept_baseline(&mut self, cx: &mut Context<Self>) {
         self.act(ClientRequest::AcceptBaseline, "Текущая автозагрузка принята как эталон".into(), cx, |s, cx| {
             s.fetch_baseline(cx)
@@ -995,12 +1120,9 @@ impl AppState {
                     }
                 });
             }
-            (_, alert) => {
+            _ => {
                 self.show_window(cx);
-                match alert.and_then(|a| a.pid) {
-                    Some(pid) => self.open_process(pid, cx),
-                    None => self.navigate(Screen::Overview, cx),
-                }
+                self.open_alert(id, cx);
             }
         }
     }

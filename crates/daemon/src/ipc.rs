@@ -319,6 +319,15 @@ pub async fn dispatch(
         ClientRequest::AcknowledgeAlert { id } => {
             if state.storage.acknowledge_alert(id).await.map_err(internal)? { Ok(ResponseBody::Ack) } else { Err(IpcError::NotFound) }
         }
+        ClientRequest::ClearAlerts => {
+            let removed = state.storage.clear_alerts().await.map_err(internal)?;
+            state.alert_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let account = client.account.clone().unwrap_or_else(|| "неизвестная учётная запись".into());
+            tracing::warn!(removed, %account, "журнал событий очищен");
+            // След очистки остаётся в журнале: стереть историю незаметно нельзя.
+            let _ = state.alerts.send(history_cleared_alert(removed, &account)).await;
+            Ok(ResponseBody::Ack)
+        }
 
         // ── Сканер ──
         ClientRequest::ScanFile { path } => {
@@ -335,6 +344,13 @@ pub async fn dispatch(
             if state.scanner.cancel() { Ok(ResponseBody::Ack) } else { Err(IpcError::NotFound) }
         }
         ClientRequest::GetScanJob => Ok(ResponseBody::ScanJob(state.scanner.job().map(Box::new))),
+        ClientRequest::ListScanHistory => Ok(ResponseBody::ScanHistory(state.storage.scan_history().await.map_err(internal)?)),
+        ClientRequest::ClearScanHistory => {
+            let removed = state.storage.clear_scan_history().await.map_err(internal)?;
+            state.scanner.forget_finished();
+            tracing::info!(removed, account = ?client.account, "журнал проверок очищен");
+            Ok(ResponseBody::Ack)
+        }
         ClientRequest::GetScannerInfo => Ok(ResponseBody::ScannerInfo(state.scanner.info().await)),
 
         // ── Карантин ──
@@ -489,6 +505,23 @@ mod platform {
     pub fn act(_: u32, _: ProcessAction) -> std::io::Result<()> {
         Err(std::io::Error::other("не реализовано для этой платформы"))
     }
+}
+
+/// Запись «Журнал событий очищен»: сведения, уже прочитана — внимания не требует,
+/// но остаётся в журнале со временем и учётной записью.
+fn history_cleared_alert(removed: u64, account: &str) -> heimdall_core::alert::SecurityAlert {
+    use heimdall_core::alert::{AlertKind, DedupKey, SecurityAlert, Severity};
+    let now = heimdall_core::Timestamp::now();
+    let mut alert = SecurityAlert::new(
+        Severity::Info,
+        AlertKind::Other,
+        "Журнал событий очищен",
+        DedupKey::Custom(format!("history-cleared:{}", now.0)),
+        now,
+    );
+    alert.details = format!("Удалено событий: {removed}. Учётная запись: {account}.");
+    alert.acknowledged = true;
+    alert
 }
 
 fn resource_usage(state: &DaemonState) -> DaemonResourceUsage {

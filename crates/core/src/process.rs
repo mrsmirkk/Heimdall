@@ -59,6 +59,12 @@ pub struct ProcessInfo {
     pub sha256: Option<Sha256>,
     /// Есть ли у процесса видимое окно верхнего уровня (для эвристики майнеров).
     pub has_visible_window: Option<bool>,
+    /// Сеть: принято и отправлено, байт в секунду за последний интервал опроса.
+    /// Ноль — трафика нет или счётчики недоступны (служба без прав на ETW).
+    #[serde(default)]
+    pub net_rx_bps: u64,
+    #[serde(default)]
+    pub net_tx_bps: u64,
 }
 
 impl ProcessInfo {
@@ -78,6 +84,8 @@ impl ProcessInfo {
             signature: SignatureStatus::Unknown,
             sha256: None,
             has_visible_window: None,
+            net_rx_bps: 0,
+            net_tx_bps: 0,
         }
     }
 }

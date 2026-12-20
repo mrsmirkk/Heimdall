@@ -1,13 +1,14 @@
-//! «Обзор»: состояние защиты, ресурсы службы, фиды и последние тревоги.
+//! «Обзор»: состояние защиты, мониторинг и базы угроз. Тревоги — на вкладке «События».
 
 use gpui::{div, prelude::*, px, AnyElement, Context, SharedString};
-use heimdall_core::alert::{AlertAction, SecurityAlert, Severity};
-use heimdall_core::ipc::{DaemonStatus, ProcessAction};
-use heimdall_core::scan::ScanTarget;
+use heimdall_core::alert::{SecurityAlert, Severity};
+use heimdall_core::ipc::DaemonStatus;
+use heimdall_core::scan::{ScanJobState, ScanJobStatus, ScanTarget};
 use heimdall_core::time::Timestamp;
 
-use super::{Confirm, MainView};
+use super::MainView;
 use crate::app::{now, AppState, Screen, LOAD_HISTORY};
+use crate::firewall::Profile;
 use crate::icons::{icon, Icon};
 use crate::format;
 use crate::theme::ThemeColors;
@@ -21,18 +22,6 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
     let critical = unread.iter().filter(|a| a.severity == Severity::Critical).count();
     let warnings = unread.iter().filter(|a| a.severity == Severity::Warning).count();
 
-    let alerts: Vec<&SecurityAlert> = state.alerts.iter().take(100).collect();
-    let mut list = div().flex().flex_col();
-    if alerts.is_empty() {
-        list = list.child(widgets::empty_state(c, "Событий нет — всё спокойно"));
-    }
-    for (i, a) in alerts.into_iter().enumerate() {
-        if i > 0 {
-            list = list.child(widgets::divider(c));
-        }
-        list = list.child(alert_row(c, a, i, now, cx));
-    }
-
     div()
         .id("overview")
         .flex()
@@ -43,65 +32,104 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .child(hero(c, state, critical, warnings, now, cx))
         .children(state.status.as_ref().map(|st| monitor_card(c, state, st, cx)))
         .children(state.status.as_ref().map(|st| tiles(c, state, st, now, cx)))
-        .child(
-            widgets::card(c)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(widgets::icon_tile(c, Icon::Bell, Tone::Accent, 32.))
-                        .child(div().flex_1().child(widgets::heading(c, "События")))
-                        .when(!unread.is_empty(), |d| {
-                            d.child(widgets::badge(c, Tone::Warn, format!("непрочитанных: {}", unread.len())))
-                        }),
-                )
-                .child(list),
-        )
-        .children(state.status.as_ref().map(|st| feeds_card(c, st, now, cx)))
         .into_any_element()
 }
 
-/// Главный блок: общий вердикт, как в Defender/Malwarebytes.
+/// Что делает главная кнопка общего вердикта.
+#[derive(Clone, Copy)]
+enum Act {
+    Open(Screen),
+    EnableRealtime,
+    QuickScan,
+    UpdateFeeds,
+    FirewallSettings,
+}
+
+/// Страница брандмауэра в «Безопасности Windows»: Heimdall его только читает.
+pub const FIREWALL_URI: &str = "windowsdefender://network/";
+
+fn run(act: Act, this: &mut MainView, cx: &mut Context<MainView>) {
+    match act {
+        Act::Open(screen) => this.state.update(cx, |s, cx| s.navigate(screen, cx)),
+        Act::EnableRealtime => this.state.update(cx, |s, cx| {
+            s.update_daemon_config("Защита на лету включена", cx, |d| d.realtime.enabled = true)
+        }),
+        Act::QuickScan => this.state.update(cx, |s, cx| {
+            if !s.scan_running() {
+                s.start_scan(ScanTarget::Quick, cx);
+            }
+            s.navigate(Screen::Scanner, cx);
+        }),
+        Act::UpdateFeeds => this.state.update(cx, |s, cx| s.update_feeds(cx)),
+        Act::FirewallSettings => cx.open_url(FIREWALL_URI),
+    }
+}
+
+/// Главный блок: общий вердикт по всем разделам, как «Безопасность с первого взгляда».
 fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now: Timestamp, cx: &Context<MainView>) -> impl IntoElement {
     let feed_error = state.status.as_ref().is_some_and(|st| st.feeds.iter().any(|f| f.last_error.is_some()));
-    let (tone, ic, title, text): (Tone, Icon, &str, String) = match &state.status {
-        None => (Tone::Neutral, Icon::Shield, "Получение состояния…", "Ждём ответа службы".into()),
+    let firewall_off = matches!(state.firewall, Some(Some(f)) if f.active_off());
+    type Verdict = (Tone, Icon, &'static str, String, Option<(Icon, &'static str, Act)>);
+    let (tone, ic, title, text, primary): Verdict = match &state.status {
+        None => (Tone::Neutral, Icon::Shield, "Получение состояния…", "Ждём ответа службы".into(), None),
         Some(st) if !st.realtime.enabled => (
             Tone::Danger,
             Icon::ShieldOff,
             "Защита на лету выключена",
             "Запускаемые программы и новые файлы не проверяются автоматически".into(),
+            state.daemon_config.is_some().then_some((Icon::ShieldCheck, "Включить защиту", Act::EnableRealtime)),
         ),
         Some(st) if !st.protection_active => (
             Tone::Danger,
             Icon::ShieldOff,
             "Защита на лету не работает",
             st.realtime.problems.first().cloned().unwrap_or_else(|| "Источники событий не запустились — проверьте службу Heimdall".into()),
+            None,
         ),
         Some(_) if critical > 0 => (
             Tone::Danger,
             Icon::ShieldAlert,
             "Обнаружены угрозы",
             format!("{} — требуется ваше решение", plural(critical, "критическое событие", "критических события", "критических событий")),
+            Some((Icon::Bell, "Открыть события", Act::Open(Screen::Events))),
         ),
         Some(_) if warnings > 0 => (
             Tone::Warn,
             Icon::ShieldAlert,
             "Требуется внимание",
-            format!("{} — просмотрите их ниже", plural(warnings, "новое предупреждение", "новых предупреждения", "новых предупреждений")),
+            plural(warnings, "новое предупреждение", "новых предупреждения", "новых предупреждений"),
+            Some((Icon::Bell, "Открыть события", Act::Open(Screen::Events))),
+        ),
+        Some(_) if firewall_off => (
+            Tone::Warn,
+            Icon::ShieldAlert,
+            "Брандмауэр Windows выключен",
+            "Входящие подключения к компьютеру из сети не фильтруются".into(),
+            Some((Icon::Globe, "Параметры брандмауэра", Act::FirewallSettings)),
         ),
         Some(_) if feed_error => (
             Tone::Warn,
             Icon::ShieldAlert,
             "Базы угроз не обновлены",
-            "Защита работает, но часть источников недоступна — подробности ниже".into(),
+            "Защита работает, но часть источников недоступна — подробности в разделе «Защита от угроз»".into(),
+            Some((Icon::Refresh, "Повторить обновление", Act::UpdateFeeds)),
+        ),
+        Some(st) if st.baseline_changes > 0 => (
+            Tone::Warn,
+            Icon::ShieldAlert,
+            "Автозагрузка изменилась",
+            format!(
+                "{} с последнего эталона — посмотрите, всё ли вам знакомо",
+                plural(st.baseline_changes as usize, "новое изменение", "новых изменения", "новых изменений")
+            ),
+            Some((Icon::Autorun, "Открыть автозагрузку", Act::Open(Screen::Autorun))),
         ),
         Some(_) => (
             Tone::Safe,
             Icon::ShieldCheck,
             "Компьютер защищён",
-            "Защита на лету и мониторинг работают, новых угроз нет".into(),
+            "Защита на лету и мониторинг работают, действий не требуется".into(),
+            None,
         ),
     };
     let color = tone.color(c);
@@ -117,8 +145,8 @@ fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now
             now.duration_since(st.started_at).map(format::duration).unwrap_or_default()
         )
     });
-    let realtime_off = state.status.as_ref().is_some_and(|st| !st.realtime.enabled) && state.daemon_config.is_some();
     let scanning = state.scan_running();
+    let has_primary = primary.is_some();
 
     div()
         .relative()
@@ -155,35 +183,23 @@ fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now
                 .flex_col()
                 .flex_shrink_0()
                 .gap_2()
-                .when(realtime_off, |d| {
-                    d.child(widgets::button_icon(c, "hero-realtime", Icon::ShieldCheck, "Включить защиту", Tone::Accent).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.state.update(cx, |s, cx| {
-                                s.update_daemon_config("Защита на лету включена", cx, |d| d.realtime.enabled = true)
-                            })
-                        }),
-                    ))
-                })
+                .children(primary.map(|(ic, label, act)| {
+                    widgets::button_icon(c, "hero-primary", ic, label, Tone::Accent)
+                        .on_click(cx.listener(move |this, _, _, cx| run(act, this, cx)))
+                }))
                 .child(
                     widgets::button_icon(
                         c,
                         "hero-scan",
                         Icon::Scan,
                         if scanning { "Идёт проверка…" } else { "Быстрая проверка" },
-                        if realtime_off { Tone::Neutral } else { Tone::Accent },
+                        if has_primary { Tone::Neutral } else { Tone::Accent },
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.update(cx, |s, cx| {
-                            if !s.scan_running() {
-                                s.start_scan(ScanTarget::Quick, cx);
-                            }
-                            s.navigate(Screen::Scanner, cx);
-                        })
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| run(Act::QuickScan, this, cx))),
                 )
                 .child(
                     widgets::button_icon(c, "hero-feeds", Icon::Refresh, "Обновить базы", Tone::Neutral)
-                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.update_feeds(cx)))),
+                        .on_click(cx.listener(|this, _, _, cx| run(Act::UpdateFeeds, this, cx))),
                 ),
         )
 }
@@ -308,72 +324,114 @@ fn chart_scale(max: f32) -> f32 {
     [10.0, 20.0, 25.0, 40.0, 50.0, 75.0, 100.0].into_iter().find(|s| *s >= max * 1.15).unwrap_or(100.0)
 }
 
-/// Плитки «Безопасность с первого взгляда» — каждая ведёт на свой экран.
+/// Раздел на «Обзоре»: состояние одной строкой и действие, если оно нужно.
+struct Area {
+    screen: Screen,
+    icon: Icon,
+    title: &'static str,
+    tone: Tone,
+    status: String,
+    action: Option<(&'static str, Act)>,
+}
+
+/// Плитки «Безопасность с первого взгляда»: у каждого раздела — отметка статуса
+/// на иконке, короткое пояснение и кнопка, если требуется действие.
 fn tiles(c: &ThemeColors, state: &AppState, st: &DaemonStatus, now: Timestamp, cx: &Context<MainView>) -> impl IntoElement {
+    let rt = &st.realtime;
+    let realtime = if !rt.enabled {
+        (Tone::Danger, "Выключена: новые файлы не проверяются".to_string(), Some(("Включить", Act::EnableRealtime)))
+    } else if !st.protection_active {
+        (Tone::Danger, "Не работает — подробности в разделе защиты".to_string(), None)
+    } else {
+        let threats = if rt.threats > 0 { format!(", угроз: {}", rt.threats) } else { String::new() };
+        (Tone::Safe, format!("Работает · проверено файлов {}{threats}", format::count(rt.files_scanned)), None)
+    };
+
     let scan = match &state.scan_job {
-        Some(j) if j.state.is_active() => (Tone::Info, format!("Проверка: {}", format::count(j.scanned))),
-        Some(j) if j.findings_total > 0 => (Tone::Danger, format!("Угроз: {}", j.findings_total)),
-        Some(_) => (Tone::Safe, "Угроз нет".to_string()),
-        None => (Tone::Neutral, "Не запускался".to_string()),
+        Some(j) if j.state.is_active() => (Tone::Info, format!("Идёт проверка: {} файлов", format::count(j.scanned)), None),
+        Some(j) if j.findings_total > 0 => (
+            Tone::Danger,
+            format!("Найдено угроз: {} · {}", j.findings_total, scan_when(j, now)),
+            Some(("Посмотреть", Act::Open(Screen::Scanner))),
+        ),
+        Some(j) if j.state == ScanJobState::Completed => (Tone::Safe, format!("Угроз нет · {}", scan_when(j, now)), None),
+        Some(j) => (Tone::Warn, format!("Последняя проверка прервана · {}", scan_when(j, now)), Some(("Проверить", Act::QuickScan))),
+        None => (Tone::Neutral, "Проверка ещё не запускалась".to_string(), Some(("Проверить", Act::QuickScan))),
+    };
+
+    let firewall = match state.firewall {
+        None => (Tone::Neutral, "Проверяется…".to_string(), None),
+        Some(None) => (Tone::Neutral, "Состояние недоступно".to_string(), None),
+        Some(Some(f)) if f.active_off() => {
+            // Выключенный профиль, подключённый — в первую очередь.
+            let off = Profile::ALL.into_iter().filter(|p| !f.enabled(*p)).max_by_key(|p| f.is_active(*p)).unwrap_or(f.primary());
+            (Tone::Warn, format!("Выключен: {}", off.title().to_lowercase()), Some(("Параметры", Act::FirewallSettings)))
+        }
+        Some(Some(f)) => (Tone::Safe, format!("Включён · {}", f.primary().title().to_lowercase()), None),
     };
 
     let autorun = if st.baseline_changes > 0 {
-        (Tone::Warn, plural(st.baseline_changes as usize, "изменение", "изменения", "изменений"))
+        (
+            Tone::Warn,
+            format!("{} с эталона", plural(st.baseline_changes as usize, "изменение", "изменения", "изменений")),
+            Some(("Просмотреть", Act::Open(Screen::Autorun))),
+        )
     } else {
-        (Tone::Safe, "Без изменений".to_string())
-    };
-
-    let quarantine = if st.quarantine_items > 0 {
-        (Tone::Neutral, plural(st.quarantine_items as usize, "файл", "файла", "файлов"))
-    } else {
-        (Tone::Safe, "Пусто".to_string())
+        (Tone::Safe, "Без изменений".to_string(), None)
     };
 
     let errors = st.feeds.iter().filter(|f| f.last_error.is_some()).count();
     let latest = st.feeds.iter().filter_map(|f| f.last_success).max();
     let feeds = if errors > 0 {
-        (Tone::Danger, "Ошибка обновления".to_string())
+        (Tone::Warn, format!("Не обновились: {} из {}", errors, st.feeds.len()), Some(("Повторить", Act::UpdateFeeds)))
     } else if let Some(t) = latest {
-        (Tone::Safe, coarse_ago(t, now))
+        (Tone::Safe, format!("Актуальны · обновлены {}", coarse_ago(t, now).to_lowercase()), None)
     } else {
-        (Tone::Neutral, "Не загружались".to_string())
+        (Tone::Neutral, "Ещё не загружались".to_string(), Some(("Обновить", Act::UpdateFeeds)))
     };
 
-    let vt = if st.vt.enabled && st.vt.key_set {
-        (Tone::Safe, "Включён".to_string())
-    } else if st.vt.enabled {
-        (Tone::Warn, "Нет ключа API".to_string())
+    let quarantine = if st.quarantine_items > 0 {
+        (Tone::Neutral, plural(st.quarantine_items as usize, "файл изолирован", "файла изолированы", "файлов изолировано"), None)
     } else {
-        (Tone::Neutral, "Выключен".to_string())
+        (Tone::Safe, "Пусто".to_string(), None)
     };
 
-    div()
-        .grid()
-        .grid_cols(5)
-        .gap_4()
-        .child(tile(c, Screen::Scanner, Icon::Scan, "Сканер", scan, cx))
-        .child(tile(c, Screen::Autorun, Icon::Autorun, "Автозагрузка", autorun, cx))
-        .child(tile(c, Screen::Quarantine, Icon::Archive, "Карантин", quarantine, cx))
-        .child(tile(c, Screen::Settings, Icon::Database, "Базы угроз", feeds, cx))
-        .child(tile(c, Screen::Settings, Icon::Cloud, "VirusTotal", vt, cx))
+    let area = |screen, icon, title, (tone, status, action): (Tone, String, Option<(&'static str, Act)>)| Area {
+        screen,
+        icon,
+        title,
+        tone,
+        status,
+        action,
+    };
+    let areas = [
+        area(Screen::Protection, Icon::Shield, "Защита на лету", realtime),
+        area(Screen::Protection, Icon::Scan, "Проверка", scan),
+        area(Screen::Network, Icon::Globe, "Брандмауэр Windows", firewall),
+        area(Screen::Autorun, Icon::Autorun, "Автозагрузка", autorun),
+        area(Screen::Protection, Icon::Database, "Базы угроз", feeds),
+        area(Screen::Quarantine, Icon::Archive, "Карантин", quarantine),
+    ];
+
+    div().grid().grid_cols(3).gap_4().children(areas.into_iter().map(|a| tile(c, a, cx)))
 }
 
-fn tile(
-    c: &ThemeColors,
-    screen: Screen,
-    ic: Icon,
-    title: &'static str,
-    (tone, status): (Tone, String),
-    cx: &Context<MainView>,
-) -> impl IntoElement {
+/// «сегодня 13:15» для завершённой проверки.
+fn scan_when(job: &ScanJobStatus, now: Timestamp) -> String {
+    format::when(job.finished_at.unwrap_or(job.started_at), now)
+}
+
+fn tile(c: &ThemeColors, a: Area, cx: &Context<MainView>) -> impl IntoElement {
     let hover = c.border_subtle.mix(c.text_primary, 0.3);
     let hover_bg = c.bg_hover();
+    let screen = a.screen;
     div()
-        .id(SharedString::from(format!("tile-{title}")))
+        .id(SharedString::from(format!("tile-{}", a.title)))
         .flex()
         .flex_col()
         .gap_3()
-        .p_4()
+        .p_5()
+        .min_h(px(168.))
         .rounded(px(widgets::RADIUS_CARD))
         .bg(c.bg_surface)
         .border_1()
@@ -386,7 +444,7 @@ fn tile(
                 .flex()
                 .items_start()
                 .justify_between()
-                .child(widgets::icon_tile(c, ic, Tone::Accent, 36.))
+                .child(widgets::status_icon(c, a.icon, a.tone, 34.))
                 .child(icon(Icon::ChevronRight, 16., c.text_muted)),
         )
         .child(
@@ -394,16 +452,20 @@ fn tile(
                 .flex()
                 .flex_col()
                 .gap(px(3.))
-                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child(title))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(widgets::dot(tone.color(c), 7.))
-                        .child(div().min_w_0().truncate().text_sm().text_color(c.text_muted).child(status)),
-                ),
+                .child(div().text_base().font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child(a.title))
+                .child(div().text_sm().text_color(if a.tone == Tone::Danger { a.tone.color(c) } else { c.text_muted }).child(a.status)),
         )
+        .child(div().flex_1())
+        .children(a.action.map(|(label, act)| {
+            div().flex().child(
+                widgets::button(c, SharedString::from(format!("tile-act-{}", a.title)), label, Tone::Accent).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        run(act, this, cx);
+                    },
+                )),
+            )
+        }))
         .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.navigate(screen, cx))))
 }
 
@@ -418,176 +480,12 @@ fn coarse_ago(t: Timestamp, now: Timestamp) -> String {
     }
 }
 
-fn feeds_card(c: &ThemeColors, st: &DaemonStatus, now: Timestamp, cx: &Context<MainView>) -> impl IntoElement {
-    let mut card = widgets::card(c).child(
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(widgets::icon_tile(c, Icon::Database, Tone::Accent, 32.))
-            .child(div().flex_1().child(widgets::heading(c, "Источники угроз")))
-            .child(
-                widgets::button_icon(c, "feeds-update", Icon::Refresh, "Обновить сейчас", Tone::Neutral)
-                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.update_feeds(cx)))),
-            ),
-    );
-    if st.feeds.is_empty() {
-        card = card.child(widgets::muted(c, "Источники ещё не загружались"));
-    }
-    let mut rows = div().flex().flex_col();
-    for (i, f) in st.feeds.iter().enumerate() {
-        let (tone, status) = match (&f.last_error, f.last_success) {
-            (Some(e), _) => (Tone::Danger, e.clone()),
-            (None, Some(t)) => (Tone::Safe, format!("обновлён {}", format::ago(t, now))),
-            (None, None) => (Tone::Neutral, "ещё не загружался".into()),
-        };
-        if i > 0 {
-            rows = rows.child(widgets::divider(c));
-        }
-        rows = rows.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .py_2()
-                .text_sm()
-                .child(widgets::dot(tone.color(c), 8.))
-                .child(div().w(px(220.)).flex_shrink_0().text_color(c.text_primary).child(f.source_id.clone()))
-                .child(div().w(px(130.)).flex_shrink_0().text_color(c.text_muted).child({
-                    let n = f.item_count as usize;
-                    let word = plural(n, "запись", "записи", "записей");
-                    word.replacen(&n.to_string(), &format::count(f.item_count), 1)
-                }))
-                .child(div().flex_1().min_w_0().truncate().text_color(if f.last_error.is_some() { tone.color(c) } else { c.text_muted }).child(status)),
-        );
-    }
-    card.child(rows)
-}
-
 /// «1 файл», «3 файла», «7 файлов».
-fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
+pub(crate) fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
     let word = match (n % 10, n % 100) {
         (1, r) if r != 11 => one,
         (2..=4, r) if !(12..=14).contains(&r) => few,
         _ => many,
     };
     format!("{n} {word}")
-}
-
-fn alert_row(c: &ThemeColors, a: &SecurityAlert, i: usize, now: Timestamp, cx: &Context<MainView>) -> impl IntoElement {
-    let tone = match a.severity {
-        Severity::Info => Tone::Info,
-        Severity::Warning => Tone::Warn,
-        Severity::Critical => Tone::Danger,
-    };
-    let id = a.id;
-    let mut meta = vec![format::alert_kind(a.kind).to_owned(), format::ago(a.last_seen, now)];
-    if a.count > 1 {
-        meta.push(format!("повторов: {}", a.count));
-    }
-    if let Some(score) = a.risk_score {
-        meta.push(format!("риск {score}"));
-    }
-    if let Some(r) = a.remote {
-        meta.push(r.to_string());
-    }
-
-    let mut actions = div().flex().gap_2();
-    let frozen = a.actions.contains(&AlertAction::Resume) && !a.acknowledged;
-    if let (true, Some(pid)) = (frozen, a.pid) {
-        // Процесс заморожен защитой на лету: решение — за пользователем.
-        let name = a.process_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        actions = actions.child(
-            widgets::small_button_icon(c, SharedString::from(format!("alert-kill-{i}")), Icon::XCircle, "Завершить", Tone::Danger)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.confirm = Some(Confirm::Kill { pid, name: name.clone() });
-                    cx.notify();
-                })),
-        );
-    } else if let Some(pid) = a.pid {
-        actions = actions.child(
-            widgets::small_button_icon(c, SharedString::from(format!("alert-open-{i}")), Icon::Activity, "Процесс", Tone::Neutral)
-                .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.open_process(pid, cx)))),
-        );
-        if a.actions.contains(&AlertAction::Freeze) {
-            actions = actions.child(
-                widgets::small_button_icon(c, SharedString::from(format!("alert-freeze-{i}")), Icon::Stop, "Заморозить", Tone::Neutral).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.state.update(cx, |s, cx| s.process_action(pid, ProcessAction::Freeze, cx))
-                    }),
-                ),
-            );
-        }
-    }
-    if a.actions.contains(&AlertAction::Quarantine)
-        && !a.acknowledged
-        && let Some(path) = a.process_path.clone()
-    {
-        actions = actions.child(
-            widgets::small_button_solid(c, SharedString::from(format!("alert-quarantine-{i}")), Icon::Lock, "В карантин", Tone::Danger).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.confirm = Some(Confirm::Quarantine { path: path.clone(), alert_id: Some(id) });
-                    cx.notify();
-                }),
-            ),
-        );
-    }
-    if let (true, Some(pid)) = (frozen, a.pid) {
-        actions = actions.child(
-            widgets::small_button_icon(c, SharedString::from(format!("alert-resume-{i}")), Icon::Undo, "Возобновить", Tone::Neutral)
-                .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.process_action(pid, ProcessAction::Resume, cx)))),
-        );
-    }
-    if !a.acknowledged {
-        actions = actions.child(
-            widgets::small_button_icon(c, SharedString::from(format!("alert-ack-{i}")), Icon::CheckCircle, "Прочитано", Tone::Neutral)
-                .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.acknowledge(id, cx)))),
-        );
-    }
-
-    let ic = match a.severity {
-        Severity::Info => Icon::Info,
-        Severity::Warning => Icon::AlertTriangle,
-        Severity::Critical => Icon::ShieldAlert,
-    };
-    div()
-        .flex()
-        .items_start()
-        .gap_3()
-        .py_3()
-        .child(widgets::icon_tile(c, ic, if a.acknowledged { Tone::Neutral } else { tone }, 36.))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .gap(px(3.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(if a.acknowledged { c.text_muted } else { c.text_primary })
-                                .truncate()
-                                .child(a.title.clone()),
-                        )
-                        .when(!a.acknowledged, |d| d.child(widgets::badge(c, tone, format::severity(a.severity)))),
-                )
-                .children(a.details.lines().filter(|l| !l.trim().is_empty()).take(4).map(|line| {
-                    // Путь — в одну строку с сокращением посередине, текст — не больше двух строк.
-                    let line = line.trim().to_owned();
-                    if widgets::looks_like_path(&line) {
-                        widgets::path_line(c, line).text_sm()
-                    } else {
-                        div().text_sm().text_color(c.text_muted).line_clamp(2).child(line)
-                    }
-                }))
-                .child(div().text_xs().text_color(c.text_muted).child(meta.join(" · "))),
-        )
-        .child(actions)
 }

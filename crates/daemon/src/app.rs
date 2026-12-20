@@ -41,6 +41,9 @@ pub struct DaemonState {
     pub vt: Arc<crate::vt::VtService>,
     pub realtime: Arc<ArcSwap<heimdall_core::ipc::RealtimeStatus>>,
     pub started_at: Timestamp,
+    /// Шина событий (запись об очистке журнала) и номер очистки для дедупликации.
+    pub alerts: mpsc::Sender<heimdall_core::alert::SecurityAlert>,
+    pub alert_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Предыдущий замер CPU демона: (время CPU в 100 нс, момент).
     pub self_cpu: Mutex<Option<(u64, Instant)>>,
 }
@@ -64,7 +67,8 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     intel.reload(&storage).await?;
 
     let (events, _) = broadcast::channel(256);
-    let (alert_tx, bus) = alerts::channel(storage.clone(), events.clone(), dedup_window);
+    let alert_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (alert_tx, bus) = alerts::channel(storage.clone(), events.clone(), dedup_window, Arc::clone(&alert_epoch));
     let (feed_tx, feed_rx) = mpsc::channel(8);
     let (baseline_tx, baseline_rx) = mpsc::channel(4);
     let (firewall_tx, firewall_rx) = mpsc::channel(32);
@@ -99,6 +103,7 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
         baseline: Arc::clone(&baseline_view),
         allowlist: Arc::clone(&allowlist),
     }));
+    scanner.restore_last().await;
 
     let state = Arc::new(DaemonState {
         paths: paths.clone(),
@@ -117,6 +122,8 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
         vt: Arc::clone(&vt),
         realtime: Arc::clone(&realtime_status),
         started_at: Timestamp::now(),
+        alerts: alert_tx.clone(),
+        alert_epoch,
         self_cpu: Mutex::new(None),
     });
 
@@ -156,6 +163,14 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
                 autorun_writes: autorun_writes.clone(),
             },
         );
+        // Трафик по процессам — события ядра; без прав администратора их нет.
+        let monitor = match tokio::task::spawn_blocking(win::traffic::TrafficTrace::start).await? {
+            Ok(trace) => monitor.with_traffic(Box::new(trace)),
+            Err(e) => {
+                tracing::warn!(error = %e, "трафик процессов недоступен (нужен запуск от SYSTEM)");
+                monitor
+            }
+        };
         tasks.spawn(monitor.run(alert_tx.clone(), shutdown.clone()));
 
         let baseline = crate::baseline::BaselineService::new(

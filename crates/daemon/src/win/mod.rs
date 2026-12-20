@@ -13,6 +13,7 @@ pub mod net;
 pub mod process;
 pub mod security;
 pub mod signature;
+pub mod traffic;
 pub mod wfp;
 
 use std::ffi::OsStr;

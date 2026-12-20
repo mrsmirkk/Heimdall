@@ -27,8 +27,12 @@ pub use vt::{utc_day, VtQueueItem};
 pub use scanner::{known_hash_any, known_hash_count, save_scan_result, YaraRulesetRow};
 
 /// Миграции по порядку; индекс + 1 = `PRAGMA user_version` после применения.
-const MIGRATIONS: &[&str] =
-    &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql"), include_str!("schema_v3.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema_v1.sql"),
+    include_str!("schema_v2.sql"),
+    include_str!("schema_v3.sql"),
+    include_str!("schema_v4.sql"),
+];
 
 #[derive(Clone)]
 pub struct Storage {
@@ -255,6 +259,11 @@ impl Storage {
             .await
     }
 
+    /// Удаляет все события; возвращает, сколько удалено.
+    pub async fn clear_alerts(&self) -> anyhow::Result<u64> {
+        self.call(|c| Ok(c.execute("DELETE FROM alerts", [])? as u64)).await
+    }
+
     pub async fn unacknowledged_alerts(&self) -> anyhow::Result<u32> {
         self.call(|c| Ok(c.query_row("SELECT COUNT(*) FROM alerts WHERE acknowledged = 0", [], |r| r.get(0))?))
             .await
@@ -435,6 +444,10 @@ mod tests {
         assert_eq!(list[0].count, 5);
         assert_eq!(list[0].severity, Severity::Critical);
         assert_eq!(s.unacknowledged_alerts().await.unwrap(), 1);
+
+        assert_eq!(s.clear_alerts().await.unwrap(), 1);
+        assert!(s.list_alerts(None, 10).await.unwrap().is_empty());
+        assert_eq!(s.unacknowledged_alerts().await.unwrap(), 0);
     }
 
     #[tokio::test]

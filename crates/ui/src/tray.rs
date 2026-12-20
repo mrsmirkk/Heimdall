@@ -14,10 +14,11 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
-    GWLP_USERDATA, IDI_SHIELD, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    GWLP_USERDATA, HICON, IDI_SHIELD, IMAGE_ICON, LR_SHARED, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    SM_CXSMICON, SM_CYSMICON, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    WS_OVERLAPPED,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,11 +91,22 @@ fn icon_data(hwnd: HWND, tooltip: &str) -> NOTIFYICONDATAW {
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     nid.uCallbackMessage = WM_TRAY;
-    // SAFETY: системный значок, освобождать не нужно.
-    nid.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_SHIELD) };
+    nid.hIcon = app_icon();
     let tip: Vec<u16> = tooltip.encode_utf16().take(nid.szTip.len() - 1).collect();
     nid.szTip[..tip.len()].copy_from_slice(&tip);
     nid
+}
+
+/// Иконка приложения (ресурс 1 в exe) в размере малого значка для текущего DPI:
+/// в .ico есть кадры 16/20/24/32, Windows берёт подходящий, а не масштабирует.
+/// Если ресурса нет (сборка без build.rs), — системный щит.
+fn app_icon() -> HICON {
+    // SAFETY: модуль текущего процесса; LR_SHARED — освобождать не нужно.
+    unsafe {
+        let (w, h) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+        let icon = LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as _, IMAGE_ICON, w, h, LR_SHARED);
+        if icon.is_null() { LoadIconW(std::ptr::null_mut(), IDI_SHIELD) } else { icon as HICON }
+    }
 }
 
 fn add_icon(hwnd: HWND, state: &State) {

@@ -13,7 +13,7 @@ use arc_swap::ArcSwap;
 use heimdall_core::alert::{AlertAction, AlertKind, DedupKey, SecurityAlert};
 use heimdall_core::config::DaemonConfig;
 use heimdall_core::ipc::{ProcessDetails, ProcessRow};
-use heimdall_core::platform::{ProcessSource, SocketSource};
+use heimdall_core::platform::{ProcessSource, SocketSource, TrafficSource};
 use heimdall_core::scoring::{
     normalize_path, AutorunWrite, BehaviorFacts, MinerConfidence, RiskAssessment, RiskLevel, ScoringContext,
     ScoringEngine,
@@ -56,6 +56,9 @@ type ProcKey = (u32, i64);
 pub struct Monitor {
     procs: Box<dyn ProcessSource>,
     socks: Box<dyn SocketSource>,
+    /// Счётчики трафика по процессам; `None` — недоступны (нет прав на ETW, другая ОС).
+    traffic: Option<Box<dyn TrafficSource>>,
+    traffic_at: Option<Instant>,
     analyzer: Arc<Mutex<FileAnalyzer>>,
     engine: ScoringEngine,
     storage: Storage,
@@ -90,6 +93,8 @@ impl Monitor {
         Self {
             procs,
             socks,
+            traffic: None,
+            traffic_at: None,
             analyzer: d.analyzer,
             engine: ScoringEngine::with_default_rules(),
             storage: d.storage,
@@ -104,6 +109,12 @@ impl Monitor {
             monitor_seen_at: None,
             first_tick: true,
         }
+    }
+
+    /// Подключает счётчики трафика: колонка «Сеть» получает скорость по процессам.
+    pub fn with_traffic(mut self, traffic: Box<dyn TrafficSource>) -> Self {
+        self.traffic = Some(traffic);
+        self
     }
 
     pub async fn run(mut self, alerts: mpsc::Sender<SecurityAlert>, mut shutdown: watch::Receiver<bool>) {
@@ -167,6 +178,19 @@ impl Monitor {
             self.monitor_seen_at = Some(Instant::now());
         }
         self.known_pids = pids;
+
+        // Скорость сети: накопленные байты делим на время с прошлого снятия счётчиков.
+        let traffic = self.traffic.as_mut().map(|t| t.take()).unwrap_or_default();
+        let taken_at = Instant::now();
+        let secs = self.traffic_at.replace(taken_at).map(|t| taken_at.duration_since(t).as_secs_f64()).unwrap_or(0.0);
+        if secs >= 0.2 {
+            for p in &mut processes {
+                if let Some(t) = traffic.get(&p.pid) {
+                    p.net_rx_bps = (t.received as f64 / secs) as u64;
+                    p.net_tx_bps = (t.sent as f64 / secs) as u64;
+                }
+            }
+        }
 
         let writes = self.autorun_writes.lock().map(|w| w.clone()).unwrap_or_default();
         let mut budget = ANALYSIS_BUDGET_PER_TICK;

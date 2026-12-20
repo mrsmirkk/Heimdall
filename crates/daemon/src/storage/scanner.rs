@@ -1,6 +1,6 @@
 //! Хранилище сканера: наборы YARA, хеш-база, результаты проверок.
 
-use heimdall_core::scan::MultiScanReport;
+use heimdall_core::scan::{MultiScanReport, ScanJobStatus};
 use heimdall_core::{Md5, Sha256, Timestamp};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -140,12 +140,96 @@ impl Storage {
         })
         .await
     }
+
+    /// Сохраняет итог проверки; хранятся последние [`SCAN_HISTORY_KEEP`].
+    pub async fn save_scan_job(&self, job: &ScanJobStatus) -> anyhow::Result<()> {
+        let id = job.id.to_string();
+        let finished = job.finished_at.unwrap_or(job.started_at).0;
+        let blob = rmp_serde::to_vec_named(job)?;
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT OR REPLACE INTO scan_history (id, finished_at, job) VALUES (?1, ?2, ?3)",
+                params![id, finished, blob],
+            )?;
+            tx.execute(
+                "DELETE FROM scan_history WHERE id NOT IN
+                    (SELECT id FROM scan_history ORDER BY finished_at DESC LIMIT ?1)",
+                [SCAN_HISTORY_KEEP],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Журнал проверок, новые сначала; нечитаемые записи пропускаются.
+    pub async fn scan_history(&self) -> anyhow::Result<Vec<ScanJobStatus>> {
+        self.call(|c| {
+            let mut stmt = c.prepare("SELECT job FROM scan_history ORDER BY finished_at DESC LIMIT ?1")?;
+            let blobs = stmt.query_map([SCAN_HISTORY_KEEP], |r| r.get::<_, Vec<u8>>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(blobs.iter().filter_map(|b| rmp_serde::from_slice(b).ok()).collect())
+        })
+        .await
+    }
+
+    /// Очищает журнал проверок; возвращает, сколько записей удалено.
+    pub async fn clear_scan_history(&self) -> anyhow::Result<u64> {
+        self.call(|c| Ok(c.execute("DELETE FROM scan_history", [])? as u64)).await
+    }
+
+    /// Последняя сохранённая проверка (нечитаемая запись — как отсутствующая).
+    pub async fn last_scan_job(&self) -> anyhow::Result<Option<ScanJobStatus>> {
+        self.call(|c| {
+            let blob: Option<Vec<u8>> = c
+                .query_row("SELECT job FROM scan_history ORDER BY finished_at DESC LIMIT 1", [], |r| r.get(0))
+                .optional()?;
+            Ok(blob.and_then(|b| rmp_serde::from_slice(&b).ok()))
+        })
+        .await
+    }
 }
+
+/// Сколько последних проверок хранить.
+const SCAN_HISTORY_KEEP: i64 = 20;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use heimdall_core::scan::{ModuleResult, ModuleVerdict, ScanModule};
+    use heimdall_core::scan::{ModuleResult, ModuleVerdict, ScanJobState, ScanModule, ScanTarget};
+
+    #[tokio::test]
+    async fn scan_history_keeps_latest() {
+        let storage = Storage::open_in_memory().unwrap();
+        assert_eq!(storage.last_scan_job().await.unwrap(), None);
+        let job = |finished: i64| ScanJobStatus {
+            id: uuid::Uuid::new_v4(),
+            target: ScanTarget::Quick,
+            state: ScanJobState::Completed,
+            started_at: Timestamp(finished - 10),
+            finished_at: Some(Timestamp(finished)),
+            scanned: finished as u64,
+            total: Some(finished as u64),
+            skipped: 0,
+            current: None,
+            findings: vec![],
+            findings_total: 0,
+        };
+        for t in (100..100 + SCAN_HISTORY_KEEP + 5).rev() {
+            storage.save_scan_job(&job(t)).await.unwrap();
+        }
+        let last = storage.last_scan_job().await.unwrap().unwrap();
+        assert_eq!(last.finished_at, Some(Timestamp(100 + SCAN_HISTORY_KEEP + 4)));
+        let rows: i64 = storage.call(|c| Ok(c.query_row("SELECT COUNT(*) FROM scan_history", [], |r| r.get(0))?)).await.unwrap();
+        assert_eq!(rows, SCAN_HISTORY_KEEP);
+
+        let history = storage.scan_history().await.unwrap();
+        assert_eq!(history.len() as i64, SCAN_HISTORY_KEEP);
+        assert!(history.windows(2).all(|w| w[0].finished_at > w[1].finished_at), "новые сначала");
+        assert_eq!(storage.clear_scan_history().await.unwrap() as i64, SCAN_HISTORY_KEEP);
+        assert!(storage.scan_history().await.unwrap().is_empty());
+        assert_eq!(storage.last_scan_job().await.unwrap(), None);
+    }
 
     #[tokio::test]
     async fn yara_rows_and_scan_results_roundtrip() {

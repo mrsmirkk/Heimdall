@@ -130,6 +130,38 @@ pub fn icon_tile(c: &ThemeColors, icon: Icon, tone: Tone, size: f32) -> Div {
     div().flex().flex_shrink_0().items_center().justify_center().size(px(glyph)).child(icons::icon(icon, glyph, color))
 }
 
+/// Иконка раздела с отметкой статуса в углу, как в «Безопасности Windows»:
+/// галочка — всё в порядке, «!» — нужно внимание. Без отметки — `Neutral`, `Info`, `Accent`.
+pub fn status_icon(c: &ThemeColors, icon: Icon, tone: Tone, size: f32) -> Div {
+    let mark = match tone {
+        Tone::Safe => Some(Icon::Check),
+        Tone::Warn | Tone::Danger => Some(Icon::Exclaim),
+        Tone::Neutral | Tone::Info | Tone::Accent => None,
+    };
+    let badge = (size * 0.5).round();
+    div()
+        .relative()
+        .flex_shrink_0()
+        .size(px(size))
+        .child(icons::icon(icon, size, c.accent))
+        .children(mark.map(|m| {
+            let fill = tone.color(c);
+            div()
+                .absolute()
+                .right(px(-badge * 0.3))
+                .bottom(px(-badge * 0.2))
+                .size(px(badge))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(fill)
+                .border_2()
+                .border_color(c.bg_surface)
+                .child(icons::icon(m, (badge * 0.6).round(), on_color(c, fill)))
+        }))
+}
+
 /// Цветная плашка: уровень риска, серьёзность, статус.
 pub fn badge(c: &ThemeColors, tone: Tone, text: impl Into<SharedString>) -> Div {
     // Плотная нейтральная подложка и цветная точка: цвет несёт смысл, а не декор.
@@ -149,6 +181,37 @@ pub fn badge(c: &ThemeColors, tone: Tone, text: impl Into<SharedString>) -> Div 
         .text_color(if tone == Tone::Neutral { c.text_muted } else { color })
         .when(tone != Tone::Neutral, |d| d.child(dot(color, 6.)))
         .child(text.into())
+}
+
+/// Полоса прогресса; `fraction` — от 0 до 1.
+pub fn progress_bar(c: &ThemeColors, fraction: f32) -> Div {
+    div()
+        .h(px(6.))
+        .w_full()
+        .rounded_full()
+        .bg(c.border_subtle)
+        .child(div().h_full().rounded_full().bg(c.accent).w(gpui::relative(fraction.clamp(0.0, 1.0))))
+}
+
+/// Доля проверенных файлов; пока список собирается — 0.
+pub fn scan_fraction(scanned: u64, total: Option<u64>) -> f32 {
+    match total {
+        Some(t) if t > 0 => scanned as f32 / t as f32,
+        Some(_) => 1.0,
+        None => 0.0,
+    }
+}
+
+/// Ссылка-переход внутри страницы, как в «Безопасности Windows».
+pub fn link(c: &ThemeColors, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let hover = c.accent.mix(c.text_primary, 0.3);
+    div()
+        .id(id)
+        .text_sm()
+        .text_color(c.accent)
+        .cursor_pointer()
+        .hover(move |s| s.text_color(hover).underline())
+        .child(label.into())
 }
 
 /// Кнопка: `Accent` — залитая акцентом (главное действие экрана), остальные —
@@ -357,6 +420,8 @@ pub fn switch_row(
                 .child(div().text_sm().text_color(c.text_primary).child(title.into()))
                 .children(hint.map(|h| div().text_xs().text_color(c.text_muted).child(h))),
         )
+        // Подпись рядом с переключателем: состояние читается без расшифровки цвета.
+        .child(div().flex_shrink_0().w(px(36.)).text_right().text_sm().text_color(c.text_muted).child(if on { "Вкл" } else { "Выкл" }))
         .child(
             div()
                 .flex()
@@ -786,4 +851,130 @@ mod tests {
         b.splice(None, "日本");
         assert_eq!(b.text, "ab日本");
     }
+}
+
+/// Состояние ползунка прокрутки между кадрами: смещение точки захвата внутри
+/// ползунка, пока его тянут мышью.
+#[derive(Clone, Default)]
+pub struct ScrollbarState {
+    grab: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+}
+
+/// Вертикальный ползунок для быстрой прокрутки списка, привязанного к `handle`.
+/// Кладётся поверх списка (`absolute`, у правого края): тонкий в покое, шире при
+/// наведении; можно тянуть или щёлкнуть по дорожке, чтобы перейти к месту.
+pub fn scrollbar(c: &ThemeColors, handle: gpui::ScrollHandle, state: ScrollbarState) -> impl IntoElement {
+    let idle = c.text_muted.with_alpha(0.35);
+    let active = c.text_muted.with_alpha(0.75);
+    let track = c.text_muted.with_alpha(0.08);
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+        move |bounds, hitbox, window, _| {
+            let view_h = f32::from(handle.bounds().size.height);
+            let max = f32::from(handle.max_offset().y);
+            if max <= 0.5 || view_h <= 0. {
+                return;
+            }
+            let (top0, track_h) = (f32::from(bounds.origin.y), f32::from(bounds.size.height));
+            let thumb_h = (track_h * view_h / (view_h + max)).clamp(28_f32.min(track_h), track_h);
+            let range = (track_h - thumb_h).max(1.);
+            let offset = (-f32::from(handle.offset().y)).clamp(0., max);
+            let thumb_top = top0 + range * offset / max;
+            let dragging = state.grab.get().is_some();
+            let hovered = hitbox.is_hovered(window);
+            let wide = dragging || hovered;
+
+            let w = if wide { 8. } else { 4. };
+            let right = f32::from(bounds.origin.x) + f32::from(bounds.size.width) - 2.;
+            if wide {
+                let t = Bounds::new(gpui::point(px(right - w), bounds.origin.y), gpui::size(px(w), bounds.size.height));
+                window.paint_quad(gpui::fill(t, Hsla::from(track)).corner_radii(px(w / 2.)));
+            }
+            let thumb = Bounds::new(gpui::point(px(right - w), px(thumb_top)), gpui::size(px(w), px(thumb_h)));
+            window.paint_quad(gpui::fill(thumb, Hsla::from(if wide { active } else { idle })).corner_radii(px(w / 2.)));
+            window.set_cursor_style(gpui::CursorStyle::Arrow, &hitbox);
+
+            // Смещение списка по положению верхнего края ползунка.
+            let scroll_to = {
+                let handle = handle.clone();
+                move |top: f32| {
+                    let y = (top - top0).clamp(0., range) / range * max;
+                    handle.set_offset(gpui::point(handle.offset().x, px(-y)));
+                }
+            };
+            {
+                let (state, scroll_to, hitbox) = (state.clone(), scroll_to.clone(), hitbox.clone());
+                window.on_mouse_event(move |e: &gpui::MouseDownEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Bubble || e.button != MouseButton::Left || !hitbox.is_hovered(window) {
+                        return;
+                    }
+                    let y = f32::from(e.position.y);
+                    let grab = if (thumb_top..thumb_top + thumb_h).contains(&y) {
+                        y - thumb_top
+                    } else {
+                        // Щелчок по дорожке: ползунок встаёт серединой под курсор.
+                        scroll_to(y - thumb_h / 2.);
+                        thumb_h / 2.
+                    };
+                    state.grab.set(Some(grab));
+                    cx.stop_propagation();
+                    window.refresh();
+                });
+            }
+            {
+                let state = state.clone();
+                window.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Bubble {
+                        return;
+                    }
+                    match state.grab.get() {
+                        Some(grab) if e.pressed_button == Some(MouseButton::Left) => {
+                            scroll_to(f32::from(e.position.y) - grab);
+                            cx.stop_propagation();
+                            window.refresh();
+                        }
+                        Some(_) => {
+                            state.grab.set(None);
+                            window.refresh();
+                        }
+                        // Ползунок расширяется при наведении — перерисовка при входе и выходе.
+                        None if bounds.contains(&e.position) != hovered => window.refresh(),
+                        None => {}
+                    }
+                });
+            }
+            window.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, window, _| {
+                if phase == gpui::DispatchPhase::Bubble && e.button == MouseButton::Left && state.grab.take().is_some() {
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .bottom_0()
+    .right_0()
+    .w(px(14.))
+}
+
+/// Прокрутка длинного списка с ползунком: дескриптор для `uniform_list` и
+/// состояние ползунка. Хранится в представлении между кадрами.
+#[derive(Clone, Default)]
+pub struct ListScroll {
+    pub handle: gpui::UniformListScrollHandle,
+    pub bar: ScrollbarState,
+}
+
+/// Отступ справа у строк списка, чтобы содержимое не уходило под ползунок.
+pub const SCROLLBAR_GUTTER: f32 = 22.;
+
+/// Список с ползунком быстрой прокрутки поверх правого края.
+pub fn with_scrollbar(c: &ThemeColors, list: gpui::UniformList, scroll: &ListScroll) -> Div {
+    let handle = scroll.handle.0.borrow().base_handle.clone();
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .child(list.track_scroll(&scroll.handle).size_full())
+        .child(scrollbar(c, handle, scroll.bar.clone()))
 }

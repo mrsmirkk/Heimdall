@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+<!-- Heimdall: щит из трёх волн и руна Хагалаз. Исходник для 32 px и больше; ico собирает пример make_icon в crates/ui. -->
+<defs>
+  <filter id="soft" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="1.7"/></filter>
+  <filter id="soft-rune" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="1.1"/></filter>
+  <linearGradient id="light" x1="0" y1="0" x2="0.8" y2="1"><stop offset="0" stop-color="#DDF7FF"/><stop offset="1" stop-color="#57BAF7"/></linearGradient>
+  <linearGradient id="mid" x1="0" y1="0" x2="0.8" y2="1"><stop offset="0" stop-color="#72C4FB"/><stop offset="1" stop-color="#2A6DDF"/></linearGradient>
+  <linearGradient id="deep" x1="0" y1="0" x2="0.8" y2="1"><stop offset="0" stop-color="#3474E4"/><stop offset="1" stop-color="#0E257C"/></linearGradient>
+  <linearGradient id="glass" gradientUnits="userSpaceOnUse" x1="0" y1="17" x2="0" y2="47"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#CFE8FF"/></linearGradient>
+  <path id="shield" d="M32 5 C24 9.5 16.5 11 9.5 11.5 C9 13 9 15 9 17 V30 C9 44.5 18.5 54 32 59.5 C45.5 54 55 44.5 55 30 V17 C55 15 55 13 54.5 11.5 C47.5 11 40 9.5 32 5 Z"/>
+  <clipPath id="clip"><use href="#shield"/></clipPath>
+  <path id="wave1" d="M0 0 H44 C40 9 32 12 25 18.5 C17 26 10 28.5 0 36 Z"/>
+  <path id="wave2" d="M0 0 H64 V12 C56 20 48 22.5 41 30 C34 38 24 45 0 56 Z"/>
+  <path id="rune" d="M24 19 V44 M40 19 V44 M24 26.5 L40 36.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</defs>
+<g clip-path="url(#clip)">
+  <use href="#shield" fill="url(#deep)"/>
+  <use href="#wave2" fill="#061646" fill-opacity="0.55" filter="url(#soft)" transform="translate(1.2 2)"/>
+  <use href="#wave2" fill="url(#mid)"/>
+  <use href="#wave1" fill="#061646" fill-opacity="0.5" filter="url(#soft)" transform="translate(1.2 2)"/>
+  <use href="#wave1" fill="url(#light)"/>
+</g>
+  <use href="#rune" stroke="#061646" stroke-opacity="0.45" stroke-width="4.6" filter="url(#soft-rune)" transform="translate(0.8 1.5)"/>
+<use href="#rune" stroke="url(#glass)" stroke-opacity="0.94" stroke-width="4.6"/>
+</svg>

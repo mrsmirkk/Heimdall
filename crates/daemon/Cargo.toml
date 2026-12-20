@@ -63,5 +63,9 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+# Иконка и сведения о версии в ресурсах exe.
+embed-resource = "3"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

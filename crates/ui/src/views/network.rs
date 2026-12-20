@@ -10,6 +10,7 @@ use heimdall_core::network::NetworkEvent;
 
 use super::MainView;
 use crate::app::{now, AppState};
+use crate::firewall::Profile;
 use crate::format;
 use crate::icons::Icon;
 use crate::theme::ThemeColors;
@@ -59,13 +60,72 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
                 })),
         );
     let body = match view.network_tab {
-        Tab::Connections => connections(c, state, cx),
+        Tab::Connections => connections(view, c, state, cx),
         Tab::Rules => rules(view, c, state, cx),
     };
-    div().flex().flex_col().gap_4().size_full().child(div().flex().child(tabs)).child(body).into_any_element()
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .size_full()
+        .child(firewall_card(c, state, cx))
+        .child(div().flex().child(tabs))
+        .child(body)
+        .into_any_element()
 }
 
-fn connections(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
+/// Брандмауэр Windows по профилям сети, как в «Безопасности Windows». Только
+/// показ: правила Heimdall живут в WFP и от этих переключателей не зависят.
+fn firewall_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
+    let (tone, summary) = match state.firewall {
+        None => (Tone::Neutral, "Проверяется…".to_string()),
+        Some(None) => (Tone::Neutral, "Состояние недоступно: служба брандмауэра остановлена или его заменяет другой сетевой экран".to_string()),
+        Some(Some(f)) if f.active_off() => (Tone::Warn, "Выключен для части сетей: входящие подключения не фильтруются".to_string()),
+        Some(Some(_)) => (Tone::Safe, "Включён для всех сетей".to_string()),
+    };
+    let profiles = state.firewall.flatten().map(|f| {
+        div().flex().flex_wrap().gap_x_6().gap_y_1().children(Profile::ALL.into_iter().map(move |p| {
+            let on = f.enabled(p);
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .child(widgets::dot(if on { c.status_safe } else { c.status_warn }, 7.))
+                .child(div().text_color(c.text_primary).child(p.title()))
+                .child(div().text_color(c.text_muted).child(match (on, f.is_active(p)) {
+                    (true, true) => "вкл · подключена",
+                    (true, false) => "вкл",
+                    (false, true) => "выкл · подключена",
+                    (false, false) => "выкл",
+                }))
+        }))
+    });
+    widgets::card(c).flex_shrink_0().child(
+        div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(widgets::status_icon(c, Icon::Globe, tone, 30.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(widgets::heading(c, "Брандмауэр Windows"))
+                    .child(div().text_sm().text_color(c.text_muted).child(summary))
+                    .children(profiles.map(|p| p.pt_1())),
+            )
+            .child(
+                widgets::button_icon(c, "fw-settings", Icon::Settings, "Параметры", Tone::Neutral)
+                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(super::overview::FIREWALL_URI))),
+            ),
+    )
+}
+
+fn connections(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
     let names: HashMap<u32, String> = state.processes.iter().map(|p| (p.info.pid, p.info.name.clone())).collect();
     let mut rows: Vec<NetworkEvent> = state.connections.clone();
     // Сначала исходящие с удалённым адресом, затем прослушиваемые порты.
@@ -100,7 +160,8 @@ fn connections(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> Any
                         .items_center()
                         .gap_2()
                         .h(px(36.))
-                        .px_4()
+                        .pl_4()
+                        .pr(px(widgets::SCROLLBAR_GUTTER))
                         .text_sm()
                         .border_b_1()
                         .border_color(c.border_subtle.with_alpha(0.5))
@@ -122,8 +183,7 @@ fn connections(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> Any
                 })
                 .collect::<Vec<_>>()
         }),
-    )
-    .flex_1();
+    );
 
     widgets::card(c)
         .flex_1()
@@ -138,9 +198,10 @@ fn connections(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> Any
                 .child(header("Локальный адрес", Some(190.)))
                 .child(header("Удалённый адрес", None))
                 .child(header("Состояние", Some(96.)))
-                .child(header("", Some(110.))),
+                .child(header("", Some(110.)))
+                .pr(px(widgets::SCROLLBAR_GUTTER)),
         )
-        .child(list)
+        .child(widgets::with_scrollbar(c, list, &view.connections_scroll))
         .into_any_element()
 }
 

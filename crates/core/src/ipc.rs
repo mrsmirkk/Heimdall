@@ -106,6 +106,9 @@ pub enum ClientRequest {
 
     ListAlerts { since: Option<Timestamp>, limit: u32 },
     AcknowledgeAlert { id: Uuid },
+    /// Удалить все события. Служба оставляет в журнале запись об очистке
+    /// с учётной записью клиента, как журнал Windows (событие 1102).
+    ClearAlerts,
 
     /// Проверить один файл и сразу вернуть отчёт.
     ScanFile { path: PathBuf },
@@ -114,6 +117,10 @@ pub enum ClientRequest {
     CancelScan,
     /// Текущая или последняя задача проверки.
     GetScanJob,
+    /// Завершённые проверки, новые сначала.
+    ListScanHistory,
+    /// Удалить журнал проверок (идущая проверка не затрагивается).
+    ClearScanHistory,
     /// Готовность модулей сканера.
     GetScannerInfo,
     /// Структура файла (PE, подпись, энтропия) для инспектора и отчёта.
@@ -167,11 +174,14 @@ impl ClientRequest {
             | ListQuarantine
             | GetBaselineDiff
             | GetScanJob
+            | ListScanHistory
             | GetScannerInfo
             | GetConfig => Privilege::ReadOnly,
 
             ProcessAction { .. }
             | AcknowledgeAlert { .. }
+            | ClearAlerts
+            | ClearScanHistory
             | ScanFile { .. }
             | InspectFile { .. }
             | StartScan { .. }
@@ -341,6 +351,7 @@ pub enum ResponseBody {
     Alerts(Vec<SecurityAlert>),
     ScanReport(Box<MultiScanReport>),
     ScanJob(Option<Box<ScanJobStatus>>),
+    ScanHistory(Vec<ScanJobStatus>),
     ScannerInfo(Vec<ScannerModuleInfo>),
     Inspection(Box<crate::inspect::FileInspection>),
     Quarantine(Vec<QuarantineEntry>),

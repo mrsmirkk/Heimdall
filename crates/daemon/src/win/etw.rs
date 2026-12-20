@@ -49,16 +49,24 @@ struct Context {
     tx: UnboundedSender<ProcessStart>,
 }
 
-/// Работающая сессия; при удалении сессия останавливается, поток чтения завершается.
-pub struct ProcessTrace {
+/// Сессия ETW реального времени с одним провайдером. `context` передаётся колбэку
+/// в `EVENT_RECORD::UserContext` и живёт, пока работает поток чтения; при удалении
+/// сессия останавливается, поток завершается, контекст освобождается.
+pub(super) struct Session<C> {
     control: CONTROLTRACE_HANDLE,
     trace: PROCESSTRACE_HANDLE,
     thread: Option<JoinHandle<()>>,
-    context: *mut Context,
+    context: *mut C,
 }
 
 // SAFETY: `context` читается только потоком ETW и освобождается после его завершения.
-unsafe impl Send for ProcessTrace {}
+unsafe impl<C: Send> Send for Session<C> {}
+
+/// Провайдер для [`Session::start`].
+pub(super) struct Provider {
+    pub guid: GUID,
+    pub keywords: u64,
+}
 
 /// Буфер свойств сессии (выровнен под структуру).
 fn properties() -> Vec<u64> {
@@ -90,9 +98,15 @@ fn stop_session(control: CONTROLTRACE_HANDLE, name: Option<&[u16]>) {
     }
 }
 
-impl ProcessTrace {
-    pub fn start(tx: UnboundedSender<ProcessStart>) -> io::Result<Self> {
-        let name = wide(SESSION);
+impl<C: Send + 'static> Session<C> {
+    pub(super) fn start(
+        session: &str,
+        thread_name: &str,
+        provider: Provider,
+        context: C,
+        callback: unsafe extern "system" fn(*mut EVENT_RECORD),
+    ) -> io::Result<Self> {
+        let name = wide(session);
         // Сессия могла остаться после аварийного завершения службы.
         stop_session(CONTROLTRACE_HANDLE { Value: 0 }, Some(&name));
 
@@ -103,14 +117,14 @@ impl ProcessTrace {
         if rc != 0 {
             return Err(code_error(rc));
         }
-        // SAFETY: хэндл сессии только что получен; GUID — статическая константа.
+        // SAFETY: хэндл сессии только что получен; GUID живёт до возврата.
         let rc = unsafe {
             EnableTraceEx2(
                 control,
-                &PROVIDER,
+                &provider.guid,
                 EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                 TRACE_LEVEL_INFORMATION as u8,
-                KEYWORD_PROCESS,
+                provider.keywords,
                 0,
                 0,
                 std::ptr::null(),
@@ -121,14 +135,14 @@ impl ProcessTrace {
             return Err(code_error(rc));
         }
 
-        let context = Box::into_raw(Box::new(Context { tx }));
+        let context = Box::into_raw(Box::new(context));
         let mut logfile = EVENT_TRACE_LOGFILEW {
             LoggerName: name.as_ptr().cast_mut(),
             Context: context.cast::<c_void>(),
             ..Default::default()
         };
         logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-        logfile.Anonymous2.EventRecordCallback = Some(on_event);
+        logfile.Anonymous2.EventRecordCallback = Some(callback);
         // SAFETY: структура заполнена; имя живёт до возврата из OpenTraceW (ETW его копирует).
         let trace = unsafe { OpenTraceW(&mut logfile) };
         if trace.Value == u64::MAX || trace.Value == u32::MAX as u64 {
@@ -140,7 +154,7 @@ impl ProcessTrace {
         }
 
         let raw = trace.Value;
-        let thread = std::thread::Builder::new().name("etw-process".into()).spawn(move || {
+        let thread = std::thread::Builder::new().name(thread_name.into()).spawn(move || {
             let h = PROCESSTRACE_HANDLE { Value: raw };
             // SAFETY: блокирует до остановки сессии или CloseTrace.
             let rc = unsafe { EtwProcessTrace(&h, 1, std::ptr::null(), std::ptr::null()) };
@@ -163,7 +177,7 @@ impl ProcessTrace {
     }
 }
 
-impl Drop for ProcessTrace {
+impl<C> Drop for Session<C> {
     fn drop(&mut self) {
         stop_session(self.control, None);
         // SAFETY: хэндл открыт в `start` и закрывается один раз.
@@ -173,6 +187,18 @@ impl Drop for ProcessTrace {
         }
         // SAFETY: поток ETW завершён — колбэк больше не вызывается.
         drop(unsafe { Box::from_raw(self.context) });
+    }
+}
+
+/// Работающая сессия запуска процессов.
+pub struct ProcessTrace {
+    _session: Session<Context>,
+}
+
+impl ProcessTrace {
+    pub fn start(tx: UnboundedSender<ProcessStart>) -> io::Result<Self> {
+        let provider = Provider { guid: PROVIDER, keywords: KEYWORD_PROCESS };
+        Ok(Self { _session: Session::start(SESSION, "etw-process", provider, Context { tx }, on_event)? })
     }
 }
 
@@ -200,7 +226,7 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     });
 }
 
-fn same_guid(a: &GUID, b: &GUID) -> bool {
+pub(super) fn same_guid(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
 

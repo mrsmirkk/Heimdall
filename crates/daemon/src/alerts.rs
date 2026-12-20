@@ -3,6 +3,8 @@
 //! Toast-уведомления показывает UI/трей-процесс, получив `DaemonEvent::Alert`:
 //! служба работает в Session 0 и не имеет доступа к рабочему столу пользователя.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use heimdall_core::alert::{AlertDeduplicator, DedupOutcome, SecurityAlert};
@@ -20,6 +22,11 @@ pub struct AlertBus {
     dedup: AlertDeduplicator,
     storage: Storage,
     events: broadcast::Sender<DaemonEvent>,
+    window: Duration,
+    /// Номер очистки журнала: после неё открытые группы дедупликации ссылаются
+    /// на удалённые строки, и повторы должны стать новыми событиями.
+    epoch: Arc<AtomicU64>,
+    seen_epoch: u64,
 }
 
 /// Создаёт шину; отправитель клонируется во все модули-детекторы.
@@ -27,9 +34,11 @@ pub fn channel(
     storage: Storage,
     events: broadcast::Sender<DaemonEvent>,
     window: Duration,
+    epoch: Arc<AtomicU64>,
 ) -> (mpsc::Sender<SecurityAlert>, AlertBus) {
     let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-    (tx, AlertBus { rx, dedup: AlertDeduplicator::new(window), storage, events })
+    let seen_epoch = epoch.load(Ordering::Acquire);
+    (tx, AlertBus { rx, dedup: AlertDeduplicator::new(window), storage, events, window, epoch, seen_epoch })
 }
 
 impl AlertBus {
@@ -49,6 +58,11 @@ impl AlertBus {
     }
 
     async fn handle(&mut self, alert: SecurityAlert) {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        if epoch != self.seen_epoch {
+            self.seen_epoch = epoch;
+            self.dedup = AlertDeduplicator::new(self.window);
+        }
         let now = Timestamp::now();
         match self.dedup.submit(alert, now) {
             DedupOutcome::New(alert) => {
@@ -66,5 +80,36 @@ impl AlertBus {
                 let _ = self.events.send(DaemonEvent::AlertUpdated { id: alert_id, count, last_seen, escalated_to });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heimdall_core::alert::{AlertKind, DedupKey, Severity};
+
+    fn alert() -> SecurityAlert {
+        SecurityAlert::new(Severity::Warning, AlertKind::Other, "повтор", DedupKey::Custom("same".into()), Timestamp::now())
+    }
+
+    /// После очистки журнала повтор того же события — новая запись, а не
+    /// обновление счётчика удалённой строки.
+    #[tokio::test]
+    async fn repeat_after_clear_is_new_alert() {
+        let storage = Storage::open_in_memory().unwrap();
+        let (events, _) = broadcast::channel(8);
+        let epoch = Arc::new(AtomicU64::new(0));
+        let (_tx, mut bus) = channel(storage.clone(), events, Duration::from_secs(60), Arc::clone(&epoch));
+
+        bus.handle(alert()).await;
+        bus.handle(alert()).await;
+        assert_eq!(storage.list_alerts(None, 10).await.unwrap().len(), 1, "повтор схлопнут");
+
+        storage.clear_alerts().await.unwrap();
+        epoch.fetch_add(1, Ordering::AcqRel);
+        bus.handle(alert()).await;
+        let list = storage.list_alerts(None, 10).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].count, 1);
     }
 }

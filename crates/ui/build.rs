@@ -1,4 +1,6 @@
-//! Флаги компоновки `heimdall.exe`.
+//! Флаги компоновки и ресурсы `heimdall.exe`.
+
+include!("../../assets/windows-resource.rs");
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -8,4 +10,5 @@ fn main() {
         // подложенная рядом, иначе загрузилась бы раньше системной.
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
+    embed_windows_resource("Heimdall", "heimdall.exe");
 }

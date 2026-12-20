@@ -21,6 +21,16 @@ pub fn bytes(n: u64) -> String {
     if unit == 0 { format!("{n} {}", UNITS[0]) } else { format!("{v:.1} {}", UNITS[unit]) }
 }
 
+/// Скорость: «0 КБ/с», «850 Б/с», «12 КБ/с», «1.4 МБ/с».
+pub fn rate(bps: u64) -> String {
+    match bps {
+        0 => "0 КБ/с".into(),
+        1..1024 => format!("{bps} Б/с"),
+        1024..1_048_576 => format!("{} КБ/с", bps / 1024),
+        _ => format!("{:.1} МБ/с", bps as f64 / 1_048_576.0),
+    }
+}
+
 /// Целое с неразрывными пробелами между разрядами: «12 431».
 pub fn count(n: u64) -> String {
     let digits = n.to_string();
@@ -44,11 +54,116 @@ pub fn duration(d: Duration) -> String {
     }
 }
 
+/// Точная длительность для отчётов: «45 с», «1 мин 15 с», «2 ч 5 мин».
+pub fn duration_full(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s} с"),
+        60..3600 if s.is_multiple_of(60) => format!("{} мин", s / 60),
+        60..3600 => format!("{} мин {} с", s / 60, s % 60),
+        _ => duration(d),
+    }
+}
+
 /// «5 мин назад» относительно `now`; будущее время (сбитые часы) — «только что».
 pub fn ago(t: Timestamp, now: Timestamp) -> String {
     match now.duration_since(t) {
         Some(d) if d.as_secs() >= 5 => format!("{} назад", duration(d)),
         _ => "только что".into(),
+    }
+}
+
+/// Местные дата и время: «20.12.2026 13:15».
+pub fn datetime(t: Timestamp) -> String {
+    let (y, mo, d, h, mi) = local_parts(t);
+    format!("{d:02}.{mo:02}.{y} {h:02}:{mi:02}")
+}
+
+/// «13:15» сегодня, «вчера 13:15», иначе дата и время.
+pub fn when(t: Timestamp, now: Timestamp) -> String {
+    let (y, mo, d, h, mi) = local_parts(t);
+    let today = local_parts(now);
+    let yesterday = local_parts(Timestamp(now.0 - 86_400_000));
+    if (y, mo, d) == (today.0, today.1, today.2) {
+        format!("сегодня {h:02}:{mi:02}")
+    } else if (y, mo, d) == (yesterday.0, yesterday.1, yesterday.2) {
+        format!("вчера {h:02}:{mi:02}")
+    } else {
+        datetime(t)
+    }
+}
+
+/// Год, месяц, день, час, минута в местном часовом поясе (вне Windows — UTC).
+fn local_parts(t: Timestamp) -> (i64, u32, u32, u32, u32) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+        // Миллисекунды Unix → интервалы по 100 нс от 1601 года.
+        let ticks = (t.0.max(0) as u64 + 11_644_473_600_000) * 10_000;
+        let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        // SAFETY: SYSTEMTIME — простая структура из u16, нули допустимы.
+        let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        let mut local = utc;
+        // SAFETY: указатели на живые локальные структуры; null — текущий часовой пояс.
+        let ok = unsafe {
+            FileTimeToSystemTime(&ft, &mut utc) != 0 && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+        };
+        if ok {
+            return (
+                i64::from(local.wYear),
+                u32::from(local.wMonth),
+                u32::from(local.wDay),
+                u32::from(local.wHour),
+                u32::from(local.wMinute),
+            );
+        }
+    }
+    utc_parts(t)
+}
+
+/// Разбор времени UTC без внешних зависимостей (алгоритм civil_from_days).
+fn utc_parts(t: Timestamp) -> (i64, u32, u32, u32, u32) {
+    let secs = t.0.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d, (rem / 3600) as u32, (rem % 3600 / 60) as u32)
+}
+
+/// Имя задания планировщика без папок: `\\SoftLanding\\S-1-5-…\\Task` → `Task`.
+/// Имена не из планировщика (без ведущей `\\`) возвращаются как есть.
+pub fn task_leaf(name: &str) -> &str {
+    if !name.starts_with('\\') {
+        return name;
+    }
+    name.trim_end_matches('\\').rsplit('\\').next().filter(|s| !s.is_empty()).unwrap_or(name)
+}
+
+/// Папка задания планировщика: `\\SoftLanding\\S-1-5-…\\`; `None` — задание в корне или не задание.
+pub fn task_folder(name: &str) -> Option<&str> {
+    let leaf = task_leaf(name);
+    if leaf.len() == name.len() {
+        return None;
+    }
+    let folder = &name[..name.trim_end_matches('\\').len() - leaf.len()];
+    (folder != "\\").then_some(folder)
+}
+
+/// Заголовок события для списка: путь задания планировщика в конце сокращается до имени.
+pub fn compact_title(title: &str) -> String {
+    match title.split_once(": \\") {
+        // Хвост берётся вместе с ведущей «\», как у имени задания.
+        Some((head, _)) => format!("{head}: {}", task_leaf(&title[head.len() + 2..])),
+        None => title.to_owned(),
     }
 }
 
@@ -142,6 +257,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn full_durations() {
+        use std::time::Duration;
+        assert_eq!(duration_full(Duration::from_secs(45)), "45 с");
+        assert_eq!(duration_full(Duration::from_secs(75)), "1 мин 15 с");
+        assert_eq!(duration_full(Duration::from_secs(120)), "2 мин");
+    }
 
     #[test]
     fn formats_bytes() {

@@ -33,6 +33,9 @@ sha2 = { workspace = true, optional = true }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
@@ -41,7 +44,9 @@ windows-sys = { workspace = true, features = [
     "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -49,6 +54,7 @@ windows-sys = { workspace = true, features = [
 windows-service.workspace = true
 zip.workspace = true
 windows = { version = "0.62", features = [
+    "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Storage_EnhancedStorage",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -56,3 +62,11 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
+
+[build-dependencies]
+# Иконка и сведения о версии в ресурсах exe.
+embed-resource = "3"
+
+[dev-dependencies]
+# Только для examples/make_icon.rs: SVG → PNG-кадры для .ico (та же версия, что у gpui).
+resvg = { version = "0.49", default-features = false }

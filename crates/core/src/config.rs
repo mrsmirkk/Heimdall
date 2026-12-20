@@ -588,6 +588,8 @@ pub struct UiConfig {
     pub toast_min_severity: Severity,
     /// Боковое меню свёрнуто до иконок.
     pub sidebar_collapsed: bool,
+    /// Спрашивать подтверждение перед очисткой истории событий и проверок.
+    pub confirm_clear_history: bool,
 }
 
 impl Default for UiConfig {
@@ -598,6 +600,7 @@ impl Default for UiConfig {
             minimize_to_tray: true,
             toast_min_severity: Severity::Warning,
             sidebar_collapsed: false,
+            confirm_clear_history: true,
         }
     }
 }

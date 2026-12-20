@@ -1,4 +1,4 @@
-//! «Процессы»: таблица с риском и панель деталей с объяснением оценки.
+﻿//! «Процессы»: таблица с риском и панель деталей с объяснением оценки.
 
 use std::rc::Rc;
 
@@ -20,7 +20,75 @@ pub enum Sort {
     Risk,
     Cpu,
     Memory,
+    Network,
     Name,
+}
+
+impl Sort {
+    /// Направление по умолчанию при выборе колонки: числа — от больших, имя — по алфавиту.
+    pub fn default_desc(self) -> bool {
+        self != Sort::Name
+    }
+}
+
+/// Фильтр по уровню риска.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RiskFilter {
+    All,
+    Only(RiskLevel),
+}
+
+impl RiskFilter {
+    pub const ALL: [RiskFilter; 5] = [
+        RiskFilter::All,
+        RiskFilter::Only(RiskLevel::Critical),
+        RiskFilter::Only(RiskLevel::Dangerous),
+        RiskFilter::Only(RiskLevel::Suspicious),
+        RiskFilter::Only(RiskLevel::Clean),
+    ];
+
+    /// `short` — для узкой таблицы рядом с панелью деталей.
+    fn label(self, short: bool) -> &'static str {
+        match (self, short) {
+            (RiskFilter::All, _) => "Все",
+            (RiskFilter::Only(RiskLevel::Critical), true) => "Крит.",
+            (RiskFilter::Only(RiskLevel::Suspicious), true) => "Подозр.",
+            (RiskFilter::Only(level), _) => format::risk_label(level),
+        }
+    }
+
+    fn accepts(self, score: u32, scoring: &ScoringConfig) -> bool {
+        match self {
+            RiskFilter::All => true,
+            RiskFilter::Only(level) => format::risk_level(score, scoring) == level,
+        }
+    }
+}
+
+/// Порядок сортировки и фильтры таблицы.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct View {
+    pub sort: Sort,
+    pub desc: bool,
+    pub risk: RiskFilter,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self { sort: Sort::Risk, desc: true, risk: RiskFilter::All }
+    }
+}
+
+impl View {
+    /// Щелчок по заголовку: та же колонка — обратный порядок, другая — её порядок по умолчанию.
+    pub fn click(&mut self, sort: Sort) {
+        if self.sort == sort {
+            self.desc = !self.desc;
+        } else {
+            self.sort = sort;
+            self.desc = sort.default_desc();
+        }
+    }
 }
 
 const ROW_H: f32 = 36.;
@@ -33,11 +101,16 @@ pub fn risk_tone(level: RiskLevel) -> Tone {
     }
 }
 
+fn net_bps(r: &ProcessRow) -> u64 {
+    r.info.net_rx_bps + r.info.net_tx_bps
+}
+
 /// Фильтр и сортировка вынесены отдельно: их удобно проверять тестами.
-pub fn visible_rows(rows: &[ProcessRow], filter: &str, sort: Sort) -> Vec<ProcessRow> {
+pub fn visible_rows(rows: &[ProcessRow], filter: &str, view: View, scoring: &ScoringConfig) -> Vec<ProcessRow> {
     let needle = filter.trim().to_lowercase();
     let mut out: Vec<ProcessRow> = rows
         .iter()
+        .filter(|r| view.risk.accepts(r.risk_score, scoring))
         .filter(|r| {
             needle.is_empty()
                 || r.info.name.to_lowercase().contains(&needle)
@@ -47,45 +120,117 @@ pub fn visible_rows(rows: &[ProcessRow], filter: &str, sort: Sort) -> Vec<Proces
         })
         .cloned()
         .collect();
-    match sort {
-        Sort::Risk => out.sort_by(|a, b| {
-            b.risk_score.cmp(&a.risk_score).then_with(|| b.info.cpu_percent.total_cmp(&a.info.cpu_percent))
-        }),
-        Sort::Cpu => out.sort_by(|a, b| b.info.cpu_percent.total_cmp(&a.info.cpu_percent)),
-        Sort::Memory => out.sort_by_key(|r| std::cmp::Reverse(r.info.memory_bytes)),
-        Sort::Name => out.sort_by_cached_key(|r| (r.info.name.to_lowercase(), r.info.pid)),
+    // Сортировка по возрастанию; при равенстве — по имени, чтобы строки не прыгали.
+    let by_name = |a: &ProcessRow, b: &ProcessRow| a.info.name.to_lowercase().cmp(&b.info.name.to_lowercase()).then(a.info.pid.cmp(&b.info.pid));
+    out.sort_by(|a, b| {
+        let primary = match view.sort {
+            Sort::Risk => a.risk_score.cmp(&b.risk_score).then_with(|| a.info.cpu_percent.total_cmp(&b.info.cpu_percent)),
+            Sort::Cpu => a.info.cpu_percent.total_cmp(&b.info.cpu_percent),
+            Sort::Memory => a.info.memory_bytes.cmp(&b.info.memory_bytes),
+            Sort::Network => net_bps(a).cmp(&net_bps(b)),
+            Sort::Name => std::cmp::Ordering::Equal,
+        };
+        let primary = if view.desc { primary.reverse() } else { primary };
+        primary.then_with(|| by_name(a, b))
+    });
+    if view.sort == Sort::Name && view.desc {
+        out.reverse();
     }
     out
+}
+
+/// Загрузка машины для заголовков и подсветки: доля CPU, памяти и сети.
+#[derive(Debug, Clone, Copy)]
+struct Load {
+    memory_total: u64,
+    link_bps: u64,
+}
+
+impl Load {
+    fn cpu(cpu_percent: f32) -> f32 {
+        cpu_percent / 100.0
+    }
+
+    fn memory(self, bytes: u64) -> f32 {
+        if self.memory_total == 0 { 0.0 } else { bytes as f32 / self.memory_total as f32 }
+    }
+
+    fn network(self, bytes_per_sec: u64) -> f32 {
+        if self.link_bps == 0 { 0.0 } else { (bytes_per_sec * 8) as f32 / self.link_bps as f32 }
+    }
+}
+
+/// Подсветка ячейки по доле ресурса машины, как в диспетчере задач: чем больше
+/// процесс потребляет, тем плотнее заливка. `full` — доля, при которой цвет максимален.
+fn heat(c: &ThemeColors, share: f32, full: f32) -> Option<crate::theme::Rgba> {
+    let raw = share / full;
+    // Слабая нагрузка не подсвечивается, иначе таблица пестрит.
+    if raw < 0.04 {
+        return None;
+    }
+    let t = raw.clamp(0.0, 1.0).sqrt();
+    let color = if t > 0.75 { c.status_warn.mix(c.status_danger, (t - 0.75) * 4.0) } else { c.status_warn };
+    Some(color.with_alpha(0.10 + 0.40 * t))
+}
+
+/// Насыщение подсветки: CPU и сеть — половина машины, память — четверть.
+const CPU_FULL: f32 = 0.5;
+const MEM_FULL: f32 = 0.25;
+const NET_FULL: f32 = 0.5;
+
+/// Ширина колонок метрик: обычная и рядом с панелью деталей.
+fn metric_widths(compact: bool) -> (f32, f32, f32) {
+    if compact { (62., 86., 70.) } else { (72., 92., 92.) }
 }
 
 pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
     let scoring = state.scoring();
     let filter = view.process_filter.read(cx).text().to_owned();
-    let rows = Rc::new(visible_rows(&state.processes, &filter, view.process_sort));
+    let pv = view.process_view;
+    let rows = Rc::new(visible_rows(&state.processes, &filter, pv, &scoring));
     let selected = state.selected_pid;
     let total = state.processes.len();
     // С открытой панелью деталей таблица узкая: в колонке риска остаётся
     // только балл (уровень виден в панели и по цвету плашки).
     let compact = selected.is_some();
     let risk_w = if compact { RISK_W_COMPACT } else { RISK_W };
+    let (cpu_w, mem_w, net_w) = metric_widths(compact);
+    let load = Load { memory_total: state.system.memory_total, link_bps: state.system.link_bps };
 
-    let header = |label: &'static str, sort: Option<Sort>, w: Option<f32>| {
-        let active = sort == Some(view.process_sort);
+    // Итоги по машине — над названиями колонок, как в диспетчере задач.
+    let cpu_total: f32 = state.processes.iter().map(|r| r.info.cpu_percent).sum::<f32>().min(100.0);
+    let net_total: u64 = state.processes.iter().map(net_bps).sum();
+    let cpu_head = format!("{cpu_total:.0}%");
+    let mem_head = if state.system.memory_total > 0 { format!("{}%", state.system.memory_load) } else { "—".into() };
+    let net_head = if state.system.link_bps > 0 {
+        let p = load.network(net_total) * 100.0;
+        if p > 0.0 && p < 0.1 { "<0.1%".into() } else { format!("{p:.1}%") }
+    } else {
+        format::rate(net_total)
+    };
+
+    let header = |label: &'static str, sort: Option<Sort>, w: Option<f32>, total: Option<String>| {
+        let active = sort == Some(pv.sort);
+        let arrow = if pv.desc { "↓" } else { "↑" };
+        // Одна строка: подпись приглушённая, итог по машине — ярче, рядом стрелка сортировки.
         let mut d = div()
             .id(SharedString::from(format!("hdr-{label}")))
             .flex()
             .items_center()
             .gap_1()
-            .text_color(if active { c.accent } else { c.text_muted })
-            .child(label)
-            .when(active, |d| d.child("↓"));
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .when(total.is_some(), |d| d.pl_2())
+            .child(div().text_color(if active { c.accent } else { c.text_muted }).child(label))
+            .children(total.map(|t| div().text_color(c.text_primary).child(t)))
+            .when(active, |d| d.child(div().text_color(c.accent).child(arrow)));
         d = match w {
             Some(w) => d.w(px(w)).flex_shrink_0(),
             None => d.flex_1().min_w_0(),
         };
         if let Some(sort) = sort {
             d = d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                this.process_sort = sort;
+                this.process_view.click(sort);
                 cx.notify();
             }));
         }
@@ -102,11 +247,22 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
             let scoring = scoring.clone();
             list_rows[range]
                 .iter()
-                .map(|r| process_row(c, r, selected == Some(r.info.pid), compact, &scoring, cx))
+                .map(|r| process_row(c, r, selected == Some(r.info.pid), compact, load, &scoring, cx))
                 .collect::<Vec<_>>()
         }),
-    )
-    .flex_1();
+    );
+
+    // Сколько процессов на каждом уровне — подписи у фильтра.
+    let all_scoring = state.scoring();
+    let count = |f: RiskFilter| state.processes.iter().filter(|r| f.accepts(r.risk_score, &all_scoring)).count();
+    let risk_filter = widgets::segmented(c).children(RiskFilter::ALL.into_iter().enumerate().map(|(i, f)| {
+        let n = count(f);
+        let label = if f == RiskFilter::All || compact { f.label(compact).to_string() } else { format!("{} {n}", f.label(false)) };
+        widgets::segment(c, ("risk-filter", i), label, pv.risk == f).on_click(cx.listener(move |this, _, _, cx| {
+            this.process_view.risk = f;
+            cx.notify();
+        }))
+    }));
 
     let table = widgets::card(c)
         .flex_1()
@@ -116,27 +272,52 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .child(
             div()
                 .flex()
-                .items_center()
+                .flex_col()
                 .gap_3()
                 .px_4()
                 .py_3()
-                .child(icon(Icon::Search, 16., c.text_muted))
-                .child(div().flex_1().child(view.process_filter.clone()))
-                .child(widgets::badge(c, Tone::Neutral, format!("{} из {total}", rows.len()))),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(icon(Icon::Search, 16., c.text_muted))
+                        .child(div().flex_1().min_w_0().child(view.process_filter.clone()))
+                        .child(widgets::badge(c, Tone::Neutral, format!("{} из {total}", rows.len()))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .when(!compact, |d| d.child(div().text_sm().text_color(c.text_muted).child("Риск")))
+                        .child(risk_filter),
+                ),
         )
         .child(
             widgets::table_header(c)
-                .child(header("Риск", Some(Sort::Risk), Some(risk_w)))
-                .child(header("Процесс", Some(Sort::Name), None))
-                .when(!compact, |d| d.child(header("PID", None, Some(60.))))
-                .child(header("CPU", Some(Sort::Cpu), Some(60.)))
-                .child(header("Память", Some(Sort::Memory), Some(80.)))
-                .when(!compact, |d| d.child(header("Сеть", None, Some(44.)))),
+                .pr(px(widgets::SCROLLBAR_GUTTER))
+                .child(header("Риск", Some(Sort::Risk), Some(risk_w), None))
+                .child(header("Процесс", Some(Sort::Name), None, None))
+                .when(!compact, |d| d.child(header("PID", None, Some(60.), None)))
+                .child(header("ЦП", Some(Sort::Cpu), Some(cpu_w), Some(cpu_head)))
+                .child(header("Память", Some(Sort::Memory), Some(mem_w), Some(mem_head)))
+                .child(header("Сеть", Some(Sort::Network), Some(net_w), Some(net_head))),
         )
         .child(if rows.is_empty() {
-            widgets::empty_state(c, if total == 0 { "Загрузка списка процессов…" } else { "Ничего не найдено" })
+            widgets::empty_state(
+                c,
+                if total == 0 {
+                    "Загрузка списка процессов…"
+                } else if pv.risk != RiskFilter::All && filter.trim().is_empty() {
+                    "Процессов с таким уровнем риска нет"
+                } else {
+                    "Ничего не найдено"
+                },
+            )
         } else {
-            list.into_any_element()
+            widgets::with_scrollbar(c, list, &view.process_scroll).into_any_element()
         });
 
     let mut layout = div().flex().gap_3().size_full().child(table);
@@ -149,17 +330,35 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
 const RISK_W: f32 = 132.;
 const RISK_W_COMPACT: f32 = 56.;
 
+/// Ячейка метрики с подсветкой по нагрузке.
+fn metric(c: &ThemeColors, w: f32, text: String, fill: Option<crate::theme::Rgba>) -> gpui::Div {
+    div()
+        .w(px(w))
+        .flex_shrink_0()
+        .h(px(ROW_H - 8.))
+        .flex()
+        .items_center()
+        .px_2()
+        .rounded(px(4.))
+        .text_color(if fill.is_some() { c.text_primary } else { c.text_muted })
+        .when_some(fill, |d, f| d.bg(f))
+        .child(text)
+}
+
 fn process_row(
     c: &ThemeColors,
     r: &ProcessRow,
     selected: bool,
     compact: bool,
+    load: Load,
     scoring: &ScoringConfig,
     cx: &Context<MainView>,
 ) -> AnyElement {
     let pid = r.info.pid;
     let level = format::risk_level(r.risk_score, scoring);
     let hover = c.bg_hover();
+    let net = net_bps(r);
+    let (cpu_w, mem_w, net_w) = metric_widths(compact);
     div()
         .id(("proc", pid as usize))
         .w_full()
@@ -167,7 +366,8 @@ fn process_row(
         .items_center()
         .gap_2()
         .h(px(ROW_H))
-        .px_4()
+        .pl_4()
+        .pr(px(widgets::SCROLLBAR_GUTTER))
         .text_sm()
         .cursor_pointer()
         .border_b_1()
@@ -185,19 +385,14 @@ fn process_row(
             };
             widgets::badge(c, risk_tone(level), text).into_any_element()
         } else {
-            div().into_any_element()
+            // Оценён, правил не сработало: балл 0 без плашки, чтобы не пестрило.
+            div().pl(px(7.)).text_xs().text_color(c.text_muted).child(if compact { "0" } else { "0 · чисто" }).into_any_element()
         }))
         .child(div().flex_1().min_w_0().truncate().text_color(c.text_primary).font_weight(gpui::FontWeight::MEDIUM).child(r.info.name.clone()))
         .when(!compact, |d| d.child(div().w(px(60.)).flex_shrink_0().text_color(c.text_muted).child(pid.to_string())))
-        .child(div().w(px(60.)).flex_shrink_0().text_color(c.text_muted).child(format!("{:.1}%", r.info.cpu_percent)))
-        .child(div().w(px(80.)).flex_shrink_0().text_color(c.text_muted).child(format::bytes(r.info.memory_bytes)))
-        .when(!compact, |d| {
-            d.child(div().w(px(44.)).flex_shrink_0().text_color(c.text_muted).child(if r.connection_count > 0 {
-                r.connection_count.to_string()
-            } else {
-                String::new()
-            }))
-        })
+        .child(metric(c, cpu_w, format!("{:.1}%", r.info.cpu_percent), heat(c, Load::cpu(r.info.cpu_percent), CPU_FULL)))
+        .child(metric(c, mem_w, format::bytes(r.info.memory_bytes), heat(c, load.memory(r.info.memory_bytes), MEM_FULL)))
+        .child(metric(c, net_w, format::rate(net), heat(c, load.network(net), NET_FULL)))
         .into_any_element()
 }
 
@@ -258,7 +453,7 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, cx:
             this.state.update(cx, |s, cx| s.process_action(pid, ProcessAction::Resume, cx))
         })))
         .child(widgets::button(c, "act-kill", "Завершить…", Tone::Danger).w_full().on_click(cx.listener(move |this, _, _, cx| {
-            this.confirm = Some(Confirm::Kill { pid, name: name.clone() });
+            this.confirm = Some(Confirm::Kill { pid, name: name.clone(), alert_id: None });
             cx.notify();
         })))
         .children(exe.map(|path| {
@@ -438,14 +633,48 @@ mod tests {
         ProcessRow { info, connection_count: 0, risk_score: risk }
     }
 
+    fn ids(rows: &[ProcessRow], view: View) -> Vec<u32> {
+        visible_rows(rows, "", view, &ScoringConfig::default()).iter().map(|r| r.info.pid).collect()
+    }
+
     #[test]
     fn filters_and_sorts() {
-        let rows = vec![row(1, "explorer.exe", 0, 1.0), row(2, "xmrig.exe", 80, 90.0), row(3, "svchost.exe", 45, 0.5)];
-        let by_risk: Vec<u32> = visible_rows(&rows, "", Sort::Risk).iter().map(|r| r.info.pid).collect();
-        assert_eq!(by_risk, [2, 3, 1]);
-        let by_name: Vec<u32> = visible_rows(&rows, "", Sort::Name).iter().map(|r| r.info.pid).collect();
-        assert_eq!(by_name, [1, 3, 2]);
-        assert_eq!(visible_rows(&rows, "XMR", Sort::Risk).len(), 1);
-        assert_eq!(visible_rows(&rows, "3", Sort::Risk)[0].info.name, "svchost.exe");
+        let mut rows = vec![row(1, "explorer.exe", 0, 1.0), row(2, "xmrig.exe", 80, 90.0), row(3, "svchost.exe", 45, 0.5)];
+        rows[0].info.memory_bytes = 300;
+        rows[1].info.memory_bytes = 100;
+        rows[2].info.memory_bytes = 200;
+        rows[2].info.net_rx_bps = 5000;
+        let v = |sort, desc| View { sort, desc, risk: RiskFilter::All };
+        assert_eq!(ids(&rows, v(Sort::Risk, true)), [2, 3, 1]);
+        assert_eq!(ids(&rows, v(Sort::Risk, false)), [1, 3, 2]);
+        assert_eq!(ids(&rows, v(Sort::Name, false)), [1, 3, 2]);
+        assert_eq!(ids(&rows, v(Sort::Name, true)), [2, 3, 1]);
+        assert_eq!(ids(&rows, v(Sort::Cpu, true)), [2, 1, 3]);
+        assert_eq!(ids(&rows, v(Sort::Memory, false)), [2, 3, 1]);
+        assert_eq!(ids(&rows, v(Sort::Network, true))[0], 3);
+        let cfg = ScoringConfig::default();
+        assert_eq!(visible_rows(&rows, "XMR", View::default(), &cfg).len(), 1);
+        assert_eq!(visible_rows(&rows, "3", View::default(), &cfg)[0].info.name, "svchost.exe");
+    }
+
+    #[test]
+    fn risk_filter_by_level() {
+        let rows = vec![row(1, "a.exe", 0, 0.0), row(2, "b.exe", 80, 0.0), row(3, "c.exe", 30, 0.0), row(4, "d.exe", 10, 0.0)];
+        let only = |level| ids(&rows, View { risk: RiskFilter::Only(level), ..View::default() });
+        assert_eq!(only(RiskLevel::Critical), [2]);
+        assert_eq!(only(RiskLevel::Suspicious), [3]);
+        assert_eq!(only(RiskLevel::Clean), [4, 1]);
+        assert!(only(RiskLevel::Dangerous).is_empty());
+    }
+
+    #[test]
+    fn header_click_toggles_direction() {
+        let mut v = View::default();
+        v.click(Sort::Risk);
+        assert!(!v.desc);
+        v.click(Sort::Name);
+        assert_eq!((v.sort, v.desc), (Sort::Name, false));
+        v.click(Sort::Memory);
+        assert_eq!((v.sort, v.desc), (Sort::Memory, true));
     }
 }

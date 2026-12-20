@@ -92,7 +92,7 @@ fn diff_row(c: &ThemeColors, d: &BaselineDiff, now: heimdall_core::time::Timesta
                 .items_center()
                 .gap_2()
                 .child(widgets::badge(c, tone, label))
-                .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(entry.name.clone()))
+                .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(format::task_leaf(&entry.name).to_owned()))
                 .child(div().text_xs().text_color(c.text_muted).child(format::ago(at, now))),
         )
         .child(entry_fields(c, entry));
@@ -110,6 +110,7 @@ fn entry_fields(c: &ThemeColors, e: &AutorunEntry) -> impl IntoElement {
         .flex_col()
         .gap_1()
         .child(widgets::field(c, "Где", format::autorun_location(&e.location)))
+        .children(format::task_folder(&e.name).map(|f| widgets::field(c, "Папка задания", f.to_owned())))
         .child(widgets::field(c, "Команда", e.command.clone()))
         .child(widgets::field(c, "Подпись", format::signature(&e.signature)))
         .children(e.sha256.map(|h| widgets::field(c, "SHA-256", h.to_string())))

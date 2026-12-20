@@ -2,6 +2,7 @@
 //! (Toolhelp, IP Helper, реестр, WFP); под Linux — через procfs, netlink,
 //! systemd/cron и nftables. Модули мониторинга видят только эти трейты.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 
@@ -14,6 +15,18 @@ use crate::time::Timestamp;
 /// (кеш путей, предыдущие счётчики CPU для расчёта процентов).
 pub trait ProcessSource: Send {
     fn snapshot(&mut self) -> io::Result<Vec<ProcessInfo>>;
+}
+
+/// Сетевой трафик процесса, накопленный с прошлого опроса.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub sent: u64,
+    pub received: u64,
+}
+
+/// Счётчики трафика по PID: `take` отдаёт накопленное с прошлого вызова и обнуляет их.
+pub trait TrafficSource: Send {
+    fn take(&mut self) -> HashMap<u32, Traffic>;
 }
 
 /// Снимок сокетов. `first_seen` — момент, когда реализация впервые увидела соединение.

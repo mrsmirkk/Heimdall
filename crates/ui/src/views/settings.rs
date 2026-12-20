@@ -302,6 +302,7 @@ fn behaviour_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> 
         ),
     );
     let tray = cfg.minimize_to_tray;
+    let confirm_clear = cfg.confirm_clear_history;
     let tray_available = state.has_tray();
     widgets::card(c)
         .child(widgets::card_header(c, Icon::Bell, "Уведомления и окно", None))
@@ -334,6 +335,23 @@ fn behaviour_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> 
                 tray && tray_available,
             )
             .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.minimize_to_tray = !tray)))),
+        )
+        .child(widgets::divider(c))
+        .child(
+            widgets::switch_row(
+                c,
+                "confirm-clear",
+                "Спрашивать перед очисткой истории",
+                Some(if confirm_clear {
+                    "Перед очисткой событий или проверок появится окно подтверждения".into()
+                } else {
+                    "История событий и проверок очищается сразу по нажатию кнопки".into()
+                }),
+                confirm_clear,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.confirm_clear_history = !confirm_clear))
+            })),
         )
 }
 
