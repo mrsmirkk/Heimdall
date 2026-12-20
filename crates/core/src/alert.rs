@@ -34,6 +34,8 @@ pub enum AlertKind {
     VirusTotalVerdict,
     /// Диски, батарея, драйверы, защита ядра.
     DeviceHealth,
+    /// Самозащита Heimdall: попытки остановить службу, изменить её или файлы программы.
+    SelfProtection,
     Other,
 }
 

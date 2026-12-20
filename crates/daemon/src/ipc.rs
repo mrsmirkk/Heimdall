@@ -267,6 +267,7 @@ pub async fn dispatch(
             quarantine_items: state.quarantine.active_count().await.map_err(internal)?,
             vt: state.vt.status().await.map_err(internal)?,
             realtime: (**state.realtime.load()).clone(),
+            self_protection: state.self_protect.status(),
         })),
 
         // ── Процессы и сеть ──
@@ -533,6 +534,41 @@ pub async fn dispatch(
             }
             if added {
                 let _ = state.feed_trigger.try_send(FeedTrigger::All);
+            }
+            let now_on = state.config.load().self_protection.enabled;
+            if old.self_protection.enabled != now_on {
+                let account = client.account.clone().unwrap_or_default();
+                tracing::warn!(enabled = now_on, account = %account, "самозащита переключена");
+                let mut alert = audit_alert_of(
+                    heimdall_core::alert::AlertKind::SelfProtection,
+                    if now_on { "Самозащита Heimdall включена" } else { "Самозащита Heimdall выключена" },
+                    if now_on {
+                        format!("Учётная запись: {account}.")
+                    } else {
+                        format!("Службу Heimdall теперь можно остановить, изменить и удалить. Учётная запись: {account}.")
+                    },
+                );
+                // Выключение — заметное событие: вдруг это не вы.
+                if !now_on {
+                    alert.severity = heimdall_core::alert::Severity::Warning;
+                    alert.acknowledged = false;
+                }
+                let _ = state.alerts.send(alert).await;
+                state.self_protect.poke();
+            }
+            Ok(ResponseBody::Ack)
+        }
+        ClientRequest::BeginMaintenance => {
+            let account = client.account.clone().unwrap_or_default();
+            let sp = Arc::clone(&state.self_protect);
+            let acc = account.clone();
+            let audit = tokio::task::spawn_blocking(move || sp.begin_maintenance(&acc, heimdall_core::Timestamp::now()))
+                .await
+                .map_err(|e| IpcError::Internal(e.to_string()))?
+                .map_err(IpcError::Internal)?;
+            tracing::info!(account = %account, "самозащита приостановлена для обслуживания");
+            if let Some(a) = audit {
+                let _ = state.alerts.send(a).await;
             }
             Ok(ResponseBody::Ack)
         }

@@ -1,7 +1,7 @@
 //! Интеграция с Service Control Manager.
 //!
 //! Регистрирует службу установщик (`crates/ui/src/setup/worker.rs`): LocalSystem,
-//! автозапуск, перезапуск при сбое (5 с, 5 с, 60 с; сброс через сутки) и свой SID службы.
+//! автозапуск, перезапуск при сбое (1 с, 1 с, 10 с; сброс через сутки) и свой SID службы.
 
 use std::ffi::OsString;
 use std::time::Duration;
@@ -67,7 +67,7 @@ fn run_service() -> anyhow::Result<()> {
         Duration::ZERO,
     ))?;
 
-    let result = runtime.block_on(crate::app::run(rx));
+    let result = runtime.block_on(crate::app::run(rx, true));
     if let Err(e) = &result {
         tracing::error!(error = %e, "ошибка в работе демона");
     }

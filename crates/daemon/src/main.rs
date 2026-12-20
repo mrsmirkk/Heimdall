@@ -21,6 +21,7 @@ mod quarantine;
 mod realtime;
 mod scanner;
 mod secrets;
+mod selfprotect;
 #[cfg(windows)]
 mod service;
 mod storage;
@@ -63,7 +64,7 @@ fn run_console() -> anyhow::Result<()> {
             let _ = tokio::signal::ctrl_c().await;
             let _ = tx.send(true);
         });
-        app::run(rx).await
+        app::run(rx, false).await
     })
 }
 

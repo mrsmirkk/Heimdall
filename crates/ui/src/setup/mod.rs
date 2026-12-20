@@ -13,6 +13,7 @@
 //! повышенным процессом.
 
 pub mod payload;
+mod protect;
 mod view;
 pub(crate) mod win;
 mod worker;

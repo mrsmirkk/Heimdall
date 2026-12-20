@@ -34,7 +34,7 @@ use crate::time::Timestamp;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\heimdall.ipc.v1";
 /// 2 — сканер по запросу (шаг 4).
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 /// Верхняя граница кадра: защищает демон от выделения гигабайт памяти по
 /// злонамеренному заголовку.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
@@ -174,6 +174,10 @@ pub enum ClientRequest {
 
     GetConfig,
     SetConfig(Box<DaemonConfig>),
+    /// Приостановить самозащиту на время обновления или удаления Heimdall
+    /// (его вызывает установщик). Защита возвращается сама через 10 минут
+    /// или при следующем запуске службы; в журнал пишется запись.
+    BeginMaintenance,
 }
 
 impl ClientRequest {
@@ -226,7 +230,8 @@ impl ClientRequest {
             | ImportFeedFile { .. }
             | VtSetApiKey { .. }
             | SetFeedAuthKey { .. }
-            | SetConfig(_) => Privilege::Admin,
+            | SetConfig(_)
+            | BeginMaintenance => Privilege::Admin,
         }
     }
 }
@@ -268,6 +273,56 @@ pub struct DaemonStatus {
     pub quarantine_items: u32,
     pub vt: VtStatus,
     pub realtime: RealtimeStatus,
+    #[serde(default)]
+    pub self_protection: SelfProtectionStatus,
+}
+
+/// Совпадают ли файлы программы с установленными.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilesIntegrity {
+    /// Ещё не проверялись.
+    #[default]
+    Unknown,
+    Ok,
+    /// Нет сведений от установщика (запуск из папки сборки или старая установка).
+    NoManifest,
+    /// Изменённые или пропавшие файлы.
+    Modified(Vec<String>),
+}
+
+/// Состояние самозащиты.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfProtectionStatus {
+    /// Включена в настройках.
+    pub enabled: bool,
+    /// Служба запущена через SCM (в консольном режиме разработки защиты нет).
+    pub supported: bool,
+    /// Остановка, изменение и удаление службы закрыты для администраторов.
+    pub service_locked: bool,
+    /// Процесс службы нельзя завершить, приостановить или читать его память
+    /// без отладочных привилегий.
+    pub process_locked: bool,
+    pub files: FilesIntegrity,
+    /// Защита приостановлена установщиком до этого момента.
+    pub maintenance_until: Option<Timestamp>,
+    /// Попыток вмешательства с запуска службы.
+    pub tamper_events: u32,
+    pub last_check: Option<Timestamp>,
+    /// Что не удалось включить.
+    pub problems: Vec<String>,
+}
+
+/// Сведения установщика о файлах программы: `%ProgramData%\Heimdall\install-manifest.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallManifest {
+    pub version: String,
+    pub install_dir: PathBuf,
+    /// Имя файла в папке программы → SHA-256.
+    pub files: std::collections::BTreeMap<String, Sha256>,
+}
+
+impl InstallManifest {
+    pub const FILE_NAME: &'static str = "install-manifest.json";
 }
 
 /// Откуда защита на лету узнаёт о запуске программ.

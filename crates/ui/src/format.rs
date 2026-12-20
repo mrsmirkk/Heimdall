@@ -231,6 +231,7 @@ pub fn alert_kind(k: AlertKind) -> &'static str {
         AlertKind::FeedUpdate => "Фиды",
         AlertKind::VirusTotalVerdict => "VirusTotal",
         AlertKind::DeviceHealth => "Здоровье устройства",
+        AlertKind::SelfProtection => "Самозащита",
         AlertKind::Other => "Прочее",
     }
 }

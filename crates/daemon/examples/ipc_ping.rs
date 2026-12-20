@@ -44,6 +44,12 @@ fn main() -> anyhow::Result<()> {
             s.resources.memory_bytes / 1024 / 1024,
             s.resources.disk_bytes / 1024
         );
+        println!("                 самозащита: {:?}", s.self_protection);
+        if let Some(ResponseBody::Alerts(alerts)) = ok(call(&mut pipe, 40, ClientRequest::ListAlerts { since: None, limit: 8 })?) {
+            for a in alerts {
+                println!("                 [{:?}] {:?} {} — {}", a.severity, a.kind, a.title, a.details);
+            }
+        }
         for f in s.feeds {
             println!("                 {:<24} записей: {:>6}  ошибка: {:?}", f.source_id, f.item_count, f.last_error);
         }

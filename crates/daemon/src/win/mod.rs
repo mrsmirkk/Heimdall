@@ -13,6 +13,7 @@ pub mod health;
 pub mod net;
 pub mod process;
 pub mod security;
+pub mod selfprotect;
 pub mod signature;
 pub mod traffic;
 pub mod wfp;

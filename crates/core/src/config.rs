@@ -495,6 +495,21 @@ pub struct DaemonConfig {
     pub firewall: FirewallConfig,
     pub scanner: ScannerConfig,
     pub realtime: RealtimeConfig,
+    pub self_protection: SelfProtectionConfig,
+}
+
+/// Самозащита: служба и её процесс закрыты от остановки и изменения, файлы
+/// программы сверяются с установленными.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelfProtectionConfig {
+    pub enabled: bool,
+}
+
+impl Default for SelfProtectionConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// Защита на лету: проверка запускаемых программ и новых файлов в папках пользователей.
@@ -576,6 +591,7 @@ impl Default for DaemonConfig {
             firewall: FirewallConfig::default(),
             scanner: ScannerConfig::default(),
             realtime: RealtimeConfig::default(),
+            self_protection: SelfProtectionConfig::default(),
         }
     }
 }

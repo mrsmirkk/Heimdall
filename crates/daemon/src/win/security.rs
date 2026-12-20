@@ -46,6 +46,10 @@ impl SecurityDescriptor {
         if ok == 0 { Err(last_error()) } else { Ok(Self(sd)) }
     }
 
+    pub fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+
     /// Атрибуты безопасности; живут не дольше дескриптора.
     pub fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
@@ -55,7 +59,7 @@ impl SecurityDescriptor {
         }
     }
 
-    fn dacl(&self) -> io::Result<*mut ACL> {
+    pub(crate) fn dacl(&self) -> io::Result<*mut ACL> {
         let (mut present, mut defaulted) = (0, 0);
         let mut dacl: *mut ACL = std::ptr::null_mut();
         // SAFETY: дескриптор валиден, указатели на локальные переменные.
@@ -92,7 +96,7 @@ impl WellKnownSid {
     }
 }
 
-fn sid_to_string(sid: PSID) -> io::Result<String> {
+pub(crate) fn sid_to_string(sid: PSID) -> io::Result<String> {
     let mut s: *mut u16 = std::ptr::null_mut();
     // SAFETY: sid валиден; строка освобождается LocalFree.
     unsafe {
@@ -106,7 +110,7 @@ fn sid_to_string(sid: PSID) -> io::Result<String> {
     }
 }
 
-fn account_name(sid: PSID) -> Option<String> {
+pub(crate) fn account_name(sid: PSID) -> Option<String> {
     let mut name = [0u16; 256];
     let mut domain = [0u16; 256];
     let (mut nlen, mut dlen) = (name.len() as u32, domain.len() as u32);

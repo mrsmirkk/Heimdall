@@ -261,8 +261,12 @@ fn settings_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, cx: &Cont
         (Tone::Danger, "Защита на лету выключена: программы и новые файлы не проверяются.".to_string())
     } else if !st.protection_active || !rt.active() {
         (Tone::Danger, rt.problems.first().cloned().unwrap_or_else(|| "Защита на лету включена, но не работает.".into()))
+    } else if matches!(st.self_protection.files, heimdall_core::ipc::FilesIntegrity::Modified(_)) {
+        (Tone::Danger, "Файлы Heimdall изменены — переустановите программу.".to_string())
     } else if partly_off {
         (Tone::Warn, "Защита на лету работает не полностью.".to_string())
+    } else if st.self_protection.supported && !st.self_protection.enabled {
+        (Tone::Warn, "Самозащита Heimdall выключена: службу можно остановить.".to_string())
     } else {
         (Tone::Safe, "Действий не требуется.".to_string())
     };
@@ -290,6 +294,9 @@ fn settings_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, cx: &Cont
             .child(option("Проверка запускаемых программ", r.scan_process_starts))
             .child(option("Наблюдение за папками пользователей", r.watch_user_folders && rt.watched_folders > 0))
             .child(option("Заморозка процесса при уверенном обнаружении", r.freeze_on_detection))
+            .when(st.self_protection.supported, |d| {
+                d.child(option("Самозащита Heimdall", st.self_protection.enabled && st.self_protection.service_locked))
+            })
     });
 
     section(c, Icon::Shield, tone, "Параметры защиты от угроз")

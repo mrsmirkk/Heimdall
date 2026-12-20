@@ -7,7 +7,7 @@
 use gpui::{div, prelude::*, px, AnyElement, Context, Entity, SharedString};
 use heimdall_core::alert::Severity;
 use heimdall_core::config::RealtimeConfig;
-use heimdall_core::ipc::ProcessEventSource;
+use heimdall_core::ipc::{FilesIntegrity, ProcessEventSource};
 use heimdall_core::theme::{ThemeFamily, ThemeMode};
 
 use super::MainView;
@@ -56,6 +56,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .flex_col()
         .gap_3()
         .child(realtime_card(c, state, cx))
+        .child(self_protection_card(c, state, cx))
         .child(theme_card(c, state, cx))
         .child(behaviour_card(c, state, cx))
         .child(feeds_card(view, c, state, cx))
@@ -145,6 +146,93 @@ fn realtime_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> i
             ));
     }
     card.child(widgets::muted(c, "Изменение настроек — с правами администратора."))
+}
+
+fn self_protection_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
+    let mut card = widgets::card(c).child(widgets::card_header(
+        c,
+        Icon::Lock,
+        "Самозащита",
+        Some("Защита службы Heimdall от остановки и подмены".into()),
+    ));
+    let line = |tone: Tone, text: String| {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(widgets::dot(tone.color(c), 8.))
+            .child(div().flex_1().min_w_0().text_sm().text_color(c.text_primary).child(text))
+    };
+    if let Some(sp) = state.status.as_ref().map(|s| &s.self_protection) {
+        if !sp.supported {
+            card = card.child(line(Tone::Neutral, "Работает, только когда службу запускает Windows (не в консольном режиме разработки)".into()));
+        } else if !sp.enabled {
+            card = card.child(line(Tone::Danger, "Выключена: службу можно остановить, изменить и удалить".into()));
+        } else {
+            if let Some(until) = sp.maintenance_until {
+                card = card.child(line(
+                    Tone::Warn,
+                    format!("Приостановлена для обновления или удаления до {}", crate::format::when(until, heimdall_core::Timestamp::now())),
+                ));
+            } else {
+                card = card.child(line(
+                    if sp.service_locked { Tone::Safe } else { Tone::Danger },
+                    if sp.service_locked {
+                        "Служба: остановить, изменить или удалить её нельзя".into()
+                    } else {
+                        "Служба: защита не установлена".into()
+                    },
+                ));
+            }
+            card = card.child(line(
+                if sp.process_locked { Tone::Safe } else { Tone::Danger },
+                if sp.process_locked {
+                    "Процесс: без отладочных привилегий его нельзя завершить, приостановить или прочитать память".into()
+                } else {
+                    "Процесс: защита не установлена".into()
+                },
+            ));
+            let (tone, text) = match &sp.files {
+                FilesIntegrity::Ok => (Tone::Safe, "Файлы программы совпадают с установленными".to_owned()),
+                FilesIntegrity::Unknown => (Tone::Neutral, "Файлы программы ещё не проверены".to_owned()),
+                FilesIntegrity::NoManifest => {
+                    (Tone::Warn, "Нет сведений от установщика о файлах программы — переустановите Heimdall".to_owned())
+                }
+                FilesIntegrity::Modified(list) => (Tone::Danger, format!("Файлы изменены: {} — переустановите Heimdall", list.join(", "))),
+            };
+            card = card.child(line(tone, text));
+            if sp.tamper_events > 0 {
+                card = card.child(line(Tone::Danger, format!("Попыток вмешательства с запуска службы: {}", sp.tamper_events)));
+            }
+        }
+        for p in &sp.problems {
+            card = card.child(div().text_xs().text_color(c.status_warn).child(p.clone()));
+        }
+    }
+    let Some(on) = state.daemon_config.as_ref().map(|d| d.self_protection.enabled) else {
+        return card.child(widgets::muted(c, "Настройки загружаются…"));
+    };
+    card.child(widgets::divider(c))
+        .child(
+            widgets::switch_row(
+                c,
+                "sp-enabled",
+                "Самозащита",
+                Some("Выключите, только если нужно остановить службу вручную: тогда её сможет остановить и вредоносная программа".into()),
+                on,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let text = if on { "Самозащита выключена" } else { "Самозащита включена" };
+                this.state.update(cx, |s, cx| s.update_daemon_config(text, cx, |d| d.self_protection.enabled = !on))
+            })),
+        )
+        .child(widgets::muted(
+            c,
+            "Закрывает приёмы обычных вредоносных скриптов: sc stop, net stop, sc config, правку службы в реестре и подмену файлов. \
+             Программа с отладочными привилегиями (например, taskkill от администратора) процесс завершить может, но Windows \
+             сразу перезапустит службу, а вы получите уведомление. Полную защиту процесса Windows даёт только антивирусам, \
+             подписанным Microsoft. Изменение — с правами администратора.",
+        ))
 }
 
 fn theme_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {

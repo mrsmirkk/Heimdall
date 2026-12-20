@@ -87,6 +87,10 @@ fn install_into(dir: &Path, bundle: &Bundle, daemon: &[u8], opts: &Options, log:
     }
     clean_stray_files(dir, log);
 
+    if let Err(e) = super::protect::unlock_service(&mut log.0) {
+        log.line(format!("самозащита службы: {e}"));
+        return code::SERVICE;
+    }
     if let Err(e) = stop_service(log) {
         log.line(format!("остановка службы: {e}"));
         return code::SERVICE;
@@ -101,6 +105,10 @@ fn install_into(dir: &Path, bundle: &Bundle, daemon: &[u8], opts: &Options, log:
         }
     }
     log.line(format!("файлы записаны в {}", dir.display()));
+    // Служба сверяет с этими хешами свои файлы (самозащита).
+    if let Err(e) = super::protect::write_manifest(dir, &[(DAEMON_EXE, daemon), (UI_EXE, bundle.ui_exe())]) {
+        log.line(format!("сведения о файлах для самозащиты не записаны: {e}"));
+    }
 
     let daemon_path = dir.join(DAEMON_EXE);
     if let Err(e) = register_service(&daemon_path) {
@@ -225,9 +233,11 @@ fn register_service(exe: &Path) -> windows_service::Result<()> {
         reboot_msg: None,
         command: None,
         actions: Some(vec![
-            ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(5) },
-            ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(5) },
-            ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(60) },
+            // Быстро: завершённую службу (taskkill от администратора) Windows поднимает
+            // через секунду. Последнее действие повторяется при всех следующих сбоях.
+            ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(1) },
+            ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(1) },
+            ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(10) },
         ]),
     })?;
     service.set_failure_actions_on_non_crash_failures(true)?;
@@ -313,6 +323,10 @@ fn shortcut_path() -> io::Result<PathBuf> {
 
 fn uninstall(opts: &Options, log: &mut Log) -> i32 {
     let mut result = code::OK;
+    if let Err(e) = super::protect::unlock_service(&mut log.0) {
+        log.line(format!("самозащита службы: {e}"));
+        return code::SERVICE;
+    }
     if let Err(e) = stop_service(log).and_then(|_| delete_service()) {
         log.line(format!("удаление службы: {e}"));
         return code::SERVICE;

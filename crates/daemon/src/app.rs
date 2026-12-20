@@ -45,6 +45,7 @@ pub struct DaemonState {
     pub vt: Arc<crate::vt::VtService>,
     pub realtime: Arc<ArcSwap<heimdall_core::ipc::RealtimeStatus>>,
     pub health: Arc<crate::health::HealthService>,
+    pub self_protect: Arc<crate::selfprotect::SelfProtect>,
     pub started_at: Timestamp,
     /// Шина событий (запись об очистке журнала) и номер очистки для дедупликации.
     pub alerts: mpsc::Sender<heimdall_core::alert::SecurityAlert>,
@@ -53,7 +54,8 @@ pub struct DaemonState {
     pub self_cpu: Mutex<Option<(u64, Instant)>>,
 }
 
-pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
+/// `service` — запуск через SCM: только тогда включается самозащита.
+pub async fn run(mut shutdown: watch::Receiver<bool>, service: bool) -> anyhow::Result<()> {
     let paths = DataPaths::resolve();
     paths.ensure()?;
     tracing::info!(root = %paths.root.display(), version = env!("CARGO_PKG_VERSION"), "Heimdall daemon запускается");
@@ -117,6 +119,26 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     let health_source: Box<dyn heimdall_core::platform::HealthSource> = Box::new(crate::health::UnsupportedHealthSource);
     let health = Arc::new(crate::health::HealthService::new(health_source, alert_tx.clone()));
 
+    // Самозащита — только у службы. В консоли разработки служба не трогает
+    // дескрипторы чужой (установленной) службы.
+    let marker = paths.root.join(crate::selfprotect::RUNNING_MARKER);
+    let guard: Option<Box<dyn crate::selfprotect::Guard>> = if service { self_protect_guard(&paths) } else { None };
+    let files = match (service, std::env::current_exe()) {
+        (true, Ok(exe)) => exe.parent().map(|dir| {
+            crate::selfprotect::FileCheck::load(dir.to_path_buf(), &paths.root.join(heimdall_core::ipc::InstallManifest::FILE_NAME))
+        }),
+        _ => None,
+    };
+    let self_protect = crate::selfprotect::SelfProtect::new(guard, files, Arc::clone(&config));
+    if service {
+        #[cfg(windows)]
+        if crate::selfprotect::previous_run_interrupted(&marker, crate::win::selfprotect::boot_time()) {
+            tracing::warn!("прошлый запуск службы завершился без остановки");
+            let _ = alert_tx.send(crate::selfprotect::interrupted_alert(Timestamp::now())).await;
+        }
+        crate::selfprotect::mark_running(&marker, Timestamp::now());
+    }
+
     let state = Arc::new(DaemonState {
         intel: Arc::clone(&intel),
         paths: paths.clone(),
@@ -136,6 +158,7 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
         vt: Arc::clone(&vt),
         realtime: Arc::clone(&realtime_status),
         health: Arc::clone(&health),
+        self_protect: Arc::clone(&self_protect),
         started_at: Timestamp::now(),
         alerts: alert_tx.clone(),
         alert_epoch,
@@ -148,6 +171,7 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     tasks.spawn(scanner.run(shutdown.clone()));
     tasks.spawn(vt.run(shutdown.clone()));
     tasks.spawn(health.run(shutdown.clone()));
+    tasks.spawn(self_protect.run(alert_tx.clone(), shutdown.clone()));
     let realtime = crate::realtime::RealtimeService::new(crate::realtime::RealtimeDeps {
         engine: scan_engine,
         storage: storage.clone(),
@@ -236,5 +260,25 @@ pub async fn run(mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     if tokio::time::timeout(Duration::from_secs(10), drain).await.is_err() {
         tracing::warn!("не все задачи завершились за 10 с");
     }
+    if service {
+        crate::selfprotect::mark_stopped(&marker);
+    }
     Ok(())
+}
+
+#[cfg(windows)]
+fn self_protect_guard(paths: &DataPaths) -> Option<Box<dyn crate::selfprotect::Guard>> {
+    let exe = std::env::current_exe().ok()?;
+    match crate::win::selfprotect::WinGuard::new(exe, paths.root.clone()) {
+        Ok(g) => Some(Box::new(g)),
+        Err(e) => {
+            tracing::error!(error = %e, "самозащита не запустилась");
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn self_protect_guard(_paths: &DataPaths) -> Option<Box<dyn crate::selfprotect::Guard>> {
+    None
 }
