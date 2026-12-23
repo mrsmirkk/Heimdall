@@ -48,6 +48,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
 }
@@ -151,7 +153,7 @@ pub fn secure_directory(path: &Path, sddl: &str) -> io::Result<()> {
                 std::ptr::null(),
             ))
         } else {
-            Err(io::Error::other("SDDL без владельца или DACL"))
+            Err(io::Error::other(t("SDDL без владельца или DACL", "SDDL without an owner or DACL")))
         };
         LocalFree(sd);
         result
@@ -303,7 +305,7 @@ pub fn close_running(dir: &Path, except: &[u32], quit_event: &str, log: &mut Vec
         if !h.is_null() {
             let h = OwnedHandle::from_raw_handle(h);
             SetEvent(h.as_raw_handle());
-            log.push("интерфейсу отправлена просьба выйти".into());
+            log.push(t("интерфейсу отправлена просьба выйти", "the interface was asked to exit").into());
         }
     }
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -316,7 +318,7 @@ pub fn close_running(dir: &Path, except: &[u32], quit_event: &str, log: &mut Vec
             for (pid, h) in left {
                 // SAFETY: дескриптор открыт с PROCESS_TERMINATE.
                 let ok = unsafe { TerminateProcess(h.as_raw_handle(), 1) } != 0;
-                log.push(format!("процесс {pid} из папки программы завершён принудительно: {ok}"));
+                log.push(tr!("процесс {pid} из папки программы завершён принудительно: {ok}", "process {pid} from the program folder was terminated: {ok}"));
                 // SAFETY: ждём завершения, чтобы файлы освободились.
                 unsafe { WaitForSingleObject(h.as_raw_handle(), 3000) };
             }
@@ -373,7 +375,7 @@ pub fn open_own_image() -> io::Result<std::fs::File> {
     }
     // Имя образа ещё раз — уже когда переименовать файл нельзя.
     if !same_path(&buf[..n], &mapped) || !same_path(&image_nt_path()?, &mapped) {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "файл установщика подменён во время работы"));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, t("файл установщика подменён во время работы", "the installer file was replaced while running")));
     }
     Ok(file)
 }
@@ -421,7 +423,7 @@ pub fn run_elevated(exe: &Path, args: &str) -> io::Result<Elevated> {
             return if GetLastError() == ERROR_CANCELLED { Ok(Elevated::Cancelled) } else { Err(last_error()) };
         }
         if info.hProcess.is_null() {
-            return Err(io::Error::other("процесс установки не запущен"));
+            return Err(io::Error::other(t("процесс установки не запущен", "the setup process did not start")));
         }
         let process = OwnedHandle::from_raw_handle(info.hProcess);
         if WaitForSingleObject(process.as_raw_handle(), INFINITE) != WAIT_OBJECT_0 {

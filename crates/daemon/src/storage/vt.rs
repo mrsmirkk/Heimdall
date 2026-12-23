@@ -6,6 +6,7 @@ use rusqlite::{params, OptionalExtension};
 
 use super::Storage;
 
+use heimdall_core::i18n::t;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VtQueueItem {
     pub sha256: Sha256,
@@ -17,7 +18,7 @@ pub struct VtQueueItem {
 
 fn sha(bytes: Vec<u8>) -> rusqlite::Result<Sha256> {
     bytes.try_into().map(Sha256).map_err(|_| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, "sha256: не 32 байта".into())
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, t("sha256: не 32 байта", "sha256: not 32 bytes").into())
     })
 }
 

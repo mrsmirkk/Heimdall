@@ -1,10 +1,17 @@
 //! Хранилище сканера: наборы YARA, хеш-база, результаты проверок.
 
+use std::sync::Arc;
+
 use heimdall_core::scan::{MultiScanReport, ScanJobStatus};
 use heimdall_core::{Md5, Sha256, Timestamp};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::Storage;
+use crate::scanner::memory::{Contents, Epoch, FileRecord, Fresh, Key};
+
+const SCAN_MEMORY_TABLES: [&str; 3] = ["scan_memory", "scan_memory_files", "scan_memory_archives"];
+/// Сколько помнить проверенный файл, который больше не встречается.
+const SCAN_MEMORY_KEEP_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct YaraRulesetRow {
@@ -28,6 +35,39 @@ pub fn known_hash_any(c: &Connection, sha256: &Sha256, md5: &Md5) -> rusqlite::R
 
 pub fn known_hash_count(c: &Connection) -> rusqlite::Result<u64> {
     c.query_row("SELECT COUNT(*) FROM known_hashes", [], |r| r.get::<_, i64>(0)).map(|n| n as u64)
+}
+
+/// Запись памяти сканера и когда она последний раз пригодилась.
+pub fn remembered_member(c: &Connection, key: &Key) -> anyhow::Result<Option<((), i64)>> {
+    let mut stmt = c.prepare_cached("SELECT used_at FROM scan_memory WHERE key = ?1")?;
+    Ok(stmt.query_row([&key[..]], |r| Ok(((), r.get(0)?))).optional()?)
+}
+
+pub fn remembered_file(c: &Connection, key: &Key) -> anyhow::Result<Option<(Arc<FileRecord>, i64)>> {
+    let mut stmt = c.prepare_cached("SELECT record, used_at FROM scan_memory_files WHERE key = ?1")?;
+    let row = stmt.query_row([&key[..]], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?))).optional()?;
+    row.map(|(record, used)| Ok((Arc::new(rmp_serde::from_slice(&record)?), used))).transpose()
+}
+
+pub fn remembered_archive(c: &Connection, key: &Key) -> anyhow::Result<Option<(Arc<Contents>, i64)>> {
+    let mut stmt = c.prepare_cached("SELECT outcome, members, hash_generation, used_at FROM scan_memory_archives WHERE key = ?1")?;
+    let row = stmt.query_row([&key[..]], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+    row.map(|(outcome, members, hash_generation, used)| {
+        Ok((Arc::new(Contents { outcome: rmp_serde::from_slice(&outcome)?, members, hash_generation }), used))
+    })
+    .transpose()
+}
+
+/// Есть ли в базе хеши MD5: если нет, незачем их считать.
+pub fn has_md5_hashes(c: &Connection) -> rusqlite::Result<bool> {
+    c.query_row("SELECT EXISTS (SELECT 1 FROM known_hashes WHERE algo = 1)", [], |r| r.get(0))
+}
+
+/// Меняется, когда в базе появились или пропали хеши.
+pub fn known_hash_generation(c: &Connection) -> rusqlite::Result<i64> {
+    c.query_row("SELECT COUNT(*), COALESCE(MAX(first_seen), 0) FROM known_hashes", [], |r| {
+        Ok(r.get::<_, i64>(0)?.rotate_left(44) ^ r.get::<_, i64>(1)?)
+    })
 }
 
 pub fn save_scan_result(c: &Connection, report: &MultiScanReport, generation: i64) -> anyhow::Result<()> {
@@ -131,6 +171,54 @@ impl Storage {
         .await
     }
 
+    /// Забывает записанное при других правилах; `true` — не осталось ничего.
+    pub fn start_scan_memory(&self, epoch: Epoch) -> anyhow::Result<bool> {
+        self.blocking(|c| {
+            let mut empty = true;
+            for table in SCAN_MEMORY_TABLES {
+                c.execute(&format!("DELETE FROM {table} WHERE epoch <> ?1"), [&epoch[..]])?;
+                empty &= !c.query_row(&format!("SELECT EXISTS (SELECT 1 FROM {table})"), [], |r| r.get::<_, bool>(0))?;
+            }
+            Ok(empty)
+        })
+    }
+
+    pub fn save_scan_memory(&self, epoch: Epoch, fresh: &Fresh, now: Timestamp) -> anyhow::Result<()> {
+        self.blocking(|c| {
+            let tx = c.transaction()?;
+            {
+                let mut stmt = tx.prepare("INSERT OR REPLACE INTO scan_memory (key, epoch, used_at) VALUES (?1, ?2, ?3)")?;
+                for key in &fresh.members {
+                    stmt.execute(params![&key[..], &epoch[..], now.0])?;
+                }
+                let mut stmt = tx.prepare("INSERT OR REPLACE INTO scan_memory_files (key, epoch, record, used_at) VALUES (?1, ?2, ?3, ?4)")?;
+                for (key, record) in &fresh.files {
+                    stmt.execute(params![&key[..], &epoch[..], rmp_serde::to_vec(&**record)?, now.0])?;
+                }
+                let mut stmt = tx.prepare(
+                    "INSERT OR REPLACE INTO scan_memory_archives (key, epoch, outcome, members, hash_generation, used_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for (key, a) in &fresh.archives {
+                    let outcome = rmp_serde::to_vec_named(&a.outcome)?;
+                    stmt.execute(params![&key[..], &epoch[..], outcome, a.members, a.hash_generation, now.0])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Удаляет записи, которые давно не пригождались.
+    pub fn forget_scan_memory(&self, now: Timestamp) -> anyhow::Result<()> {
+        self.blocking(|c| {
+            for table in SCAN_MEMORY_TABLES {
+                c.execute(&format!("DELETE FROM {table} WHERE used_at < ?1"), [now.0 - SCAN_MEMORY_KEEP_MS])?;
+            }
+            Ok(())
+        })
+    }
+
     pub async fn scan_result(&self, sha256: Sha256) -> anyhow::Result<Option<MultiScanReport>> {
         self.call(move |c| {
             let blob: Option<Vec<u8>> = c
@@ -196,7 +284,7 @@ const SCAN_HISTORY_KEEP: i64 = 20;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use heimdall_core::scan::{ModuleResult, ModuleVerdict, ScanJobState, ScanModule, ScanTarget};
+    use heimdall_core::scan::{ArchiveScan, ModuleResult, ModuleVerdict, ScanJobState, ScanModule, ScanTarget};
 
     #[tokio::test]
     async fn scan_history_keeps_latest() {
@@ -214,6 +302,13 @@ mod tests {
             current: None,
             findings: vec![],
             findings_total: 0,
+            unchecked_archives: vec![],
+            unchecked_total: 0,
+            notes: vec![],
+            notes_total: 0,
+            inside: 0,
+            unchanged: 0,
+            genuine: 0,
         };
         for t in (100..100 + SCAN_HISTORY_KEEP + 5).rev() {
             storage.save_scan_job(&job(t)).await.unwrap();
@@ -229,6 +324,31 @@ mod tests {
         assert_eq!(storage.clear_scan_history().await.unwrap() as i64, SCAN_HISTORY_KEEP);
         assert!(storage.scan_history().await.unwrap().is_empty());
         assert_eq!(storage.last_scan_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn scan_memory_forgets_other_versions_and_old_rows() {
+        let storage = Storage::open_in_memory().unwrap();
+        let day = 24 * 60 * 60 * 1000;
+        let archive = Arc::new(Contents { outcome: ArchiveScan { checked: 5, ..Default::default() }, members: vec![7; 48], hash_generation: 3 });
+        let record = Arc::new(FileRecord { sha256: Sha256([4; 32]), md5: Md5([5; 16]), mark: Some(vec![6; 40]), container: true, hits: vec![], genuine: true });
+        let all = Fresh { members: [[1; 16], [2; 16]].into(), files: [([4; 16], Arc::clone(&record))].into(), archives: [([3; 16], Arc::clone(&archive))].into() };
+        assert!(storage.start_scan_memory([1; 8]).unwrap());
+        storage.save_scan_memory([1; 8], &all, Timestamp(0)).unwrap();
+        assert!(!storage.start_scan_memory([1; 8]).unwrap());
+        storage.blocking(|c| {
+            assert_eq!(remembered_file(c, &[4; 16]).unwrap(), Some((record, 0)));
+            assert_eq!(remembered_archive(c, &[3; 16]).unwrap(), Some((archive, 0)));
+            assert_eq!(remembered_archive(c, &[4; 16]).unwrap(), None);
+        });
+        storage.save_scan_memory([1; 8], &Fresh { members: [[2; 16]].into(), ..Default::default() }, Timestamp(31 * day)).unwrap();
+        storage.forget_scan_memory(Timestamp(31 * day)).unwrap();
+        storage.blocking(|c| {
+            assert_eq!(remembered_member(c, &[2; 16]).unwrap(), Some(((), 31 * day)));
+            assert_eq!(remembered_member(c, &[1; 16]).unwrap(), None);
+            assert_eq!(remembered_file(c, &[4; 16]).unwrap(), None);
+        });
+        assert!(storage.start_scan_memory([9; 8]).unwrap(), "записи прежних правил удалены");
     }
 
     #[tokio::test]
@@ -259,6 +379,8 @@ mod tests {
                 db_version: None,
             }],
             entropy: Some(1.0),
+            archive: None,
+            genuine: false,
         };
         storage.call({
             let r = report.clone();

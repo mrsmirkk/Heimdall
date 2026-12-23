@@ -66,7 +66,7 @@ fn curl(exe: &Path) -> String {
 fn run(dir: &Path, log: &mut String) -> anyhow::Result<bool> {
     let pipe = std::fs::OpenOptions::new().read(true).write(true).open(ipc::PIPE_NAME)?;
     let mut c = Client { pipe, next: 0 };
-    let hello = c.call(ClientRequest::Hello { protocol_version: PROTOCOL_VERSION, client_version: "admin_check".into() })?;
+    let hello = c.call(ClientRequest::Hello { protocol_version: PROTOCOL_VERSION, client_version: "admin_check".into(), language: None })?;
     let mut all = check(log, hello.is_ok(), &format!("рукопожатие: {hello:?}"));
 
     // ── Свой источник ──

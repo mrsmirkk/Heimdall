@@ -5,6 +5,8 @@ use heimdall_core::ipc::SecretString;
 
 use crate::storage::Storage;
 
+#[cfg(not(windows))]
+use heimdall_core::tr;
 pub const VT_API_KEY: &str = "vt-api-key";
 
 pub fn feed_key(source_id: &str) -> String {
@@ -50,12 +52,12 @@ fn unprotect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
 // Linux-порт: ключ в файле 0600 под root или systemd-creds.
 #[cfg(not(windows))]
 fn protect(_: &[u8]) -> anyhow::Result<Vec<u8>> {
-    anyhow::bail!("хранилище секретов для этой платформы ещё не реализовано")
+    anyhow::bail!("{}", tr!("хранилище секретов для этой платформы ещё не реализовано", "secret storage is not implemented for this platform yet"))
 }
 
 #[cfg(not(windows))]
 fn unprotect(_: &[u8]) -> anyhow::Result<Vec<u8>> {
-    anyhow::bail!("хранилище секретов для этой платформы ещё не реализовано")
+    anyhow::bail!("{}", tr!("хранилище секретов для этой платформы ещё не реализовано", "secret storage is not implemented for this platform yet"))
 }
 
 #[cfg(all(test, windows))]

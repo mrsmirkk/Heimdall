@@ -18,6 +18,7 @@ use heimdall_core::ipc::{
     self, ClientRequest, DaemonEvent, DaemonMessage, IpcError, RequestEnvelope, ResponseBody, PROTOCOL_VERSION,
 };
 
+use heimdall_core::tr;
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -104,10 +105,10 @@ fn exchange<S: Read + Write>(s: &mut S, id: u64, request: ClientRequest) -> Resu
 }
 
 fn hello<S: Read + Write>(s: &mut S, id: u64) -> Result<String, ClientError> {
-    let req = ClientRequest::Hello { protocol_version: PROTOCOL_VERSION, client_version: env!("CARGO_PKG_VERSION").into() };
+    let req = ClientRequest::Hello { protocol_version: PROTOCOL_VERSION, client_version: env!("CARGO_PKG_VERSION").into(), language: Some(heimdall_core::i18n::current()) };
     match exchange(s, id, req)? {
         ResponseBody::Hello { daemon_version, .. } => Ok(daemon_version),
-        other => Err(ClientError::Protocol(format!("неожиданный ответ на Hello: {other:?}"))),
+        other => Err(ClientError::Protocol(tr!("неожиданный ответ на Hello: {other:?}", "unexpected Hello response: {other:?}"))),
     }
 }
 

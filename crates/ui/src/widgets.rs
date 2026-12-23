@@ -11,6 +11,7 @@ use gpui::{
 use crate::icons::{self, Icon};
 use crate::theme::{Rgba, ThemeColors};
 
+use heimdall_core::i18n::t;
 impl From<Rgba> for Hsla {
     fn from(c: Rgba) -> Self {
         gpui::rgba(c.0).into()
@@ -198,10 +199,11 @@ pub fn meter(c: &ThemeColors, fraction: f32, color: Rgba) -> Div {
         .child(div().h_full().rounded_full().bg(color).w(gpui::relative(fraction.clamp(0.0, 1.0))))
 }
 
-/// Доля проверенных файлов; пока список собирается — 0.
-pub fn scan_fraction(scanned: u64, total: Option<u64>) -> f32 {
-    match total {
-        Some(t) if t > 0 => scanned as f32 / t as f32,
+/// Пройденная доля списка; пока он собирается — 0. Пропущенные файлы тоже пройдены.
+pub fn scan_fraction(job: &heimdall_core::scan::ScanJobStatus) -> f32 {
+    match job.total {
+        _ if job.state == heimdall_core::scan::ScanJobState::Completed => 1.0,
+        Some(t) if t > 0 => ((job.scanned + job.skipped) as f32 / t as f32).min(1.0),
         Some(_) => 1.0,
         None => 0.0,
     }
@@ -499,7 +501,7 @@ pub fn switch_row(
                 .children(hint.map(|h| div().text_xs().text_color(c.text_muted).child(h))),
         )
         // Подпись рядом с переключателем: состояние читается без расшифровки цвета.
-        .child(div().flex_shrink_0().w(px(36.)).text_right().text_sm().text_color(c.text_muted).child(if on { "Вкл" } else { "Выкл" }))
+        .child(div().flex_shrink_0().w(px(36.)).text_right().text_sm().text_color(c.text_muted).child(if on { t("Вкл", "On") } else { t("Выкл", "Off") }))
         .child(
             div()
                 .flex()
@@ -664,8 +666,36 @@ pub fn empty_state(c: &ThemeColors, text: impl Into<SharedString>) -> AnyElement
 pub struct TextField {
     focus: FocusHandle,
     buf: EditBuffer,
-    placeholder: SharedString,
+    placeholder: Placeholder,
     masked: bool,
+}
+
+/// Подсказка в пустом поле: постоянная или пара «русский, английский»,
+/// чтобы смена языка в настройках сразу меняла и её.
+pub enum Placeholder {
+    Fixed(SharedString),
+    Localized(&'static str, &'static str),
+}
+
+impl From<&'static str> for Placeholder {
+    fn from(s: &'static str) -> Self {
+        Placeholder::Fixed(s.into())
+    }
+}
+
+impl From<(&'static str, &'static str)> for Placeholder {
+    fn from((ru, en): (&'static str, &'static str)) -> Self {
+        Placeholder::Localized(ru, en)
+    }
+}
+
+impl Placeholder {
+    fn text(&self) -> SharedString {
+        match self {
+            Placeholder::Fixed(s) => s.clone(),
+            Placeholder::Localized(ru, en) => heimdall_core::i18n::t(ru, en).into(),
+        }
+    }
 }
 
 /// Текст поля и незавершённый ввод IME; вся арифметика UTF-16 ↔ UTF-8 здесь.
@@ -722,7 +752,7 @@ pub enum TextFieldEvent {
 impl EventEmitter<TextFieldEvent> for TextField {}
 
 impl TextField {
-    pub fn new(cx: &mut Context<Self>, placeholder: impl Into<SharedString>, masked: bool) -> Self {
+    pub fn new(cx: &mut Context<Self>, placeholder: impl Into<Placeholder>, masked: bool) -> Self {
         Self { focus: cx.focus_handle(), buf: EditBuffer::default(), placeholder: placeholder.into(), masked }
     }
 
@@ -855,7 +885,7 @@ impl Render for TextField {
         let focused = self.focus.is_focused(window);
         let text = &self.buf.text;
         let (content, color) = if text.is_empty() {
-            (self.placeholder.clone(), c.text_muted)
+            (self.placeholder.text(), c.text_muted)
         } else if self.masked {
             (SharedString::from("•".repeat(text.chars().count().min(64))), c.text_primary)
         } else {

@@ -6,12 +6,14 @@
 //! вернёт ошибку, и защита на лету перейдёт на опрос списка процессов.
 
 use std::ffi::c_void;
+use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 
 use tokio::sync::mpsc::UnboundedSender;
 use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace as EtwProcessTrace, StartTraceW,
     CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
@@ -34,11 +36,20 @@ const SESSION: &str = "Heimdall-ProcessStart";
 const SESSION: &str = "Heimdall-ProcessStart-Test";
 /// Место под имя сессии, которое ETW дописывает за структурой свойств.
 const NAME_SPACE: usize = 1024;
+/// `EVENT_TRACE_USE_MS_FLUSH_TIMER` (evntrace.h): `FlushTimer` в миллисекундах.
+const USE_MS_FLUSH_TIMER: u32 = 0x10;
+/// Как быстро событие о запуске доходит до службы. Программа может прожить десятки
+/// миллисекунд и удалить свой файл: чем раньше он открыт, тем вернее его проверить.
+const PROCESS_FLUSH_MS: u32 = 50;
 
 /// Новый процесс: PID и путь к образу в виде `\Device\HarddiskVolumeN\…`, если он есть в событии.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ProcessStart {
     pub pid: u32,
+    pub image: Option<PathBuf>,
+    /// Файл программы, открытый сразу: он читается, даже если его уже удалили.
+    pub file: Option<File>,
+    #[cfg(test)]
     pub device_path: Option<String>,
     /// Сырая нагрузка события — для диагностики в тестах.
     #[cfg(test)]
@@ -66,10 +77,12 @@ unsafe impl<C: Send> Send for Session<C> {}
 pub(super) struct Provider {
     pub guid: GUID,
     pub keywords: u64,
+    /// Доставлять события раз в столько миллисекунд; `None` — раз в секунду.
+    pub flush_ms: Option<u32>,
 }
 
 /// Буфер свойств сессии (выровнен под структуру).
-fn properties() -> Vec<u64> {
+fn properties(flush_ms: Option<u32>) -> Vec<u64> {
     let base = size_of::<EVENT_TRACE_PROPERTIES>();
     let mut buf = vec![0u64; (base + NAME_SPACE).div_ceil(8)];
     let p = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
@@ -79,14 +92,18 @@ fn properties() -> Vec<u64> {
         (*p).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         (*p).Wnode.ClientContext = 1; // QPC
         (*p).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-        (*p).FlushTimer = 1; // секунда: событие не ждёт заполнения буфера
+        // Событие не ждёт заполнения буфера.
+        (*p).FlushTimer = flush_ms.unwrap_or(1);
+        if flush_ms.is_some() {
+            (*p).LogFileMode |= USE_MS_FLUSH_TIMER;
+        }
         (*p).LoggerNameOffset = base as u32;
     }
     buf
 }
 
 fn stop_session(control: CONTROLTRACE_HANDLE, name: Option<&[u16]>) {
-    let mut props = properties();
+    let mut props = properties(None);
     // SAFETY: буфер свойств корректного размера; имя — NUL-терминированное, если передано.
     unsafe {
         ControlTraceW(
@@ -110,10 +127,17 @@ impl<C: Send + 'static> Session<C> {
         // Сессия могла остаться после аварийного завершения службы.
         stop_session(CONTROLTRACE_HANDLE { Value: 0 }, Some(&name));
 
-        let mut props = properties();
         let mut control = CONTROLTRACE_HANDLE { Value: 0 };
-        // SAFETY: выходной хэндл, имя и буфер свойств валидны на время вызова.
-        let rc = unsafe { StartTraceW(&mut control, name.as_ptr(), props.as_mut_ptr().cast()) };
+        let mut begin = |flush_ms| {
+            let mut props = properties(flush_ms);
+            // SAFETY: выходной хэндл, имя и буфер свойств валидны на время вызова.
+            unsafe { StartTraceW(&mut control, name.as_ptr(), props.as_mut_ptr().cast()) }
+        };
+        let mut rc = begin(provider.flush_ms);
+        if rc == ERROR_INVALID_PARAMETER && provider.flush_ms.is_some() {
+            // Старая Windows не знает миллисекунд.
+            rc = begin(None);
+        }
         if rc != 0 {
             return Err(code_error(rc));
         }
@@ -197,7 +221,7 @@ pub struct ProcessTrace {
 
 impl ProcessTrace {
     pub fn start(tx: UnboundedSender<ProcessStart>) -> io::Result<Self> {
-        let provider = Provider { guid: PROVIDER, keywords: KEYWORD_PROCESS };
+        let provider = Provider { guid: PROVIDER, keywords: KEYWORD_PROCESS, flush_ms: Some(PROCESS_FLUSH_MS) };
         Ok(Self { _session: Session::start(SESSION, "etw-process", provider, Context { tx }, on_event)? })
     }
 }
@@ -218,9 +242,15 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     let pid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     // SAFETY: контекст — `Context`, живущий дольше потока ETW.
     let ctx = unsafe { &*rec.UserContext.cast::<Context>() };
+    let device_path = image_name_tdh(rec).or_else(|| image_name(data));
+    let image = device_path.as_deref().and_then(dos_path);
     let _ = ctx.tx.send(ProcessStart {
         pid,
-        device_path: image_name_tdh(rec).or_else(|| image_name(data)),
+        // std открывает файл, не мешая другим писать в него и удалять.
+        file: image.as_ref().and_then(|p| File::open(p).ok()),
+        image,
+        #[cfg(test)]
+        device_path,
         #[cfg(test)]
         raw: data.to_vec(),
     });

@@ -22,6 +22,8 @@ use crate::icons::Icon;
 use crate::theme::ThemeColors;
 use crate::widgets::{self, ScrollbarState, Tone};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 const ROW_H: f32 = 60.;
 /// Сколько непрочитанная строка должна провисеть на экране, чтобы стать прочитанной.
 const READ_AFTER: Duration = Duration::from_millis(1200);
@@ -41,10 +43,10 @@ impl Filter {
 
     fn label(self) -> &'static str {
         match self {
-            Filter::All => "Все",
-            Filter::Threats => "Угрозы",
-            Filter::Warnings => "Предупреждения",
-            Filter::Info => "Сведения",
+            Filter::All => t("Все", "All"),
+            Filter::Threats => t("Угрозы", "Threats"),
+            Filter::Warnings => t("Предупреждения", "Warnings"),
+            Filter::Info => t("Сведения", "Info"),
         }
     }
 
@@ -168,9 +170,9 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .border_color(c.border_subtle)
         .child(tabs)
         .child(div().flex_1())
-        .when(selected.is_none(), |d| d.child(widgets::badge(c, Tone::Neutral, format!("{} из {}", rows.len(), state.alerts.len()))))
+        .when(selected.is_none(), |d| d.child(widgets::badge(c, Tone::Neutral, tr!("{} из {}", "{} of {}", rows.len(), state.alerts.len()))))
         .when(unread > 0, |d| {
-            d.child(widgets::small_button_icon(c, "events-read-all", Icon::CheckCircle, "Прочитать все", Tone::Neutral).on_click(
+            d.child(widgets::small_button_icon(c, "events-read-all", Icon::CheckCircle, t("Прочитать все", "Mark all read"), Tone::Neutral).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.state.update(cx, |s, cx| {
                         let ids = s.alerts.iter().filter(|a| !a.acknowledged && !needs_decision(a)).map(|a| a.id).collect();
@@ -180,13 +182,13 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
             ))
         })
         .when(!state.alerts.is_empty(), |d| {
-            d.child(widgets::small_button_icon(c, "events-clear", Icon::Trash, "Очистить историю", Tone::Neutral).on_click(
+            d.child(widgets::small_button_icon(c, "events-clear", Icon::Trash, t("Очистить историю", "Clear history"), Tone::Neutral).on_click(
                 cx.listener(|this, _, _, cx| this.request_clear(super::ClearTarget::Alerts, cx)),
             ))
         });
 
     let body: AnyElement = if rows.is_empty() {
-        widgets::empty_state(c, if state.alerts.is_empty() { "Событий нет — всё спокойно" } else { "В этой категории событий нет" })
+        widgets::empty_state(c, if state.alerts.is_empty() { t("Событий нет — всё спокойно", "No events: all quiet") } else { t("В этой категории событий нет", "No events in this category") })
     } else {
         let list_rows = Rc::clone(&rows);
         let row_colors = *c;
@@ -237,7 +239,7 @@ fn row(c: &ThemeColors, a: &SecurityAlert, ix: usize, selected: bool, now: Times
     let hover = c.bg_hover();
     let mut meta = vec![format::alert_kind(a.kind).to_owned(), format::ago(a.last_seen, now)];
     if a.count > 1 {
-        meta.push(format!("повторов: {}", a.count));
+        meta.push(tr!("повторов: {}", "repeats: {}", a.count));
     }
     div()
         .id(("alert", ix))
@@ -275,7 +277,7 @@ fn row(c: &ThemeColors, a: &SecurityAlert, ix: usize, selected: bool, now: Times
                 )
                 .child(div().text_xs().truncate().text_color(c.text_muted).child(meta.join(" · "))),
         )
-        .when(decision, |d| d.child(widgets::badge(c, Tone::Danger, "Ждёт решения")))
+        .when(decision, |d| d.child(widgets::badge(c, Tone::Danger, t("Ждёт решения", "Awaiting decision"))))
         .when(unread && !decision, |d| d.child(widgets::badge(c, tone, format::severity(a.severity))))
         .into_any_element()
 }
@@ -297,13 +299,13 @@ fn details_panel(c: &ThemeColors, a: &SecurityAlert, now: Timestamp, full: bool,
     if let (true, Some(pid)) = (decision, a.pid) {
         let name = a.process_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         actions = actions
-            .child(widgets::small_button_solid(c, "alert-kill", Icon::XCircle, "Завершить", Tone::Danger).on_click(cx.listener(
+            .child(widgets::small_button_solid(c, "alert-kill", Icon::XCircle, t("Завершить", "End"), Tone::Danger).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.confirm = Some(Confirm::Kill { pid, name: name.clone(), alert_id: Some(id) });
                     cx.notify();
                 },
             )))
-            .child(widgets::small_button_icon(c, "alert-resume", Icon::Undo, "Возобновить", Tone::Neutral).on_click(cx.listener(
+            .child(widgets::small_button_icon(c, "alert-resume", Icon::Undo, t("Возобновить", "Resume"), Tone::Neutral).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.state.update(cx, |s, cx| {
                         s.process_action(pid, ProcessAction::Resume, cx);
@@ -314,7 +316,7 @@ fn details_panel(c: &ThemeColors, a: &SecurityAlert, now: Timestamp, full: bool,
     } else if let Some(pid) = a.pid
         && a.actions.contains(&AlertAction::Freeze)
     {
-        actions = actions.child(widgets::small_button_icon(c, "alert-freeze", Icon::Stop, "Заморозить", Tone::Neutral).on_click(
+        actions = actions.child(widgets::small_button_icon(c, "alert-freeze", Icon::Stop, t("Заморозить", "Freeze"), Tone::Neutral).on_click(
             cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.process_action(pid, ProcessAction::Freeze, cx))),
         ));
     }
@@ -323,7 +325,7 @@ fn details_panel(c: &ThemeColors, a: &SecurityAlert, now: Timestamp, full: bool,
         && let Some(path) = a.process_path.clone()
         && path.exists()
     {
-        actions = actions.child(widgets::small_button_solid(c, "alert-quarantine", Icon::Lock, "В карантин", Tone::Danger).on_click(
+        actions = actions.child(widgets::small_button_solid(c, "alert-quarantine", Icon::Lock, t("В карантин", "Quarantine"), Tone::Danger).on_click(
             cx.listener(move |this, _, _, cx| {
                 this.confirm = Some(Confirm::Quarantine { path: path.clone(), alert_id: Some(id) });
                 cx.notify();
@@ -331,33 +333,33 @@ fn details_panel(c: &ThemeColors, a: &SecurityAlert, now: Timestamp, full: bool,
         ));
     }
     if let Some(pid) = a.pid {
-        actions = actions.child(widgets::small_button_icon(c, "alert-open", Icon::Activity, "Процесс", Tone::Neutral).on_click(
+        actions = actions.child(widgets::small_button_icon(c, "alert-open", Icon::Activity, t("Процесс", "Process"), Tone::Neutral).on_click(
             cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.open_process(pid, cx))),
         ));
     }
     if decision {
-        actions = actions.child(widgets::small_button_icon(c, "alert-keep", Icon::CheckCircle, "Оставить замороженным", Tone::Neutral).on_click(
+        actions = actions.child(widgets::small_button_icon(c, "alert-keep", Icon::CheckCircle, t("Оставить замороженным", "Keep frozen"), Tone::Neutral).on_click(
             cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.acknowledge(id, cx))),
         ));
     }
 
     let label_w = 112.;
     let mut fields = div().flex().flex_col().gap_1();
-    fields = fields.child(widgets::field_w(c, "Тип", format::alert_kind(a.kind), label_w));
-    fields = fields.child(widgets::field_w(c, "Впервые", stamp(a.first_seen, now), label_w));
+    fields = fields.child(widgets::field_w(c, t("Тип", "Type"), format::alert_kind(a.kind), label_w));
+    fields = fields.child(widgets::field_w(c, t("Впервые", "First seen"), stamp(a.first_seen, now), label_w));
     if a.count > 1 {
         fields = fields
-            .child(widgets::field_w(c, "Последний раз", stamp(a.last_seen, now), label_w))
-            .child(widgets::field_w(c, "Повторов", a.count.to_string(), label_w));
+            .child(widgets::field_w(c, t("Последний раз", "Last seen"), stamp(a.last_seen, now), label_w))
+            .child(widgets::field_w(c, t("Повторов", "Repeats"), a.count.to_string(), label_w));
     }
     if let Some(score) = a.risk_score {
-        fields = fields.child(widgets::field_w(c, "Балл риска", score.to_string(), label_w));
+        fields = fields.child(widgets::field_w(c, t("Балл риска", "Risk score"), score.to_string(), label_w));
     }
     if let Some(pid) = a.pid {
         fields = fields.child(widgets::field_w(c, "PID", pid.to_string(), label_w));
     }
     if let Some(r) = a.remote {
-        fields = fields.child(widgets::field_w(c, "Адрес", r.to_string(), label_w));
+        fields = fields.child(widgets::field_w(c, t("Адрес", "Address"), r.to_string(), label_w));
     }
 
     let details = div().flex().flex_col().gap_1().children(a.details.lines().filter(|l| !l.trim().is_empty()).map(|line| {
@@ -392,7 +394,7 @@ fn details_panel(c: &ThemeColors, a: &SecurityAlert, now: Timestamp, full: bool,
                                 .flex()
                                 .gap_2()
                                 .child(widgets::badge(c, tone, format::severity(a.severity)))
-                                .when(decision, |d| d.child(widgets::badge(c, Tone::Danger, "Ждёт решения"))),
+                                .when(decision, |d| d.child(widgets::badge(c, Tone::Danger, t("Ждёт решения", "Awaiting decision")))),
                         ),
                 )
                 .child(close),
@@ -403,11 +405,11 @@ fn details_panel(c: &ThemeColors, a: &SecurityAlert, now: Timestamp, full: bool,
         .child(fields)
         // Полный путь задания, сокращённого в заголовке.
         .when(short != a.title, |d| {
-            d.child(widgets::field_block(c, "Задание", a.title.split_once(": ").map_or(a.title.as_str(), |(_, t)| t).to_owned()))
+            d.child(widgets::field_block(c, t("Задание", "Task"), a.title.split_once(": ").map_or(a.title.as_str(), |(_, t)| t).to_owned()))
         })
-        .children(a.process_path.as_ref().map(|p| widgets::field_block(c, "Файл", p.to_string_lossy().into_owned())))
+        .children(a.process_path.as_ref().map(|p| widgets::field_block(c, t("Файл", "File"), p.to_string_lossy().into_owned())))
         .children(a.sha256.map(|h| widgets::field_block(c, "SHA-256", h.to_string())))
-        .when(!a.rule_ids.is_empty(), |d| d.child(widgets::field_block(c, "Сработавшие правила", a.rule_ids.join(", "))))
+        .when(!a.rule_ids.is_empty(), |d| d.child(widgets::field_block(c, t("Сработавшие правила", "Triggered rules"), a.rule_ids.join(", "))))
         .into_any_element()
 }
 

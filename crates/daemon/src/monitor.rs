@@ -25,6 +25,7 @@ use crate::analysis::FileAnalyzer;
 use crate::intel::IntelStore;
 use crate::storage::{self, Storage};
 
+use heimdall_core::i18n::t;
 /// Сколько новых файлов анализировать за тик (хеш + подпись).
 const ANALYSIS_BUDGET_PER_TICK: usize = 16;
 /// Процессы-мониторы: майнеры часто «затихают», когда их запускают.
@@ -333,10 +334,10 @@ impl Monitor {
             AlertKind::SuspiciousProcess
         };
         let what = match kind {
-            AlertKind::KnownMalwareHash => "Известное вредоносное ПО",
-            AlertKind::PotentialMiner => "Вероятный скрытый майнер",
-            AlertKind::MaliciousConnection => "Соединение с вредоносным адресом",
-            _ => "Подозрительный процесс",
+            AlertKind::KnownMalwareHash => t("Известное вредоносное ПО", "Known malware"),
+            AlertKind::PotentialMiner => t("Вероятный скрытый майнер", "Likely hidden miner"),
+            AlertKind::MaliciousConnection => t("Соединение с вредоносным адресом", "Connection to a malicious address"),
+            _ => t("Подозрительный процесс", "Suspicious process"),
         };
         let top = a.hits.first().map_or("score", |h| h.rule_id.as_str());
         let dedup = match &p.exe_path {

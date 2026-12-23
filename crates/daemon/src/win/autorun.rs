@@ -5,8 +5,8 @@
 //!
 //! Ограничения (осознанные):
 //! * HKU содержит только загруженные кусты — пользователи, которые сейчас в системе;
-//! * ярлыки `.lnk` в Startup не разворачиваются (нужен COM IShellLink) — хешируется
-//!   сам ярлык, его изменение всё равно попадёт в diff;
+//! * ярлык `.lnk`, цель которого не файл (приложение Магазина, «рекламируемый» ярлык
+//!   MSI), показывается как сам ярлык — его изменение всё равно попадёт в diff;
 //! * задачи читаются из XML в `System32\Tasks` (нужен SYSTEM/админ), без COM Task Scheduler.
 
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use heimdall_core::platform::AutorunSource;
-use heimdall_core::{AutorunAction, AutorunClass, AutorunEntry, AutorunLocation, AutorunSnapshot, SERVICE_DLL_MARK, SignatureStatus};
+use heimdall_core::{AutorunAction, AutorunClass, AutorunEntry, AutorunLocation, AutorunSnapshot, DEFAULT_VALUE_NAME, SERVICE_DLL_MARK, SHORTCUT_TARGET_MARK, SignatureStatus};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
@@ -24,6 +24,8 @@ use windows_sys::Win32::System::Registry::{
 
 use super::{code_error, from_wide, wide};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 // ───────────── Реестр ─────────────
 
 struct Key(HKEY);
@@ -309,7 +311,7 @@ fn registry_run(out: &mut Vec<AutorunEntry>, root: HKEY, root_name: &str, path: 
         if command.trim().is_empty() {
             continue;
         }
-        let name = if name.is_empty() { "(по умолчанию)".into() } else { name };
+        let name = if name.is_empty() { DEFAULT_VALUE_NAME.into() } else { name };
         out.push(entry(location.clone(), name, command, env));
     }
 }
@@ -352,6 +354,30 @@ pub(crate) fn user_profiles() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Команда и программа, которые на самом деле запускает ярлык.
+fn shortcut_command(lnk: &Path, env: &Env) -> Option<(String, Option<String>)> {
+    let link = super::shortcut::read(lnk)?;
+    let mut targets: Vec<String> = Vec::new();
+    for t in link.targets.iter().map(|t| env.expand(t)) {
+        // Переменная, которой нет у службы, — путь неизвестен, верим остальным.
+        if !t.contains('%') && !targets.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+            targets.push(t);
+        }
+    }
+    let target = targets.first().or(link.targets.first())?;
+    let mut command = format!("\"{target}\"");
+    if !link.arguments.is_empty() {
+        command.push(' ');
+        command.push_str(&link.arguments);
+    }
+    // Файл с чужого сервера служба не открывает: это обращение от имени компьютера.
+    let image = image_from_command(&command, env).filter(|i| !i.starts_with(r"\\"));
+    for other in targets.iter().skip(1) {
+        command.push_str(&format!("{SHORTCUT_TARGET_MARK}{other}]"));
+    }
+    Some((command, image))
+}
+
 fn startup_folder(out: &mut Vec<AutorunEntry>, dir: &Path, env: &Env) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let location = AutorunLocation::StartupFolder { path: dir.to_string_lossy().into_owned() };
@@ -361,11 +387,13 @@ fn startup_folder(out: &mut Vec<AutorunEntry>, dir: &Path, env: &Env) {
             continue;
         }
         let path = e.path().to_string_lossy().into_owned();
+        let shortcut = name.to_ascii_lowercase().ends_with(".lnk").then(|| shortcut_command(&e.path(), env)).flatten();
+        let (command, image_path) = shortcut.unwrap_or_else(|| (path.clone(), Some(path)));
         out.push(AutorunEntry {
             location: location.clone(),
             name,
-            command: path.clone(),
-            image_path: Some(env.expand(&path)),
+            command,
+            image_path,
             sha256: None,
             signature: SignatureStatus::Unknown,
             disabled: false,
@@ -535,7 +563,7 @@ fn split_root(key: &str) -> Option<(HKEY, &str)> {
 
 /// Безымянное значение реестра показывается как «(по умолчанию)».
 fn value_name(name: &str) -> &str {
-    if name == "(по умолчанию)" { "" } else { name }
+    if name == DEFAULT_VALUE_NAME { "" } else { name }
 }
 
 /// Папка автозагрузки внутри профиля → SID владельца.
@@ -621,14 +649,14 @@ pub fn apply(e: &AutorunEntry, action: AutorunAction) -> io::Result<()> {
         (_, AutorunAction::Delete) => {
             match &e.location {
                 AutorunLocation::Registry { key } => {
-                    let (root, rest) = split_root(key).ok_or_else(|| io::Error::other("неизвестный раздел реестра"))?;
+                    let (root, rest) = split_root(key).ok_or_else(|| io::Error::other(t("неизвестный раздел реестра", "unknown registry hive")))?;
                     Key::open_write(root, rest, false)?.delete_value(value_name(&e.name))?;
                 }
                 AutorunLocation::StartupFolder { path } => match std::fs::remove_file(Path::new(path).join(&e.name)) {
                     Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
                     _ => {}
                 },
-                _ => return Err(io::Error::new(io::ErrorKind::Unsupported, "эту запись нельзя удалить")),
+                _ => return Err(io::Error::new(io::ErrorKind::Unsupported, t("эту запись нельзя удалить", "this entry cannot be deleted"))),
             }
             // Отметка «выключено» больше не нужна.
             if let Some((root, path)) = approved_key(e, &profiles) {
@@ -638,7 +666,7 @@ pub fn apply(e: &AutorunEntry, action: AutorunAction) -> io::Result<()> {
         }
         (_, a) => {
             let (root, path) =
-                approved_key(e, &profiles).ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "эту запись нельзя выключить"))?;
+                approved_key(e, &profiles).ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, t("эту запись нельзя выключить", "this entry cannot be disabled")))?;
             Key::open_write(root, &path, true)?.set_binary(value_name(&e.name), &approved_data(a == AutorunAction::Disable))
         }
     }
@@ -658,7 +686,7 @@ fn schtasks(name: &str, action: AutorunAction) -> io::Result<()> {
     if out.status.success() {
         Ok(())
     } else {
-        Err(io::Error::other(format!("Планировщик заданий отказал (код {})", out.status.code().unwrap_or(-1))))
+        Err(io::Error::other(tr!("Планировщик заданий отказал (код {})", "Task Scheduler refused (code {})", out.status.code().unwrap_or(-1))))
     }
 }
 
@@ -745,6 +773,31 @@ mod tests {
         let user = Env::for_profile(r"C:\Users\alice");
         assert_eq!(image_from_command(r"%APPDATA%\m.exe", &user).unwrap(), r"C:\Users\alice\AppData\Roaming\m.exe");
         assert_eq!(user.expand("100%% %NOPE_NOT_SET% x"), "100%% %NOPE_NOT_SET% x");
+    }
+
+    #[test]
+    fn shortcuts_show_the_real_program() {
+        let dir = std::env::temp_dir().join(format!("heimdall-lnk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, data: &[u8]| std::fs::write(dir.join(name), data).unwrap();
+        let build = crate::win::shortcut::tests::build;
+        put("ps.lnk", &build(r"C:\Windows\System32\cmd.exe", None, "/c start x"));
+        put("dll.lnk", &build(r"C:\Windows\System32\rundll32.exe", None, r#""C:\Users\u\x.dll",Start"#));
+        put("spoof.lnk", &build(r"C:\Users\u\evil.exe", Some(r"%APPDATA%\ok.exe"), ""));
+        put("broken.lnk", b"L\0\0\0");
+        let mut out = Vec::new();
+        startup_folder(&mut out, &dir, &Env::for_profile(r"C:\Users\u"));
+        let get = |n: &str| out.iter().find(|e| e.name == n).map(|e| (e.command.as_str(), e.image_path.as_deref().unwrap())).unwrap();
+        assert_eq!(get("ps.lnk"), (r#""C:\Windows\System32\cmd.exe" /c start x"#, r"C:\Windows\System32\cmd.exe"));
+        assert_eq!(get("dll.lnk").1, r"C:\Users\u\x.dll");
+        assert_eq!(
+            get("spoof.lnk"),
+            (r#""C:\Users\u\AppData\Roaming\ok.exe" [LNK: C:\Users\u\evil.exe]"#, r"C:\Users\u\AppData\Roaming\ok.exe")
+        );
+        // Нечитаемый ярлык остаётся в списке как файл.
+        let broken = dir.join("broken.lnk").to_string_lossy().into_owned();
+        assert_eq!(get("broken.lnk"), (broken.as_str(), broken.as_str()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

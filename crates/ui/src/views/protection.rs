@@ -16,6 +16,8 @@ use crate::icons::Icon;
 use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 pub fn render(_view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
     let now = now();
     let mut page = div()
@@ -67,8 +69,9 @@ fn capitalize(s: &str) -> String {
 
 fn scan_kind(job: &ScanJobStatus) -> String {
     match &job.target {
-        ScanTarget::Quick => "быстрая проверка".into(),
-        ScanTarget::Path(p) => format!("проверка {}", p.display()),
+        ScanTarget::Quick => t("быстрая проверка", "quick scan").into(),
+        ScanTarget::Full => t("полная проверка", "full scan").into(),
+        ScanTarget::Path(p) => tr!("проверка {}", "scan {}", p.display()),
     }
 }
 
@@ -77,25 +80,29 @@ pub fn last_scan_lines(job: &ScanJobStatus) -> Vec<String> {
     let mut v = Vec::new();
     if job.state.is_active() {
         let progress = match job.total {
-            Some(t) if t > 0 => format!("Проверено {} из {} файлов", format::count(job.scanned), format::count(t)),
-            _ if job.state == ScanJobState::Collecting => "Собирается список файлов…".into(),
-            _ => format!("Проверено файлов: {}", format::count(job.scanned)),
+            Some(t) if t > 0 => tr!("Проверено {} из {} файлов", "Scanned {} of {} files", format::count(job.scanned), format::count(t)),
+            _ if job.state == ScanJobState::Collecting => t("Собирается список файлов…", "Collecting files…").into(),
+            _ => tr!("Проверено файлов: {}", "Files scanned: {}", format::count(job.scanned)),
         };
-        v.push(format!("{} · начата {}", capitalize(&scan_kind(job)), format::datetime(job.started_at)));
+        v.push(tr!("{} · начата {}", "{} · started {}", capitalize(&scan_kind(job)), format::datetime(job.started_at)));
         v.push(progress);
         return v;
     }
     // Две строки: когда и сколько длилась; что нашла и сколько проверила.
     let at = job.finished_at.unwrap_or(job.started_at);
-    let took = job.finished_at.and_then(|f| f.duration_since(job.started_at)).map(|d| format!(" · длилась {}", format::duration_full(d)));
-    v.push(format!("Последняя проверка: {} ({}){}", format::datetime(at), scan_kind(job), took.unwrap_or_default()));
+    let took = job.finished_at.and_then(|f| f.duration_since(job.started_at)).map(|d| tr!(" · длилась {}", " · took {}", format::duration_full(d)));
+    v.push(tr!("Последняя проверка: {} ({}){}", "Last scan: {} ({}){}", format::datetime(at), scan_kind(job), took.unwrap_or_default()));
     match &job.state {
-        ScanJobState::Cancelled => v.push("Проверка остановлена до завершения".into()),
-        ScanJobState::Failed { message } => v.push(format!("Ошибка: {message}")),
+        ScanJobState::Cancelled => v.push(t("Проверка остановлена до завершения", "The scan was stopped before it finished").into()),
+        ScanJobState::Failed { message } => v.push(tr!("Ошибка: {message}", "Error: {message}")),
         _ => {}
     }
-    let skipped = if job.skipped > 0 { format!(" · пропущено: {}", format::count(job.skipped)) } else { String::new() };
-    v.push(format!("Найдено угроз: {} · проверено файлов: {}{skipped}", job.findings_total, format::count(job.scanned)));
+    let skipped = if job.skipped > 0 { tr!(" · пропущено: {}", " · skipped: {}", format::count(job.skipped)) } else { String::new() };
+    let inside = if job.inside > 0 { tr!(" · внутри архивов: {}", " · inside archives: {}", format::count(job.inside)) } else { String::new() };
+    v.push(tr!("Найдено угроз: {} · проверено файлов: {}{inside}{skipped}", "Threats found: {} · files scanned: {}{inside}{skipped}", job.findings_total, format::count(job.scanned)));
+    if job.unchecked_total > 0 {
+        v.push(tr!("Архивов, проверенных не полностью: {}", "Archives not fully checked: {}", format::count(job.unchecked_total)));
+    }
     v
 }
 
@@ -107,22 +114,22 @@ fn status_card(c: &ThemeColors, state: &AppState, now: Timestamp, cx: &Context<M
     let running = state.scan_running();
     let found = job.is_some_and(|j| !j.state.is_active() && j.findings_total > 0);
     let (tone, lead) = if open > 0 {
-        (Tone::Danger, format!("Угрозы, ждущие решения: {open}"))
+        (Tone::Danger, tr!("Угрозы, ждущие решения: {open}", "Threats awaiting a decision: {open}"))
     } else if running {
-        (Tone::Info, "Идёт проверка".to_string())
+        (Tone::Info, t("Идёт проверка", "Scanning").to_string())
     } else if found {
-        (Tone::Warn, "Последняя проверка нашла угрозы".to_string())
+        (Tone::Warn, t("Последняя проверка нашла угрозы", "The last scan found threats").to_string())
     } else {
-        (Tone::Safe, "Угроз нет.".to_string())
+        (Tone::Safe, t("Угроз нет.", "No threats.").to_string())
     };
     let lines = match job {
         Some(j) => last_scan_lines(j),
-        None => vec!["Проверка ещё не запускалась".into()],
+        None => vec![t("Проверка ещё не запускалась", "No scan has run yet").into()],
     };
     let quarantined = state.status.as_ref().map(|s| s.quarantine_items).unwrap_or(0);
     // Ход проверки — полосой с процентом под строкой «Проверено N из M файлов».
     let progress = job.filter(|j| j.state.is_active()).map(|j| {
-        let fraction = widgets::scan_fraction(j.scanned, j.total);
+        let fraction = widgets::scan_fraction(j);
         div()
             .flex()
             .items_center()
@@ -145,7 +152,7 @@ fn status_card(c: &ThemeColors, state: &AppState, now: Timestamp, cx: &Context<M
         .flex_wrap()
         .gap_2()
         .child(
-            widgets::small_button_solid(c, "prot-quick", Icon::Zap, if running { "Ход проверки" } else { "Быстрая проверка" }, Tone::Accent).on_click(
+            widgets::small_button_solid(c, "prot-quick", Icon::Zap, if running { t("Ход проверки", "Scan progress") } else { t("Быстрая проверка", "Quick scan") }, Tone::Accent).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.state.update(cx, |s, cx| {
                         if !s.scan_running() {
@@ -157,23 +164,23 @@ fn status_card(c: &ThemeColors, state: &AppState, now: Timestamp, cx: &Context<M
             ),
         )
         .when(running, |d| {
-            d.child(widgets::small_button_icon(c, "prot-cancel", Icon::Stop, "Остановить", Tone::Danger).on_click(cx.listener(
+            d.child(widgets::small_button_icon(c, "prot-cancel", Icon::Stop, t("Остановить", "Stop"), Tone::Danger).on_click(cx.listener(
                 |this, _, _, cx| this.state.update(cx, |s, cx| s.cancel_scan(cx)),
             )))
         })
         .when(open > 0, |d| {
-            d.child(widgets::small_button_icon(c, "prot-events", Icon::Bell, "Открыть события", Tone::Neutral).on_click(cx.listener(
+            d.child(widgets::small_button_icon(c, "prot-events", Icon::Bell, t("Открыть события", "Open events"), Tone::Neutral).on_click(cx.listener(
                 |this, _, _, cx| this.state.update(cx, |s, cx| s.navigate(Screen::Events, cx)),
             )))
         })
         .when(found && open == 0, |d| {
-            d.child(widgets::small_button_icon(c, "prot-findings", Icon::List, "Посмотреть находки", Tone::Neutral).on_click(cx.listener(
+            d.child(widgets::small_button_icon(c, "prot-findings", Icon::List, t("Посмотреть находки", "View findings"), Tone::Neutral).on_click(cx.listener(
                 |this, _, _, cx| this.state.update(cx, |s, cx| s.navigate(Screen::Scanner, cx)),
             )))
         });
 
-    let quarantine = if quarantined > 0 { format!("Карантин ({quarantined})") } else { "Карантин".to_string() };
-    section(c, Icon::Scan, tone, "Состояние защиты от угроз")
+    let quarantine = if quarantined > 0 { tr!("Карантин ({quarantined})", "Quarantine ({quarantined})") } else { t("Карантин", "Quarantine").to_string() };
+    section(c, Icon::Scan, tone, t("Состояние защиты от угроз", "Threat protection status"))
         // Обёртка-строка: блок фактов шириной по самой длинной строке, и полоса
         // с процентом заканчивается ровно под её концом.
         .child(div().flex().child(facts(c, lead, lines).children(progress.map(|p| p.w_full().mt_1()))))
@@ -181,10 +188,10 @@ fn status_card(c: &ThemeColors, state: &AppState, now: Timestamp, cx: &Context<M
         .child(links(
             c,
             vec![
-                ("scan", "Параметры проверки".into(), Screen::Scanner),
-                ("history", "История проверок".into(), Screen::ScanHistory),
+                ("scan", t("Параметры проверки", "Scan options").into(), Screen::Scanner),
+                ("history", t("История проверок", "Scan history").into(), Screen::ScanHistory),
                 ("quarantine", quarantine, Screen::Quarantine),
-                ("events", "Журнал защиты".into(), Screen::Events),
+                ("events", t("Журнал защиты", "Protection log").into(), Screen::Events),
             ],
             cx,
         ))
@@ -193,10 +200,10 @@ fn status_card(c: &ThemeColors, state: &AppState, now: Timestamp, cx: &Context<M
 /// Итог одной проверки для журнала: тон и короткая надпись.
 fn outcome(job: &ScanJobStatus) -> (Tone, String) {
     match &job.state {
-        ScanJobState::Failed { .. } => (Tone::Danger, "Ошибка".into()),
-        _ if job.findings_total > 0 => (Tone::Danger, format!("Найдено угроз: {}", job.findings_total)),
-        ScanJobState::Cancelled => (Tone::Warn, "Остановлена".into()),
-        _ => (Tone::Safe, "Угроз нет".into()),
+        ScanJobState::Failed { .. } => (Tone::Danger, t("Ошибка", "Error").into()),
+        _ if job.findings_total > 0 => (Tone::Danger, tr!("Найдено угроз: {}", "Threats found: {}", job.findings_total)),
+        ScanJobState::Cancelled => (Tone::Warn, t("Остановлена", "Stopped").into()),
+        _ => (Tone::Safe, t("Угроз нет", "No threats").into()),
     }
 }
 
@@ -209,14 +216,14 @@ pub fn render_history(_view: &MainView, c: &ThemeColors, state: &AppState, cx: &
 fn history_card(c: &ThemeColors, state: &AppState, now: Timestamp, cx: &Context<MainView>) -> gpui::Div {
     let history = &state.scan_history;
     if history.is_empty() {
-        return widgets::card(c).child(widgets::empty_state(c, "Завершённых проверок пока нет"));
+        return widgets::card(c).child(widgets::empty_state(c, t("Завершённых проверок пока нет", "No finished scans yet")));
     }
     let header = div()
         .flex()
         .items_center()
         .gap_3()
-        .child(div().flex_1().child(widgets::heading(c, format!("Проверок: {}", history.len()))))
-        .child(widgets::small_button_icon(c, "scan-history-clear", Icon::Trash, "Очистить историю", Tone::Neutral).on_click(
+        .child(div().flex_1().child(widgets::heading(c, tr!("Проверок: {}", "Scans: {}", history.len()))))
+        .child(widgets::small_button_icon(c, "scan-history-clear", Icon::Trash, t("Очистить историю", "Clear history"), Tone::Neutral).on_click(
             cx.listener(|this, _, _, cx| this.request_clear(super::ClearTarget::ScanHistory, cx)),
         ));
     let card = widgets::card(c).p_4().gap_3().child(header);
@@ -246,7 +253,7 @@ fn history_card(c: &ThemeColors, state: &AppState, now: Timestamp, cx: &Context<
                         .child(widgets::dot(tone.color(c), 7.))
                         .child(div().text_color(if tone == Tone::Safe { c.text_muted } else { tone.color(c) }).child(result)),
                 )
-                .child(div().w(px(130.)).flex_shrink_0().text_color(c.text_muted).child(format!("файлов: {}", format::count(job.scanned))))
+                .child(div().w(px(130.)).flex_shrink_0().text_color(c.text_muted).child(tr!("файлов: {}", "files: {}", format::count(job.scanned))))
                 .child(div().w(px(90.)).flex_shrink_0().text_color(c.text_muted).child(took)),
         );
     }
@@ -258,22 +265,22 @@ fn settings_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, cx: &Cont
     let cfg = state.daemon_config.as_ref().map(|d| &d.realtime);
     let partly_off = cfg.is_some_and(|r| r.enabled && !(r.scan_process_starts && r.watch_user_folders));
     let (tone, lead) = if !rt.enabled {
-        (Tone::Danger, "Защита на лету выключена: программы и новые файлы не проверяются.".to_string())
+        (Tone::Danger, t("Защита на лету выключена: программы и новые файлы не проверяются.", "Real-time protection is off: programs and new files are not scanned.").to_string())
     } else if !st.protection_active || !rt.active() {
-        (Tone::Danger, rt.problems.first().cloned().unwrap_or_else(|| "Защита на лету включена, но не работает.".into()))
+        (Tone::Danger, rt.problems.first().cloned().unwrap_or_else(|| t("Защита на лету включена, но не работает.", "Real-time protection is on but not working.").into()))
     } else if matches!(st.self_protection.files, heimdall_core::ipc::FilesIntegrity::Modified(_)) {
-        (Tone::Danger, "Файлы Heimdall изменены — переустановите программу.".to_string())
+        (Tone::Danger, t("Файлы Heimdall изменены — переустановите программу.", "Heimdall files were changed: reinstall the program.").to_string())
     } else if partly_off {
-        (Tone::Warn, "Защита на лету работает не полностью.".to_string())
+        (Tone::Warn, t("Защита на лету работает не полностью.", "Real-time protection is only partly working.").to_string())
     } else if st.self_protection.supported && !st.self_protection.enabled {
-        (Tone::Warn, "Самозащита Heimdall выключена: службу можно остановить.".to_string())
+        (Tone::Warn, t("Самозащита Heimdall выключена: службу можно остановить.", "Heimdall self-protection is off: the service can be stopped.").to_string())
     } else {
-        (Tone::Safe, "Действий не требуется.".to_string())
+        (Tone::Safe, t("Действий не требуется.", "No action needed.").to_string())
     };
     let mut lines = Vec::new();
     if rt.active() {
-        let threats = if rt.threats > 0 { format!(" · угроз: {}", rt.threats) } else { String::new() };
-        lines.push(format!("С запуска службы проверено файлов: {}{threats}", format::count(rt.files_scanned)));
+        let threats = if rt.threats > 0 { tr!(" · угроз: {}", " · threats: {}", rt.threats) } else { String::new() };
+        lines.push(tr!("С запуска службы проверено файлов: {}{threats}", "Files scanned since the service started: {}{threats}", format::count(rt.files_scanned)));
     }
 
     let option = |label: &'static str, on: bool| {
@@ -284,52 +291,52 @@ fn settings_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, cx: &Cont
             .text_sm()
             .child(widgets::dot(if on { c.status_safe } else { c.text_muted }, 7.))
             .child(div().text_color(c.text_primary).child(label))
-            .child(div().text_color(c.text_muted).child(if on { "вкл" } else { "выкл" }))
+            .child(div().text_color(c.text_muted).child(if on { t("вкл", "on") } else { t("выкл", "off") }))
     };
     let options = cfg.filter(|r| r.enabled).map(|r| {
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(option("Проверка запускаемых программ", r.scan_process_starts))
-            .child(option("Наблюдение за папками пользователей", r.watch_user_folders && rt.watched_folders > 0))
-            .child(option("Заморозка процесса при уверенном обнаружении", r.freeze_on_detection))
+            .child(option(t("Проверка запускаемых программ", "Scan programs as they start"), r.scan_process_starts))
+            .child(option(t("Наблюдение за папками пользователей", "Watch user folders"), r.watch_user_folders && rt.watched_folders > 0))
+            .child(option(t("Заморозка процесса при уверенном обнаружении", "Freeze the process on a confident detection"), r.freeze_on_detection))
             .when(st.self_protection.supported, |d| {
-                d.child(option("Самозащита Heimdall", st.self_protection.enabled && st.self_protection.service_locked))
+                d.child(option(t("Самозащита Heimdall", "Heimdall self-protection"), st.self_protection.enabled && st.self_protection.service_locked))
             })
     });
 
-    section(c, Icon::Shield, tone, "Параметры защиты от угроз")
+    section(c, Icon::Shield, tone, t("Параметры защиты от угроз", "Threat protection settings"))
         .child(facts(c, lead, lines))
         .children(options)
         .when(!rt.enabled && state.daemon_config.is_some(), |d| {
-            d.child(div().flex().child(widgets::small_button_solid(c, "prot-rt-on", Icon::ShieldCheck, "Включить защиту", Tone::Accent).on_click(
+            d.child(div().flex().child(widgets::small_button_solid(c, "prot-rt-on", Icon::ShieldCheck, t("Включить защиту", "Turn on protection"), Tone::Accent).on_click(
                 cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |s, cx| s.update_daemon_config("Защита на лету включена", cx, |d| d.realtime.enabled = true))
+                    this.state.update(cx, |s, cx| s.update_daemon_config(t("Защита на лету включена", "Real-time protection is on"), cx, |d| d.realtime.enabled = true))
                 }),
             )))
         })
-        .child(links(c, vec![("settings", "Управление настройками".into(), Screen::Settings)], cx))
+        .child(links(c, vec![("settings", t("Управление настройками", "Manage settings").into(), Screen::Settings)], cx))
 }
 
 fn updates_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, now: Timestamp, cx: &Context<MainView>) -> impl IntoElement {
     let errors = st.feeds.iter().filter(|f| f.last_error.is_some()).count();
     let latest = st.feeds.iter().filter_map(|f| f.last_success).max();
     let (tone, lead) = if st.feeds.is_empty() || latest.is_none() {
-        (Tone::Warn, "Базы угроз ещё не загружались.".to_string())
+        (Tone::Warn, t("Базы угроз ещё не загружались.", "Threat databases have not been loaded yet.").to_string())
     } else if errors > 0 {
-        (Tone::Warn, format!("Не обновились источники: {} из {}.", errors, st.feeds.len()))
+        (Tone::Warn, tr!("Не обновились источники: {} из {}.", "Sources not updated: {} of {}.", errors, st.feeds.len()))
     } else {
-        (Tone::Safe, "Базы угроз актуальны.".to_string())
+        (Tone::Safe, t("Базы угроз актуальны.", "Threat databases are up to date.").to_string())
     };
-    let lines = latest.map(|t| vec![format!("Последнее обновление: {}", format::datetime(t))]).unwrap_or_default();
+    let lines = latest.map(|t| vec![tr!("Последнее обновление: {}", "Last update: {}", format::datetime(t))]).unwrap_or_default();
 
     let mut sources = div().flex().flex_col();
     for (i, f) in st.feeds.iter().enumerate() {
         let (dot_tone, status) = match (&f.last_error, f.last_success) {
             (Some(e), _) => (Tone::Danger, e.clone()),
-            (None, Some(t)) => (Tone::Safe, format!("обновлён {}", format::ago(t, now))),
-            (None, None) => (Tone::Neutral, "ещё не загружался".into()),
+            (None, Some(t)) => (Tone::Safe, tr!("обновлён {}", "updated {}", format::ago(t, now))),
+            (None, None) => (Tone::Neutral, t("ещё не загружался", "not loaded yet").into()),
         };
         if i > 0 {
             sources = sources.child(widgets::divider(c));
@@ -338,7 +345,7 @@ fn updates_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, now: Times
         let yara = source.is_some_and(|s| s.kind == heimdall_core::config::FeedKind::YaraRules);
         let name = source.map_or_else(|| f.source_id.clone(), |s| s.name.clone());
         let n = f.item_count as usize;
-        let items = if yara { plural(n, "правило", "правила", "правил") } else { plural(n, "запись", "записи", "записей") }
+        let items = if yara { plural(n, t("правило", "rule"), t("правила", "rules"), t("правил", "rules")) } else { plural(n, t("запись", "record"), t("записи", "records"), t("записей", "records")) }
             .replacen(&n.to_string(), &format::count(f.item_count), 1);
         sources = sources.child(
             div()
@@ -361,18 +368,18 @@ fn updates_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, now: Times
         );
     }
 
-    section(c, Icon::Refresh, tone, "Обновления баз угроз")
+    section(c, Icon::Refresh, tone, t("Обновления баз угроз", "Threat database updates"))
         .child(facts(c, lead, lines))
         .when(!st.feeds.is_empty(), |d| d.child(sources))
         .child(div().flex().child(
-            widgets::small_button_icon(c, "prot-feeds", Icon::Refresh, "Проверить обновления", Tone::Neutral)
+            widgets::small_button_icon(c, "prot-feeds", Icon::Refresh, t("Проверить обновления", "Check for updates"), Tone::Neutral)
                 .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.update_feeds(cx)))),
         ))
         .child(links(
             c,
             vec![
-                ("feeds", "Источники баз и импорт из файла".into(), Screen::Feeds),
-                ("keys", "Ключи доступа к источникам".into(), Screen::Settings),
+                ("feeds", t("Источники баз и импорт из файла", "Database sources and import from file").into(), Screen::Feeds),
+                ("keys", t("Ключи доступа к источникам", "Source access keys").into(), Screen::Settings),
             ],
             cx,
         ))
@@ -384,20 +391,20 @@ fn vt_card(c: &ThemeColors, st: &DaemonStatus, cx: &Context<MainView>) -> impl I
     let (tone, lead, lines) = if !vt.enabled {
         (
             Tone::Neutral,
-            "Выключена.".to_string(),
-            vec!["По умолчанию никакие данные не отправляются. Включается вашим ключом API в настройках.".to_string()],
+            t("Выключена.", "Off.").to_string(),
+            vec![t("По умолчанию никакие данные не отправляются. Включается вашим ключом API в настройках.", "By default no data is sent. It is turned on with your API key in Settings.").to_string()],
         )
     } else if !vt.key_set {
-        (Tone::Warn, "Включена, но ключ API не задан.".to_string(), vec![])
+        (Tone::Warn, t("Включена, но ключ API не задан.", "On, but no API key is set.").to_string(), vec![])
     } else {
-        let queued = if vt.queued > 0 { format!(" · в очереди: {}", vt.queued) } else { String::new() };
+        let queued = if vt.queued > 0 { tr!(" · в очереди: {}", " · queued: {}", vt.queued) } else { String::new() };
         (
             Tone::Safe,
-            "Включена: проверка хеша — только вашей кнопкой.".to_string(),
-            vec![format!("Запросов сегодня: {} из {}{queued}", vt.requests_today, vt.daily_limit)],
+            t("Включена: проверка хеша — только вашей кнопкой.", "On: a hash is checked only when you press the button.").to_string(),
+            vec![tr!("Запросов сегодня: {} из {}{queued}", "Requests today: {} of {}{queued}", vt.requests_today, vt.daily_limit)],
         )
     };
-    section(c, Icon::Cloud, tone, "Облачная проверка VirusTotal")
+    section(c, Icon::Cloud, tone, t("Облачная проверка VirusTotal", "VirusTotal cloud check"))
         .child(facts(c, lead, lines))
-        .child(links(c, vec![("vt", "Настроить VirusTotal".into(), Screen::Settings)], cx))
+        .child(links(c, vec![("vt", t("Настроить VirusTotal", "Set up VirusTotal").into(), Screen::Settings)], cx))
 }

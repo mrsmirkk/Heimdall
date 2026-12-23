@@ -41,14 +41,23 @@ fn body(msg: DaemonMessage) -> anyhow::Result<ResponseBody> {
 
 fn print_job(j: &ScanJobStatus) {
     println!(
-        "{:?}: проверено {} из {:?}, пропущено {}, находок {}",
-        j.state, j.scanned, j.total, j.skipped, j.findings_total
+        "{:?}: проверено {} из {:?} (не изменились {}, подписаны Microsoft {}), внутри архивов {}, пропущено {}, находок {}",
+        j.state, j.scanned, j.total, j.unchanged, j.genuine, j.inside, j.skipped, j.findings_total
     );
+    for (path, why) in &j.unchecked_archives {
+        println!("  не полностью: {} — {why}", path.display());
+    }
+    for (path, why) in &j.notes {
+        println!("  необычное: {} — {why}", path.display());
+    }
     for f in &j.findings {
         let (d, m) = f.report.detection_ratio();
         println!("  {d}/{m}  {}", f.path.display());
         for r in f.report.results.iter().filter(|r| r.detected()) {
             println!("        {:?}: {:?}", r.module, r.verdict);
+        }
+        if let Some(a) = &f.report.archive {
+            println!("        {}", a.summary());
         }
     }
 }
@@ -73,7 +82,7 @@ fn wait_job(pipe: &mut std::fs::File) -> anyhow::Result<()> {
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(ipc::PIPE_NAME)?;
-    body(call(&mut pipe, 1, ClientRequest::Hello { protocol_version: PROTOCOL_VERSION, client_version: "ipc_scan".into() })?)?;
+    body(call(&mut pipe, 1, ClientRequest::Hello { protocol_version: PROTOCOL_VERSION, client_version: "ipc_scan".into(), language: None })?)?;
 
     match args.first().map(String::as_str) {
         Some("info") => {
@@ -93,11 +102,15 @@ fn main() -> anyhow::Result<()> {
                 for x in &r.results {
                     println!("  {:?}: {:?}  [{}]", x.module, x.verdict, x.db_version.clone().unwrap_or_default());
                 }
+                if let Some(a) = &r.archive {
+                    println!("  {}", a.summary());
+                }
             }
         }
-        Some("folder") | Some("quick") => {
+        Some("folder") | Some("quick") | Some("full") => {
             let target = match args[0].as_str() {
                 "quick" => ScanTarget::Quick,
+                "full" => ScanTarget::Full,
                 _ => ScanTarget::Path(args.get(1).ok_or_else(|| anyhow::anyhow!("нужен путь"))?.into()),
             };
             body(call(&mut pipe, 2, ClientRequest::StartScan { target })?)?;

@@ -18,6 +18,8 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use super::payload::Bundle;
 use super::{code, win, Options, DAEMON_EXE, RUN_KEY, RUN_VALUE, SERVICE_NAME, UI_EXE, UNINSTALL_KEY};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 /// Папка программы: владелец — администраторы, запись — только SYSTEM и администраторы,
 /// пользователи читают и запускают. Без наследования от `Program Files`.
 const INSTALL_DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
@@ -57,21 +59,21 @@ fn install(opts: &Options, log: &mut Log) -> i32 {
     let bundle = match win::open_own_image().and_then(Bundle::from_file) {
         Ok(b) => b,
         Err(e) => {
-            log.line(format!("нагрузка установщика: {e}"));
+            log.line(tr!("нагрузка установщика: {e}", "installer payload: {e}"));
             return code::PAYLOAD;
         }
     };
     let daemon = match bundle.file(DAEMON_EXE) {
         Ok(d) => d,
         Err(e) => {
-            log.line(format!("в установщике нет службы: {e}"));
+            log.line(tr!("в установщике нет службы: {e}", "the installer has no service: {e}"));
             return code::PAYLOAD;
         }
     };
     let dir = match super::install_dir() {
         Ok(d) => d,
         Err(e) => {
-            log.line(format!("папка Program Files: {e}"));
+            log.line(tr!("папка Program Files: {e}", "Program Files folder: {e}"));
             return code::FILES;
         }
     };
@@ -82,17 +84,17 @@ fn install(opts: &Options, log: &mut Log) -> i32 {
 
 fn install_into(dir: &Path, bundle: &Bundle, daemon: &[u8], opts: &Options, log: &mut Log) -> i32 {
     if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| win::secure_directory(dir, INSTALL_DIR_SDDL)) {
-        log.line(format!("папка {}: {e}", dir.display()));
+        log.line(tr!("папка {}: {e}", "folder {}: {e}", dir.display()));
         return code::FILES;
     }
     clean_stray_files(dir, log);
 
     if let Err(e) = super::protect::unlock_service(&mut log.0) {
-        log.line(format!("самозащита службы: {e}"));
+        log.line(tr!("самозащита службы: {e}", "service self-protection: {e}"));
         return code::SERVICE;
     }
     if let Err(e) = stop_service(log) {
-        log.line(format!("остановка службы: {e}"));
+        log.line(tr!("остановка службы: {e}", "stopping the service: {e}"));
         return code::SERVICE;
     }
     let except: Vec<u32> = [Some(win::current_pid()), opts.parent].into_iter().flatten().collect();
@@ -104,29 +106,29 @@ fn install_into(dir: &Path, bundle: &Bundle, daemon: &[u8], opts: &Options, log:
             return code::FILES;
         }
     }
-    log.line(format!("файлы записаны в {}", dir.display()));
+    log.line(tr!("файлы записаны в {}", "files written to {}", dir.display()));
     // Служба сверяет с этими хешами свои файлы (самозащита).
     if let Err(e) = super::protect::write_manifest(dir, &[(DAEMON_EXE, daemon), (UI_EXE, bundle.ui_exe())]) {
-        log.line(format!("сведения о файлах для самозащиты не записаны: {e}"));
+        log.line(tr!("сведения о файлах для самозащиты не записаны: {e}", "file information for self-protection was not written: {e}"));
     }
 
     let daemon_path = dir.join(DAEMON_EXE);
     if let Err(e) = register_service(&daemon_path) {
-        log.line(format!("регистрация службы: {e}"));
+        log.line(tr!("регистрация службы: {e}", "registering the service: {e}"));
         return code::SERVICE;
     }
-    log.line("служба зарегистрирована: автозапуск, LocalSystem, перезапуск при сбое");
+    log.line(t("служба зарегистрирована: автозапуск, LocalSystem, перезапуск при сбое", "service registered: autostart, LocalSystem, restart on failure"));
 
     let ui = dir.join(UI_EXE);
     register_programs_entry(dir, &ui, opts, log);
 
     match start_service() {
         Ok(()) => {
-            log.line("служба запущена");
+            log.line(t("служба запущена", "service started"));
             code::OK
         }
         Err(e) => {
-            log.line(format!("служба не запустилась: {e}"));
+            log.line(tr!("служба не запустилась: {e}", "the service did not start: {e}"));
             code::SERVICE_START
         }
     }
@@ -140,7 +142,7 @@ fn clean_stray_files(dir: &Path, log: &mut Log) {
         let name = e.file_name().to_string_lossy().to_lowercase();
         if name.ends_with(".dll") || name.contains(".old-") || name.ends_with(".new") {
             match std::fs::remove_file(e.path()) {
-                Ok(()) => log.line(format!("удалён лишний файл {name}")),
+                Ok(()) => log.line(tr!("удалён лишний файл {name}", "removed a stray file {name}")),
                 Err(_) => {
                     let _ = win::delete_on_reboot(&e.path());
                 }
@@ -163,7 +165,7 @@ fn place(path: &Path, data: &[u8], log: &mut Log) -> io::Result<()> {
     win::move_replace(&tmp, path)?;
     if std::fs::remove_file(&old).is_err() {
         let _ = win::delete_on_reboot(&old);
-        log.line(format!("{} был занят: старая копия удалится при перезагрузке", path.display()));
+        log.line(tr!("{} был занят: старая копия удалится при перезагрузке", "{} was in use: the old copy will be removed at restart", path.display()));
     }
     Ok(())
 }
@@ -184,7 +186,7 @@ fn stop_service(log: &mut Log) -> windows_service::Result<()> {
         Err(e) => return Err(e),
     };
     match service.stop() {
-        Ok(_) => log.line("служба остановлена"),
+        Ok(_) => log.line(t("служба остановлена", "service stopped")),
         Err(e) if is_os_error(&e, ERROR_SERVICE_NOT_ACTIVE) => return Ok(()),
         Err(e) => return Err(e),
     }
@@ -195,7 +197,7 @@ fn stop_service(log: &mut Log) -> windows_service::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    Err(windows_service::Error::Winapi(io::Error::new(io::ErrorKind::TimedOut, "служба не остановилась за 30 с")))
+    Err(windows_service::Error::Winapi(io::Error::new(io::ErrorKind::TimedOut, t("служба не остановилась за 30 с", "the service did not stop within 30 s"))))
 }
 
 fn register_service(exe: &Path) -> windows_service::Result<()> {
@@ -225,8 +227,8 @@ fn register_service(exe: &Path) -> windows_service::Result<()> {
         Err(e) => return Err(e),
     };
     service.set_description(
-        "Защита Heimdall: мониторинг процессов и сети, проверка файлов, карантин. \
-         Интерфейс работает без прав администратора и обращается к службе через именованный канал.",
+        t("Защита Heimdall: мониторинг процессов и сети, проверка файлов, карантин. \
+         Интерфейс работает без прав администратора и обращается к службе через именованный канал.", "Heimdall protection: process and network monitoring, file scanning, quarantine. The interface runs without administrator rights and talks to the service over a named pipe."),
     )?;
     service.update_failure_actions(ServiceFailureActions {
         reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 60 * 60)),
@@ -261,7 +263,7 @@ fn start_service() -> windows_service::Result<()> {
             _ => std::thread::sleep(Duration::from_millis(250)),
         }
     }
-    Err(windows_service::Error::Winapi(io::Error::other("служба не перешла в состояние «работает»")))
+    Err(windows_service::Error::Winapi(io::Error::other(t("служба не перешла в состояние «работает»", "the service did not reach the running state"))))
 }
 
 /// Запись в «Программы и компоненты», автозапуск и ярлык. Ошибки здесь не
@@ -287,8 +289,8 @@ fn register_programs_entry(dir: &Path, ui: &Path, opts: &Options, log: &mut Log)
         win::set_dword(UNINSTALL_KEY, "EstimatedSize", size_kb.min(u64::from(u32::MAX)) as u32),
     ];
     match entry.into_iter().find_map(Result::err) {
-        None => log.line("запись в «Программы и компоненты» создана"),
-        Some(e) => log.line(format!("запись в «Программы и компоненты»: {e}")),
+        None => log.line(t("запись в «Программы и компоненты» создана", "Programs and Features entry created")),
+        Some(e) => log.line(tr!("запись в «Программы и компоненты»: {e}", "Programs and Features entry: {e}")),
     }
 
     let autostart = if opts.autostart {
@@ -297,21 +299,21 @@ fn register_programs_entry(dir: &Path, ui: &Path, opts: &Options, log: &mut Log)
         win::delete_value(RUN_KEY, RUN_VALUE)
     };
     match autostart {
-        Ok(()) => log.line(format!("автозапуск интерфейса: {}", if opts.autostart { "включён" } else { "выключен" })),
-        Err(e) => log.line(format!("автозапуск интерфейса: {e}")),
+        Ok(()) => log.line(tr!("автозапуск интерфейса: {}", "interface autostart: {}", if opts.autostart { t("включён", "on") } else { t("выключен", "off") })),
+        Err(e) => log.line(tr!("автозапуск интерфейса: {e}", "interface autostart: {e}")),
     }
 
     match shortcut_path() {
         Ok(lnk) if opts.shortcut => {
-            match win::create_shortcut(&lnk, ui, "Heimdall — антивирус и монитор безопасности", crate::app::APP_ID) {
-                Ok(()) => log.line(format!("ярлык: {}", lnk.display())),
-                Err(e) => log.line(format!("ярлык: {e}")),
+            match win::create_shortcut(&lnk, ui, t("Heimdall — антивирус и монитор безопасности", "Heimdall: antivirus and security monitor"), crate::app::APP_ID) {
+                Ok(()) => log.line(tr!("ярлык: {}", "shortcut: {}", lnk.display())),
+                Err(e) => log.line(tr!("ярлык: {e}", "shortcut: {e}")),
             }
         }
         Ok(lnk) => {
             let _ = std::fs::remove_file(lnk);
         }
-        Err(e) => log.line(format!("меню «Пуск»: {e}")),
+        Err(e) => log.line(tr!("меню «Пуск»: {e}", "Start menu: {e}")),
     }
 }
 
@@ -324,19 +326,19 @@ fn shortcut_path() -> io::Result<PathBuf> {
 fn uninstall(opts: &Options, log: &mut Log) -> i32 {
     let mut result = code::OK;
     if let Err(e) = super::protect::unlock_service(&mut log.0) {
-        log.line(format!("самозащита службы: {e}"));
+        log.line(tr!("самозащита службы: {e}", "service self-protection: {e}"));
         return code::SERVICE;
     }
     if let Err(e) = stop_service(log).and_then(|_| delete_service()) {
-        log.line(format!("удаление службы: {e}"));
+        log.line(tr!("удаление службы: {e}", "removing the service: {e}"));
         return code::SERVICE;
     }
-    log.line("служба удалена");
+    log.line(t("служба удалена", "service removed"));
 
     let dir = match super::install_dir() {
         Ok(d) => d,
         Err(e) => {
-            log.line(format!("папка Program Files: {e}"));
+            log.line(tr!("папка Program Files: {e}", "Program Files folder: {e}"));
             return code::FILES;
         }
     };
@@ -345,7 +347,7 @@ fn uninstall(opts: &Options, log: &mut Log) -> i32 {
 
     for r in [win::delete_value(RUN_KEY, RUN_VALUE), win::delete_tree(UNINSTALL_KEY)] {
         if let Err(e) = r {
-            log.line(format!("реестр: {e}"));
+            log.line(tr!("реестр: {e}", "registry: {e}"));
         }
     }
     if let Ok(lnk) = shortcut_path() {
@@ -358,13 +360,13 @@ fn uninstall(opts: &Options, log: &mut Log) -> i32 {
 
     if let Ok(data) = win::program_data().map(|d| d.join("Heimdall")) {
         if opts.keep_data {
-            log.line(format!("данные сохранены: {}", data.display()));
+            log.line(tr!("данные сохранены: {}", "data kept: {}", data.display()));
             log.save(&data.join("logs").join("uninstall.log"));
         } else if data.exists() {
             match std::fs::remove_dir_all(&data) {
-                Ok(()) => log.line("карантин, базы и настройки службы удалены"),
+                Ok(()) => log.line(t("карантин, базы и настройки службы удалены", "quarantine, databases and service settings removed")),
                 Err(e) => {
-                    log.line(format!("данные службы удалены не полностью: {e}"));
+                    log.line(tr!("данные службы удалены не полностью: {e}", "service data was not fully removed: {e}"));
                     result = code::REBOOT;
                 }
             }
@@ -409,12 +411,12 @@ fn remove_program_dir(dir: &Path, log: &mut Log) -> bool {
     }
     match std::fs::remove_dir(dir) {
         Ok(()) => {
-            log.line(format!("папка {} удалена", dir.display()));
+            log.line(tr!("папка {} удалена", "folder {} removed", dir.display()));
             true
         }
         Err(e) => {
             let _ = win::delete_on_reboot(dir);
-            log.line(format!("папка {} удалится при перезагрузке: {e}", dir.display()));
+            log.line(tr!("папка {} удалится при перезагрузке: {e}", "folder {} will be removed at restart: {e}", dir.display()));
             false
         }
     }

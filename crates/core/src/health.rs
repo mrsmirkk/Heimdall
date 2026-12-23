@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::alert::Severity;
 use crate::time::Timestamp;
 
+use crate::i18n::t;
+use crate::tr;
 /// Итог проверки. Порядок вариантов — от лучшего к худшему; `Unknown` вне шкалы.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HealthStatus {
@@ -337,27 +339,27 @@ impl DiskHealth {
         if let Some(w) = s.critical_warning {
             use nvme_warning::*;
             if w & SPARE_BELOW_THRESHOLD != 0 {
-                flag(HealthStatus::Bad, "резервных блоков меньше допустимого".into());
+                flag(HealthStatus::Bad, t("резервных блоков меньше допустимого", "spare blocks below the safe level").into());
             }
             if w & RELIABILITY_DEGRADED != 0 {
-                flag(HealthStatus::Bad, "диск сообщает о снижении надёжности".into());
+                flag(HealthStatus::Bad, t("диск сообщает о снижении надёжности", "the drive reports degraded reliability").into());
             }
             if w & (READ_ONLY | PMR_READ_ONLY) != 0 {
-                flag(HealthStatus::Bad, "диск перешёл в режим только для чтения".into());
+                flag(HealthStatus::Bad, t("диск перешёл в режим только для чтения", "the drive switched to read-only mode").into());
             }
             if w & BACKUP_FAILED != 0 {
-                flag(HealthStatus::Bad, "отказ резервного питания кеша".into());
+                flag(HealthStatus::Bad, t("отказ резервного питания кеша", "cache backup power failure").into());
             }
             if w & TEMPERATURE != 0 {
-                flag(HealthStatus::Caution, "температура вне допустимых пределов".into());
+                flag(HealthStatus::Caution, t("температура вне допустимых пределов", "temperature out of the safe range").into());
             }
         }
         if s.threshold_exceeded {
-            flag(HealthStatus::Bad, "показатель SMART достиг порога производителя".into());
+            flag(HealthStatus::Bad, t("показатель SMART достиг порога производителя", "a SMART attribute reached the manufacturer threshold").into());
         }
         match s.life_remaining {
-            Some(0) => flag(HealthStatus::Bad, "ресурс записи исчерпан".into()),
-            Some(p) if p <= 10 => flag(HealthStatus::Caution, format!("осталось {p}% ресурса записи")),
+            Some(0) => flag(HealthStatus::Bad, t("ресурс записи исчерпан", "write endurance exhausted").into()),
+            Some(p) if p <= 10 => flag(HealthStatus::Caution, tr!("осталось {p}% ресурса записи", "{p}% of write endurance left")),
             _ => {}
         }
         let mut count = |v: Option<u64>, what: &str| {
@@ -365,10 +367,10 @@ impl DiskHealth {
                 flag(HealthStatus::Caution, format!("{what}: {n}"));
             }
         };
-        count(s.reallocated_sectors, "переназначенные сектора");
-        count(s.pending_sectors, "нестабильные сектора");
-        count(s.uncorrectable_sectors, "неисправимые сектора");
-        count(s.media_errors, "ошибки носителя");
+        count(s.reallocated_sectors, t("переназначенные сектора", "reallocated sectors"));
+        count(s.pending_sectors, t("нестабильные сектора", "pending sectors"));
+        count(s.uncorrectable_sectors, t("неисправимые сектора", "uncorrectable sectors"));
+        count(s.media_errors, t("ошибки носителя", "media errors"));
         DiskAssessment { status, health_percent: s.life_remaining, reasons }
     }
 
@@ -437,43 +439,43 @@ impl DeviceReport {
 /// Текст кода проблемы, как в Диспетчере устройств (кратко).
 pub fn problem_text(code: u32) -> &'static str {
     match code {
-        1 => "устройство настроено неправильно",
-        3 => "драйвер повреждён или не хватает памяти",
-        10 => "устройство не может запуститься",
-        12 => "не хватает свободных ресурсов",
-        14 => "нужна перезагрузка",
-        16 => "Windows не может определить все ресурсы устройства",
-        18 => "нужно переустановить драйвер",
-        19 => "повреждены сведения о конфигурации в реестре",
-        21 => "устройство удаляется",
-        22 => "устройство отключено",
-        24 => "устройство отсутствует или работает неправильно",
-        28 => "драйвер не установлен",
-        29 => "устройство отключено в прошивке",
-        31 => "устройство работает неправильно: драйвер не загрузился",
-        32 => "служба драйвера отключена",
-        33 => "не удалось определить нужные ресурсы",
-        34 => "нужна ручная настройка ресурсов",
-        35 => "в прошивке нет сведений о ресурсах",
-        37 => "драйвер вернул ошибку при загрузке",
-        38 => "предыдущий экземпляр драйвера ещё в памяти",
-        39 => "драйвер повреждён или отсутствует",
-        40 => "в реестре нет сведений о службе драйвера",
-        41 => "драйвер загружен, но устройство не найдено",
-        42 => "в системе уже есть такое же устройство",
-        43 => "устройство остановлено: оно сообщило о неполадке",
-        44 => "устройство остановлено программой или службой",
-        46 => "устройство недоступно: система завершает работу",
-        47 => "устройство подготовлено к безопасному извлечению",
-        48 => "драйвер заблокирован: известны проблемы совместимости",
-        49 => "реестр системы превысил допустимый размер",
-        50 => "не удалось применить все свойства устройства",
-        51 => "устройство ждёт запуска другого устройства",
-        52 => "драйвер заблокирован: цифровая подпись не проверена",
-        53 => "устройство зарезервировано отладчиком ядра",
-        54 => "устройство сбоит и сбрасывается",
-        56 => "Windows всё ещё настраивает устройство",
-        _ => "неизвестная неполадка",
+        1 => t("устройство настроено неправильно", "the device is not configured correctly"),
+        3 => t("драйвер повреждён или не хватает памяти", "the driver is corrupted or memory is low"),
+        10 => t("устройство не может запуститься", "the device cannot start"),
+        12 => t("не хватает свободных ресурсов", "not enough free resources"),
+        14 => t("нужна перезагрузка", "a restart is required"),
+        16 => t("Windows не может определить все ресурсы устройства", "Windows cannot identify all resources of the device"),
+        18 => t("нужно переустановить драйвер", "the driver needs to be reinstalled"),
+        19 => t("повреждены сведения о конфигурации в реестре", "registry configuration data is corrupted"),
+        21 => t("устройство удаляется", "the device is being removed"),
+        22 => t("устройство отключено", "the device is disabled"),
+        24 => t("устройство отсутствует или работает неправильно", "the device is missing or not working properly"),
+        28 => t("драйвер не установлен", "no driver installed"),
+        29 => t("устройство отключено в прошивке", "the device is disabled in firmware"),
+        31 => t("устройство работает неправильно: драйвер не загрузился", "the device is not working: the driver failed to load"),
+        32 => t("служба драйвера отключена", "the driver service is disabled"),
+        33 => t("не удалось определить нужные ресурсы", "required resources could not be determined"),
+        34 => t("нужна ручная настройка ресурсов", "resources need manual configuration"),
+        35 => t("в прошивке нет сведений о ресурсах", "firmware provides no resource information"),
+        37 => t("драйвер вернул ошибку при загрузке", "the driver returned an error while loading"),
+        38 => t("предыдущий экземпляр драйвера ещё в памяти", "a previous instance of the driver is still in memory"),
+        39 => t("драйвер повреждён или отсутствует", "the driver is corrupted or missing"),
+        40 => t("в реестре нет сведений о службе драйвера", "the registry has no information about the driver service"),
+        41 => t("драйвер загружен, но устройство не найдено", "the driver loaded but the device was not found"),
+        42 => t("в системе уже есть такое же устройство", "a duplicate device already exists"),
+        43 => t("устройство остановлено: оно сообщило о неполадке", "the device was stopped: it reported a problem"),
+        44 => t("устройство остановлено программой или службой", "the device was stopped by a program or service"),
+        46 => t("устройство недоступно: система завершает работу", "the device is unavailable: the system is shutting down"),
+        47 => t("устройство подготовлено к безопасному извлечению", "the device is prepared for safe removal"),
+        48 => t("драйвер заблокирован: известны проблемы совместимости", "the driver is blocked: known compatibility issues"),
+        49 => t("реестр системы превысил допустимый размер", "the system registry exceeded its size limit"),
+        50 => t("не удалось применить все свойства устройства", "not all device properties could be applied"),
+        51 => t("устройство ждёт запуска другого устройства", "the device is waiting for another device to start"),
+        52 => t("драйвер заблокирован: цифровая подпись не проверена", "the driver is blocked: its digital signature could not be verified"),
+        53 => t("устройство зарезервировано отладчиком ядра", "the device is reserved by the kernel debugger"),
+        54 => t("устройство сбоит и сбрасывается", "the device has failed and is being reset"),
+        56 => t("Windows всё ещё настраивает устройство", "Windows is still setting up the device"),
+        _ => t("неизвестная неполадка", "unknown problem"),
     }
 }
 
@@ -555,14 +557,14 @@ pub fn health_changes(prev: Option<&DeviceHealth>, new: &DeviceHealth) -> Vec<He
         };
         if report {
             let (severity, title) = if now.status == HealthStatus::Bad {
-                (Severity::Critical, format!("Диск неисправен: {}", d.model))
+                (Severity::Critical, tr!("Диск неисправен: {}", "Drive failure: {}", d.model))
             } else {
-                (Severity::Warning, format!("Состояние диска ухудшилось: {}", d.model))
+                (Severity::Warning, tr!("Состояние диска ухудшилось: {}", "Drive health degraded: {}", d.model))
             };
             out.push(HealthChange {
                 severity,
                 title,
-                details: format!("{}. Сделайте резервную копию важных данных.", capitalize(&now.reasons.join("; "))),
+                details: tr!("{}. Сделайте резервную копию важных данных.", "{}. Back up your important data.", capitalize(&now.reasons.join("; "))),
                 key: format!("health:disk:{}:{:?}", d.key(), now.status),
             });
         }
@@ -576,8 +578,8 @@ pub fn health_changes(prev: Option<&DeviceHealth>, new: &DeviceHealth) -> Vec<He
             let severity = if f.code == CM_PROB_UNSIGNED_DRIVER { Severity::Warning } else { Severity::Info };
             out.push(HealthChange {
                 severity,
-                title: format!("Неполадка устройства: {}", f.name),
-                details: format!("Код {}: {}.", f.code, f.description()),
+                title: tr!("Неполадка устройства: {}", "Device problem: {}", f.name),
+                details: tr!("Код {}: {}.", "Code {}: {}.", f.code, f.description()),
                 key: format!("health:device:{}:{}", f.instance_id, f.code),
             });
         }
@@ -588,21 +590,21 @@ pub fn health_changes(prev: Option<&DeviceHealth>, new: &DeviceHealth) -> Vec<He
         let weakened = |now: bool, before: Option<bool>| now && before != Some(true);
         let mut why = Vec::new();
         if weakened(k.test_signing, was.map(|w| w.test_signing)) {
-            why.push("включён тестовый режим подписи драйверов");
+            why.push(t("включён тестовый режим подписи драйверов", "driver test signing mode is on"));
         }
         if weakened(k.debug_mode, was.map(|w| w.debug_mode)) {
-            why.push("включена отладка ядра");
+            why.push(t("включена отладка ядра", "kernel debugging is on"));
         }
         if weakened(!k.code_integrity, was.map(|w| !w.code_integrity)) {
-            why.push("проверка подписи драйверов выключена");
+            why.push(t("проверка подписи драйверов выключена", "driver signature enforcement is off"));
         }
         if !why.is_empty() {
             out.push(HealthChange {
                 severity: Severity::Warning,
-                title: "Ослаблена защита ядра".into(),
-                details: format!(
+                title: t("Ослаблена защита ядра", "Kernel protection weakened").into(),
+                details: tr!(
                     "{}. Так ядро может загрузить драйвер без настоящей подписи — этим пользуются руткиты. \
-                     Если вы не включали это сами, проверьте систему.",
+                     Если вы не включали это сами, проверьте систему.", "{}. This lets the kernel load a driver without a genuine signature, which rootkits exploit. If you did not turn this on yourself, check the system.",
                     capitalize(&why.join("; "))
                 ),
                 key: format!("health:kernel:{}", why.join(",")),
@@ -617,8 +619,8 @@ pub fn health_changes(prev: Option<&DeviceHealth>, new: &DeviceHealth) -> Vec<He
                 if was >= 50 && now < 50 {
                     out.push(HealthChange {
                         severity: Severity::Info,
-                        title: "Батарея изношена".into(),
-                        details: format!("Батарея «{}» держит {now}% заводской ёмкости.", b.name),
+                        title: t("Батарея изношена", "Battery worn out").into(),
+                        details: tr!("Батарея «{}» держит {now}% заводской ёмкости.", "Battery \"{}\" holds {now}% of its design capacity.", b.name),
                         key: format!("health:battery:{}", b.name),
                     });
                 }

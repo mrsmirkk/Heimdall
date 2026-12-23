@@ -5,20 +5,29 @@
 //! правила набора работают. Скомпилированный набор сериализуется в файл рядом
 //! с БД; в память демона он загружается только на время проверки.
 
+use std::collections::HashSet;
 use std::io::{Read, Seek};
 use std::path::Path;
 use std::time::Duration;
 
+use anyhow::Context;
 use heimdall_core::scan::ModuleVerdict;
 
+use super::yara_split;
 use crate::feed_updater::parse::{CountingReader, ValidationError};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 /// Внешние переменные, которые используют публичные наборы (signature-base, LOKI/THOR).
 const GLOBALS: [&str; 5] = ["filename", "filepath", "extension", "filetype", "owner"];
 /// Один файл правил больше этого — не правила, а что-то иное.
 const MAX_RULE_FILE: u64 = 8 * 1024 * 1024;
 /// Сколько сработавших правил показывать в отчёте.
 const MAX_REPORTED_RULES: usize = 10;
+
+/// Два набора в одном файле: для программ и для остального (см. `yara_split`). У файлов
+/// прежних версий такого начала нет — в них один набор на всё.
+const PAIR: &[u8] = b"HEIMDALL-YARA-PAIR\n";
 
 #[derive(Debug)]
 pub struct CompiledRuleset {
@@ -42,6 +51,61 @@ fn new_compiler() -> yara_x::Compiler<'static> {
     c
 }
 
+/// Собирает сразу оба набора.
+struct Pair([yara_x::Compiler<'static>; 2]);
+
+impl Pair {
+    fn new() -> Self {
+        Self([new_compiler(), new_compiler()])
+    }
+
+    fn add(&mut self, namespace: &str, source: &[u8]) -> Result<(), String> {
+        let (programs, others) = yara_split::split(source);
+        let mut result = Ok(());
+        for (compiler, source) in self.0.iter_mut().zip([programs, others]) {
+            compiler.new_namespace(namespace);
+            if let Err(e) = compiler.add_source(source.as_slice()) {
+                result = Err(e.to_string().lines().next().unwrap_or_default().to_owned());
+            }
+        }
+        result
+    }
+
+    fn build(self) -> [yara_x::Rules; 2] {
+        self.0.map(yara_x::Compiler::build)
+    }
+}
+
+/// Сколько в двух наборах разных правил.
+fn count(sets: &[yara_x::Rules; 2]) -> usize {
+    sets.iter().flat_map(|s| s.iter().map(|r| (r.namespace(), r.identifier()))).collect::<HashSet<_>>().len()
+}
+
+fn serialize(sets: &[yara_x::Rules; 2]) -> Result<Vec<u8>, ValidationError> {
+    let bytes = |set: &yara_x::Rules| {
+        set.serialize().map_err(|e| ValidationError::Archive(tr!("сериализация YARA: {e}", "YARA serialization: {e}")))
+    };
+    let (programs, others) = (bytes(&sets[0])?, bytes(&sets[1])?);
+    Ok([PAIR, &(programs.len() as u64).to_le_bytes(), &programs, &others].concat())
+}
+
+/// Набор собран прежней версией или пропал: его надо скачать и собрать заново.
+pub fn outdated(path: &Path) -> bool {
+    let mut start = [0; PAIR.len()];
+    !std::fs::File::open(path).is_ok_and(|mut f| f.read_exact(&mut start).is_ok() && start == *PAIR)
+}
+
+fn deserialize(bytes: &[u8]) -> anyhow::Result<[yara_x::Rules; 2]> {
+    let (programs, others) = match bytes.strip_prefix(PAIR) {
+        None => (bytes, bytes),
+        Some(rest) => {
+            let (len, rest) = rest.split_first_chunk::<8>().context("набор YARA обрезан")?;
+            rest.split_at_checked(u64::from_le_bytes(*len) as usize).context("набор YARA обрезан")?
+        }
+    };
+    Ok([yara_x::Rules::deserialize(programs)?, yara_x::Rules::deserialize(others)?])
+}
+
 /// Компилирует `.yar`/`.yara` из zip-архива репозитория. `subdir` — подкаталог
 /// относительно корня репозитория (у архивов GitHub есть общий верхний каталог).
 pub fn compile_zip(
@@ -51,7 +115,7 @@ pub fn compile_zip(
 ) -> Result<CompiledRuleset, ValidationError> {
     let mut archive = zip::ZipArchive::new(file).map_err(|e| ValidationError::Archive(e.to_string()))?;
     let prefix = subdir.map(|d| format!("{}/", d.trim_matches('/')));
-    let mut compiler = new_compiler();
+    let mut pair = Pair::new();
     let (mut ok, mut failed, mut budget) = (0usize, 0usize, unpacked_limit);
     let mut sample_errors = Vec::new();
 
@@ -79,25 +143,23 @@ pub fn compile_zip(
             continue;
         }
 
-        compiler.new_namespace(rel);
-        match compiler.add_source(buf.as_slice()) {
-            Ok(_) => ok += 1,
-            Err(e) => {
+        match pair.add(rel, &buf) {
+            Ok(()) => ok += 1,
+            Err(first) => {
                 failed += 1;
                 if sample_errors.len() < 5 {
-                    let first = e.to_string().lines().next().unwrap_or_default().to_owned();
                     sample_errors.push(format!("{rel}: {first}"));
                 }
             }
         }
     }
 
-    let rules = compiler.build();
-    let rule_count = rules.iter().len();
+    let sets = pair.build();
+    let rule_count = count(&sets);
     if rule_count == 0 {
-        return Err(ValidationError::NoYaraRules(sample_errors.first().cloned().unwrap_or_else(|| "нет файлов .yar".into())));
+        return Err(ValidationError::NoYaraRules(sample_errors.first().cloned().unwrap_or_else(|| t("нет файлов .yar", "no .yar files").into())));
     }
-    let serialized = rules.serialize().map_err(|e| ValidationError::Archive(format!("сериализация YARA: {e}")))?;
+    let serialized = serialize(&sets)?;
     Ok(CompiledRuleset { serialized, rule_count, files_ok: ok, files_failed: failed, sample_errors })
 }
 
@@ -106,17 +168,14 @@ pub fn compile_single(source: &[u8]) -> Result<CompiledRuleset, ValidationError>
     if source.len() as u64 > MAX_RULE_FILE {
         return Err(ValidationError::UnpackedTooLarge(MAX_RULE_FILE));
     }
-    let mut compiler = new_compiler();
-    compiler.new_namespace("rules");
-    if let Err(e) = compiler.add_source(source) {
-        return Err(ValidationError::NoYaraRules(e.to_string().lines().next().unwrap_or_default().to_owned()));
-    }
-    let rules = compiler.build();
-    let rule_count = rules.iter().len();
+    let mut pair = Pair::new();
+    pair.add("rules", source).map_err(ValidationError::NoYaraRules)?;
+    let sets = pair.build();
+    let rule_count = count(&sets);
     if rule_count == 0 {
-        return Err(ValidationError::NoYaraRules("в файле нет правил".into()));
+        return Err(ValidationError::NoYaraRules(t("в файле нет правил", "the file has no rules").into()));
     }
-    let serialized = rules.serialize().map_err(|e| ValidationError::Archive(format!("сериализация YARA: {e}")))?;
+    let serialized = serialize(&sets)?;
     Ok(CompiledRuleset { serialized, rule_count, files_ok: 1, files_failed: 0, sample_errors: Vec::new() })
 }
 
@@ -132,15 +191,33 @@ pub fn compile_any(bytes: Vec<u8>, subdir: Option<&str>, unpacked_limit: u64) ->
 /// Набор, загруженный для проверки.
 pub struct LoadedRuleset {
     pub source_id: String,
-    pub rules: yara_x::Rules,
+    /// Для программ и для остального.
+    rules: [yara_x::Rules; 2],
     pub rule_count: usize,
 }
 
 pub fn load(source_id: &str, path: &Path) -> anyhow::Result<LoadedRuleset> {
     let bytes = std::fs::read(path)?;
-    let rules = yara_x::Rules::deserialize(&bytes)?;
-    let rule_count = rules.iter().len();
+    let rules = deserialize(&bytes)?;
+    let rule_count = count(&rules);
     Ok(LoadedRuleset { source_id: source_id.to_owned(), rules, rule_count })
+}
+
+/// Правило указывает на подозрительное, а не на вирус: авторы наборов отмечают это баллом
+/// (`score`) или именем. `severity` из elastic не в счёт: 50 стоит и у правил на руткиты.
+/// `MalCert` узнаёт только сертификат: украденным у NVIDIA подписаны и её настоящие файлы. Такие правила пишут для аналитиков, и на безопасных
+/// файлах они срабатывают часто: упаковщик, уязвимый драйвер, необычный документ.
+fn is_hint(name: &str, score: Option<i64>) -> bool {
+    /// Балл, с которого правило из signature-base считается уверенным.
+    const SURE: i64 = 75;
+    const WEAK: i64 = 60;
+    let lower = name.to_ascii_lowercase();
+    let named = ["susp_", "pua_", "pup_", "methodology_"].iter().any(|p| lower.starts_with(p))
+        || ["hunting", "anomaly", "suspicious", "vulndriver", "malcert"].iter().any(|w| lower.contains(w));
+    // Без балла — как в самом signature-base: 75, если имя не говорит об обратном.
+    // Общее правило, а не на известное семейство, уверенным делает только высокий балл.
+    let doubtful = named || lower.contains("generic");
+    score.map_or(named, |s| s < if doubtful { SURE } else { WEAK })
 }
 
 /// Значения внешних переменных для конкретного файла.
@@ -152,20 +229,27 @@ pub struct FileVars<'a> {
 /// Сканеры всех наборов: создаются один раз на задачу и переиспользуются
 /// для каждого файла (создание сканера на тысячи правил не бесплатно).
 pub struct Scanners<'r> {
-    items: Vec<(&'r str, yara_x::Scanner<'r>)>,
+    sets: &'r [LoadedRuleset],
+    timeout: Duration,
+    items: [Vec<(&'r str, yara_x::Scanner<'r>)>; 2],
 }
 
 impl<'r> Scanners<'r> {
     pub fn new(sets: &'r [LoadedRuleset], timeout: Duration) -> Self {
-        let items = sets
-            .iter()
-            .map(|set| {
-                let mut scanner = yara_x::Scanner::new(&set.rules);
-                scanner.set_timeout(timeout);
-                (set.source_id.as_str(), scanner)
-            })
-            .collect();
-        Self { items }
+        let scanner = |rules: &'r yara_x::Rules| {
+            let mut scanner = yara_x::Scanner::new(rules);
+            scanner.set_timeout(timeout);
+            // Важно, сработало ли правило, а не сколько раз встретилась строка.
+            scanner.fast_scan(true);
+            scanner
+        };
+        let items = [0, 1].map(|n| sets.iter().map(|set| (set.source_id.as_str(), scanner(&set.rules[n]))).collect());
+        Self { sets, timeout, items }
+    }
+
+    /// После паники внутри сканера его состоянию верить нельзя.
+    pub fn reset(&mut self) {
+        *self = Self::new(self.sets, self.timeout);
     }
 
     /// Проверяет данные всеми наборами. Ошибка одного набора (таймаут) не отменяет остальные.
@@ -175,11 +259,13 @@ impl<'r> Scanners<'r> {
         // Как в LOKI: расширение с точкой, в нижнем регистре; тип — по сигнатуре.
         let extension =
             vars.path.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
-        let filetype = if vars.data.starts_with(b"MZ") { "EXE" } else { "" };
+        let program = vars.data.starts_with(yara_split::PROGRAM);
+        let filetype = if program { "EXE" } else { "" };
 
-        let mut matched: Vec<String> = Vec::new();
+        // Уверенные правила и подсказки.
+        let (mut matched, mut hints) = (Vec::new(), Vec::new());
         let mut errors: Vec<String> = Vec::new();
-        for (source_id, scanner) in &mut self.items {
+        for (source_id, scanner) in &mut self.items[usize::from(!program)] {
             for (name, value) in [
                 ("filename", filename.as_str()),
                 ("filepath", &filepath),
@@ -197,7 +283,12 @@ impl<'r> Scanners<'r> {
                             ("description", yara_x::MetaValue::String(d)) => Some(d.to_owned()),
                             _ => None,
                         });
-                        matched.push(match description {
+                        let score = rule.metadata().find_map(|(k, v)| match (k, v) {
+                            ("score", yara_x::MetaValue::Integer(n)) => Some(n),
+                            _ => None,
+                        });
+                        let list = if is_hint(rule.identifier(), score) { &mut hints } else { &mut matched };
+                        list.push(match description {
                             Some(d) => format!("{source_id}: {} — {d}", rule.identifier()),
                             None => format!("{source_id}: {}", rule.identifier()),
                         });
@@ -207,14 +298,16 @@ impl<'r> Scanners<'r> {
             }
         }
 
-        if !matched.is_empty() {
+        let sure = !matched.is_empty();
+        matched.append(&mut hints);
+        if sure || (!matched.is_empty() && errors.is_empty()) {
             let name = matched[0].split(" — ").next().unwrap_or_default().to_owned();
             let more = matched.len().saturating_sub(MAX_REPORTED_RULES);
             let mut details: Vec<String> = matched.into_iter().take(MAX_REPORTED_RULES).collect();
             if more > 0 {
-                details.push(format!("и ещё {more}"));
+                details.push(tr!("и ещё {more}", "and {more} more"));
             }
-            ModuleVerdict::Detected { name, details }
+            if sure { ModuleVerdict::Detected { name, details } } else { ModuleVerdict::Unusual { name, details } }
         } else if !errors.is_empty() {
             ModuleVerdict::Error { message: errors.join("; ") }
         } else {
@@ -269,13 +362,13 @@ rule Test_Marker {
         ]);
         let set = compile_zip(Cursor::new(zip), Some("yara"), 1 << 20).unwrap();
         let names: Vec<String> =
-            yara_x::Rules::deserialize(&set.serialized).unwrap().iter().map(|r| r.identifier().to_owned()).collect();
+            deserialize(&set.serialized).unwrap()[0].iter().map(|r| r.identifier().to_owned()).collect();
         // Ошибочное правило и файл вне подкаталога не попадают в набор; из файла
         // с запрещённым include остаются его собственные (корректные) правила.
         assert_eq!(names, ["Test_Marker", "X"]);
         assert_eq!(set.files_failed, 2);
 
-        let rules = yara_x::Rules::deserialize(&set.serialized).unwrap();
+        let rules = deserialize(&set.serialized).unwrap();
         let loaded = [LoadedRuleset { source_id: "test".into(), rules, rule_count: 1 }];
         let data = b"xx HEIMDALL-YARA-TEST xx";
         let mut scanners = Scanners::new(&loaded, Duration::from_secs(5));
@@ -288,6 +381,59 @@ rule Test_Marker {
         // Тот же сканер для следующего файла: глобальные переменные обновляются.
         let skipped = scanners.scan(&FileVars { path: Path::new(r"C:\x\skip.bin"), data });
         assert_eq!(skipped, ModuleVerdict::Clean);
+    }
+
+    #[test]
+    fn each_kind_of_file_gets_its_own_rules() {
+        let source = br#"
+            rule Program { strings: $a = "MARK" condition: uint16(0) == 0x5a4d and $a }
+            rule Script { strings: $a = "MARK" condition: uint32(0) == 0x68703f3c and $a }
+            rule Any { strings: $a = "MARK" condition: $a }"#;
+        let set = compile_single(source).unwrap();
+        assert_eq!(set.rule_count, 3);
+        let dir = std::env::temp_dir().join(format!("heimdall-yara-{}", uuid::Uuid::new_v4()));
+        // Набор прежней версии: один на все файлы.
+        let mut old = new_compiler();
+        old.new_namespace("rules").add_source(source.as_slice()).unwrap();
+        for bytes in [set.serialized, old.build().serialize().unwrap()] {
+            std::fs::write(&dir, bytes).unwrap();
+            let loaded = [load("t", &dir).unwrap()];
+            assert_eq!(loaded[0].rule_count, 3);
+            let mut scanners = Scanners::new(&loaded, Duration::from_secs(5));
+            let mut hits = |data| match scanners.scan(&FileVars { path: Path::new("x"), data }) {
+                ModuleVerdict::Detected { details, .. } => details,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(hits(b"MZ MARK"), ["t: Program", "t: Any"]);
+            assert_eq!(hits(b"<?ph MARK"), ["t: Script", "t: Any"]);
+        }
+        std::fs::write(&dir, [PAIR, b"\xff"].concat()).unwrap();
+        assert!(load("t", &dir).is_err(), "обрезанный файл");
+        std::fs::remove_file(&dir).unwrap();
+    }
+
+    #[test]
+    fn hints_are_unusual_and_do_not_hide_a_sure_rule() {
+        assert!(is_hint("SUSP_NET_NAME_ConfuserEx", Some(40)) && is_hint("Brooxml_Hunting", Some(70)));
+        assert!(is_hint("Windows_VulnDriver_Cpuz_8e4b0e76", None) && is_hint("SUSP_X", None));
+        assert!(!is_hint("SUSP_X", Some(80)) && !is_hint("webshell_php", Some(70)));
+        assert!(is_hint("Windows_Generic_MalCert_370fedab", None));
+        assert!(is_hint("WEBSHELL_PHP_Generic_Callback", Some(60)) && !is_hint("WildNeutron_Sample_1", Some(60)));
+        assert!(!is_hint("Windows_Generic_Threat_604a8763", None) && !is_hint("Windows_Trojan_CobaltStrike", None) && !is_hint("PoisonIvy", None));
+
+        let set = compile_single(
+            br#"
+            rule SUSP_Packed { meta: score = 40 description = "packer" strings: $a = "HINT" condition: $a }
+            rule Trojan { meta: score = 80 strings: $a = "EVIL" condition: $a }"#,
+        )
+        .unwrap();
+        let loaded = [LoadedRuleset { source_id: "t".into(), rules: deserialize(&set.serialized).unwrap(), rule_count: 2 }];
+        let mut scanners = Scanners::new(&loaded, Duration::from_secs(5));
+        let mut scan = |data| scanners.scan(&FileVars { path: Path::new("x"), data });
+        assert_eq!(scan(b"HINT"), ModuleVerdict::Unusual { name: "t: SUSP_Packed".into(), details: vec!["t: SUSP_Packed — packer".into()] });
+        let ModuleVerdict::Detected { name, details } = scan(b"HINT EVIL") else { panic!() };
+        assert_eq!((name.as_str(), details.len()), ("t: Trojan", 2));
+        assert_eq!(scan(b"-"), ModuleVerdict::Clean);
     }
 
     #[test]

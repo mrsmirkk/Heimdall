@@ -17,6 +17,8 @@ use uuid::Uuid;
 
 use crate::feed_updater::parse::NetIndicator;
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 mod platform;
 mod quarantine;
 mod scanner;
@@ -24,7 +26,7 @@ mod vt;
 pub use platform::{hash_cache_get, hash_cache_put, known_hash};
 pub use quarantine::QuarantineRow;
 pub use vt::{utc_day, VtQueueItem};
-pub use scanner::{known_hash_any, known_hash_count, save_scan_result, YaraRulesetRow};
+pub use scanner::{known_hash_any, known_hash_count, has_md5_hashes, remembered_archive, remembered_file, remembered_member, known_hash_generation, save_scan_result, YaraRulesetRow};
 
 /// Миграции по порядку; индекс + 1 = `PRAGMA user_version` после применения.
 const MIGRATIONS: &[&str] = &[
@@ -33,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v3.sql"),
     include_str!("schema_v4.sql"),
     include_str!("schema_v5.sql"),
+    include_str!("schema_v6.sql"),
 ];
 
 #[derive(Clone)]
@@ -60,12 +63,13 @@ pub struct NetIndicatorRow {
 impl Storage {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let mut conn =
-            Connection::open(path).with_context(|| format!("не удалось открыть БД {}", path.display()))?;
+            Connection::open(path).with_context(|| tr!("не удалось открыть БД {}", "failed to open the database {}", path.display()))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -16384;
              PRAGMA trusted_schema = OFF;",
         )?;
         migrate(&mut conn)?;
@@ -94,7 +98,7 @@ impl Storage {
             f(&mut guard)
         })
         .await
-        .context("задача SQLite прервана")?
+        .context(t("задача SQLite прервана", "SQLite task interrupted"))?
     }
 
     // ───────────── Фиды ─────────────
@@ -141,6 +145,15 @@ impl Storage {
     }
 
     /// Фиксирует неудачную или пустую (304) проверку без изменения данных.
+    /// Источник надо скачать заново, даже если на сервере ничего не изменилось.
+    pub async fn forget_feed_version(&self, source_id: String) -> anyhow::Result<()> {
+        self.call(move |c| {
+            c.execute("UPDATE feed_state SET etag = NULL, last_modified = NULL, next_check_at = 0 WHERE source_id = ?1", [&source_id])?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn record_feed_check(
         &self,
         source_id: String,
@@ -424,13 +437,13 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
     let current: usize = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
     if current > MIGRATIONS.len() {
         anyhow::bail!(
-            "схема БД (v{current}) новее, чем поддерживает эта версия демона (v{}); откатите обновление или удалите БД",
+            "{}", tr!("схема БД (v{current}) новее, чем поддерживает эта версия демона (v{}); откатите обновление или удалите БД", "the database schema (v{current}) is newer than this daemon version supports (v{}); roll back the update or delete the database",
             MIGRATIONS.len()
-        );
+        ));
     }
     for (idx, sql) in MIGRATIONS.iter().enumerate().skip(current) {
         let tx = conn.transaction()?;
-        tx.execute_batch(sql).with_context(|| format!("миграция v{}", idx + 1))?;
+        tx.execute_batch(sql).with_context(|| tr!("миграция v{}", "migration v{}", idx + 1))?;
         tx.pragma_update(None, "user_version", (idx + 1) as i64)?;
         tx.commit()?;
         tracing::info!(version = idx + 1, "схема SQLite обновлена");

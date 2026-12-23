@@ -9,6 +9,8 @@
 
 use super::{MinerLayer, Rule, RuleCategory, RuleHit, ScoringContext, YaraMatch};
 
+use crate::i18n::t;
+use crate::tr;
 // ─────────────── Слой 1: сеть ───────────────
 
 /// Исходящее соединение на типичный порт пула. Вес низкий: 8888/9999 используют
@@ -38,10 +40,10 @@ impl Rule for MinerPoolPortRule {
             Self::ID,
             RuleCategory::Miner(MinerLayer::Network),
             15,
-            "Соединение на типичный порт майнинг-пула",
+            t("Соединение на типичный порт майнинг-пула", "Connection to a typical mining pool port"),
         );
         for r in remotes.iter().take(5) {
-            hit = hit.evidence(format!("Адрес: {r}"));
+            hit = hit.evidence(tr!("Адрес: {r}", "Address: {r}"));
         }
         Some(hit)
     }
@@ -65,8 +67,8 @@ impl Rule for MiningPoolIntelRule {
             let by_host = c.remote_host.as_deref().filter(|h| ctx.intel.is_mining_pool_domain(h));
             let by_ip = c.remote.filter(|r| ctx.intel.is_mining_pool_ip(r.ip()));
             match (by_host, by_ip) {
-                (Some(h), _) => evidence.push(format!("Домен пула: {h}")),
-                (None, Some(r)) => evidence.push(format!("IP пула: {r}")),
+                (Some(h), _) => evidence.push(tr!("Домен пула: {h}", "Pool domain: {h}")),
+                (None, Some(r)) => evidence.push(tr!("IP пула: {r}", "Pool IP: {r}")),
                 _ => {}
             }
         }
@@ -78,7 +80,7 @@ impl Rule for MiningPoolIntelRule {
             Self::ID,
             RuleCategory::Miner(MinerLayer::Network),
             45,
-            "Соединение с известным майнинг-пулом",
+            t("Соединение с известным майнинг-пулом", "Connection to a known mining pool"),
         );
         hit.evidence = evidence;
         Some(hit)
@@ -118,13 +120,13 @@ impl Rule for StratumProtocolRule {
         let layer = RuleCategory::Miner(MinerLayer::Network);
         if !methods.is_empty() {
             Some(
-                RuleHit::new(Self::ID, layer, 60, "Трафик протокола Stratum (майнинг)")
-                    .evidence(format!("Методы: {}", methods.join(", "))),
+                RuleHit::new(Self::ID, layer, 60, t("Трафик протокола Stratum (майнинг)", "Stratum protocol traffic (mining)"))
+                    .evidence(tr!("Методы: {}", "Methods: {}", methods.join(", "))),
             )
         } else if jsonrpc_job {
             Some(
-                RuleHit::new(Self::ID, layer, 30, "JSON-RPC с полем job_id (похоже на Stratum)")
-                    .evidence("Найдены маркеры: jsonrpc, job_id"),
+                RuleHit::new(Self::ID, layer, 30, t("JSON-RPC с полем job_id (похоже на Stratum)", "JSON-RPC with a job_id field (looks like Stratum)"))
+                    .evidence(t("Найдены маркеры: jsonrpc, job_id", "Markers found: jsonrpc, job_id")),
             )
         } else {
             None
@@ -153,8 +155,8 @@ impl Rule for MinerBehaviorRule {
         // Служба в Session 0 не видит окна пользовательского рабочего стола:
         // `None` — «не проверено», такой сигнал весит меньше подтверждённого.
         let window_points = match ctx.process.has_visible_window {
-            Some(false) => Some((25, "без видимого окна")),
-            None => Some((15, "наличие окна не проверено")),
+            Some(false) => Some((25, t("без видимого окна", "no visible window"))),
+            None => Some((15, t("наличие окна не проверено", "window presence not checked"))),
             Some(true) => None,
         };
 
@@ -162,28 +164,28 @@ impl Rule for MinerBehaviorRule {
         let mut evidence = Vec::new();
         if let (true, Some((base, window_note))) = (sustained, window_points) {
             points += base;
-            evidence.push(format!(
-                "Фоновая нагрузка CPU {:.0}% в течение {} мин, {window_note}",
+            evidence.push(tr!(
+                "Фоновая нагрузка CPU {:.0}% в течение {} мин, {window_note}", "Background CPU load {:.0}% for {} min, {window_note}",
                 b.sustained_cpu_percent,
                 b.sustained_for.as_secs() / 60
             ));
             if b.logical_cpus > 0 && ctx.process.thread_count >= (b.logical_cpus / 2).max(2) {
                 points += 5;
-                evidence.push(format!(
-                    "Потоков: {} при {} логических CPU",
+                evidence.push(tr!(
+                    "Потоков: {} при {} логических CPU", "Threads: {} on {} logical CPUs",
                     ctx.process.thread_count, b.logical_cpus
                 ));
             }
             if b.uses_large_pages {
                 points += 10;
-                evidence.push("Используются Large Pages (HugePages)".into());
+                evidence.push(t("Используются Large Pages (HugePages)", "Uses Large Pages (HugePages)").into());
             }
         }
         // Снижение нагрузки при открытии Диспетчера задач — признак уклонения
         // само по себе, поэтому учитывается и без длительной нагрузки.
         if b.throttled_on_monitor {
             points += 30;
-            evidence.push("Нагрузка падает при запуске монитора ресурсов".into());
+            evidence.push(t("Нагрузка падает при запуске монитора ресурсов", "Load drops when a resource monitor starts").into());
         }
         if points == 0 {
             return None;
@@ -192,7 +194,7 @@ impl Rule for MinerBehaviorRule {
             Self::ID,
             RuleCategory::Miner(MinerLayer::Behavior),
             points,
-            "Поведение, характерное для майнера",
+            t("Поведение, характерное для майнера", "Miner-like behavior"),
         );
         hit.evidence = evidence;
         Some(hit)
@@ -242,10 +244,10 @@ impl Rule for MinerCmdlineRule {
                 Self::ID,
                 RuleCategory::Miner(MinerLayer::CommandLine),
                 points,
-                "Аргументы запуска майнера",
+                t("Аргументы запуска майнера", "Miner launch arguments"),
             )
-            .evidence(format!(
-                "Маркеры: {}",
+            .evidence(tr!(
+                "Маркеры: {}", "Markers: {}",
                 found.iter().map(|(m, _)| *m).collect::<Vec<_>>().join(", ")
             )),
         )
@@ -283,7 +285,7 @@ impl Rule for MinerYaraRule {
             Self::ID,
             RuleCategory::Miner(MinerLayer::Yara),
             50,
-            "YARA-сигнатура майнера",
+            t("YARA-сигнатура майнера", "Miner YARA signature"),
         );
         for m in matches.iter().take(5) {
             hit = hit.evidence(format!("{}:{}", m.namespace, m.rule));

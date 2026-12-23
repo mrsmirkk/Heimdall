@@ -48,6 +48,8 @@ use windows_sys::Win32::System::Power::{
 
 use super::{from_wide, last_error, owned, wide};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 const BATTERY_CHARGING: u32 = 0x4;
 /// Журнал здоровья NVMe.
 const NVME_LOG_PAGE_HEALTH_INFO: u32 = 2;
@@ -68,16 +70,16 @@ pub fn collect(previous: Option<&DeviceHealth>) -> DeviceHealth {
     let mut h = DeviceHealth::empty(Timestamp::now());
     match batteries() {
         Ok(b) => h.batteries = b,
-        Err(e) => h.problems.push(format!("батарея: {e}")),
+        Err(e) => h.problems.push(tr!("батарея: {e}", "battery: {e}")),
     }
     h.disks = disks(previous);
     match devices() {
         Ok(d) => h.devices = Some(d),
-        Err(e) => h.problems.push(format!("устройства: {e}")),
+        Err(e) => h.problems.push(tr!("устройства: {e}", "devices: {e}")),
     }
     match kernel_integrity() {
         Ok(k) => h.kernel = Some(k),
-        Err(e) => h.problems.push(format!("целостность ядра: {e}")),
+        Err(e) => h.problems.push(tr!("целостность ядра: {e}", "kernel integrity: {e}")),
     }
     h
 }
@@ -250,7 +252,7 @@ fn battery(path: &[u16]) -> io::Result<Option<BatteryHealth>> {
     });
 
     Ok(Some(BatteryHealth {
-        name: battery_string(&h, tag, BatteryDeviceName).unwrap_or_else(|| "Батарея".into()),
+        name: battery_string(&h, tag, BatteryDeviceName).unwrap_or_else(|| t("Батарея", "Battery").into()),
         manufacturer: battery_string(&h, tag, BatteryManufactureName),
         chemistry: (!chemistry.is_empty()).then_some(chemistry),
         designed_capacity: known(info.DesignedCapacity),
@@ -319,7 +321,7 @@ fn disk(index: u32, h: &OwnedHandle, full_access: bool, previous: Option<&Device
     // поэтому читаем без требований к выравниванию.
     let d: STORAGE_DEVICE_DESCRIPTOR = unsafe { std::ptr::read_unaligned(desc.as_ptr() as *const _) };
     let vendor = ascii_at(&desc, d.VendorIdOffset).filter(|v| !matches!(v.as_str(), "ATA" | "NVMe" | "NVME"));
-    let product = ascii_at(&desc, d.ProductIdOffset).unwrap_or_else(|| format!("Диск {index}"));
+    let product = ascii_at(&desc, d.ProductIdOffset).unwrap_or_else(|| tr!("Диск {index}", "Disk {index}"));
     let model = match vendor {
         Some(v) if !product.starts_with(&v) => format!("{v} {product}"),
         _ => product,
@@ -363,24 +365,24 @@ fn disk(index: u32, h: &OwnedHandle, full_access: bool, previous: Option<&Device
         let prev = previous.and_then(|p| p.disks.iter().find(|o| o.key() == health.key()));
         health.smart = prev.and_then(|p| p.smart.clone());
         health.stale = true;
-        health.smart_note = Some("диск в спящем режиме — показатели с прошлой проверки".into());
+        health.smart_note = Some(t("диск в спящем режиме — показатели с прошлой проверки", "the disk is asleep: values are from the previous check").into());
         return Some(health);
     }
 
     let smart: Result<SmartData, String> = match bus {
         DiskBus::Nvme => nvme_health_log(h)
             .map_err(|e| e.to_string())
-            .and_then(|log| parse_nvme_health_log(&log).ok_or_else(|| "журнал здоровья неполный".into())),
+            .and_then(|log| parse_nvme_health_log(&log).ok_or_else(|| t("журнал здоровья неполный", "the health log is incomplete").into())),
         DiskBus::Sata if full_access => ata_smart(h, SMART_READ_DATA).map_err(|e| e.to_string()).and_then(|data| {
             let th = ata_smart(h, SMART_READ_THRESHOLDS).ok();
             parse_ata_smart(&data, th.as_ref().map(|t| &t[..]), media == DiskMedia::Ssd)
-                .ok_or_else(|| "таблица SMART пустая".into())
+                .ok_or_else(|| t("таблица SMART пустая", "the SMART table is empty").into())
         }),
-        DiskBus::Sata => Err("нужны права администратора".into()),
-        DiskBus::Usb => Err("внешний диск: USB-контроллер не передаёт данные о состоянии".into()),
-        DiskBus::Raid => Err("диск за RAID-контроллером".into()),
-        DiskBus::Virtual => Err("виртуальный диск".into()),
-        _ => Err("протокол диска не поддерживается".into()),
+        DiskBus::Sata => Err(t("нужны права администратора", "administrator rights are required").into()),
+        DiskBus::Usb => Err(t("внешний диск: USB-контроллер не передаёт данные о состоянии", "external disk: the USB controller does not pass health data").into()),
+        DiskBus::Raid => Err(t("диск за RAID-контроллером", "the disk is behind a RAID controller").into()),
+        DiskBus::Virtual => Err(t("виртуальный диск", "virtual disk").into()),
+        _ => Err(t("протокол диска не поддерживается", "the disk protocol is not supported").into()),
     };
     match smart {
         Ok(s) => health.smart = Some(s),
@@ -418,7 +420,7 @@ fn nvme_health_log(h: &OwnedHandle) -> io::Result<Vec<u8>> {
         let desc = &*(bytes as *const STORAGE_PROTOCOL_DATA_DESCRIPTOR);
         let expected = size_of::<STORAGE_PROTOCOL_DATA_DESCRIPTOR>() as u32;
         if desc.Version != expected || desc.Size != expected {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "неожиданный ответ драйвера"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, t("неожиданный ответ драйвера", "unexpected driver response")));
         }
         let data = &desc.ProtocolSpecificData;
         let start = offset_of!(STORAGE_PROTOCOL_DATA_DESCRIPTOR, ProtocolSpecificData) + data.ProtocolDataOffset as usize;
@@ -426,7 +428,7 @@ fn nvme_health_log(h: &OwnedHandle) -> io::Result<Vec<u8>> {
             || (data.ProtocolDataLength as usize) < NVME_HEALTH_LOG_LEN
             || start + NVME_HEALTH_LOG_LEN > len
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "журнал здоровья неполный"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, t("журнал здоровья неполный", "the health log is incomplete")));
         }
         Ok(std::slice::from_raw_parts(bytes.add(start), NVME_HEALTH_LOG_LEN).to_vec())
     }
@@ -454,7 +456,7 @@ fn ata_smart(h: &OwnedHandle, feature: u8) -> io::Result<[u8; ATA_SMART_LEN]> {
     unsafe { ioctl(h, IOCTL_ATA_PASS_THROUGH, &b as *const _ as _, size, &mut b as *mut _ as _, size)? };
     // После команды в CurrentTaskFile[6] — регистр состояния; бит 0 — ошибка.
     if b.apt.CurrentTaskFile[6] & 0x01 != 0 {
-        return Err(io::Error::other("диск отклонил команду SMART (SMART выключен?)"));
+        return Err(io::Error::other(t("диск отклонил команду SMART (SMART выключен?)", "the disk rejected the SMART command (SMART disabled?)")));
     }
     Ok(b.data)
 }
@@ -482,7 +484,7 @@ fn devices() -> io::Result<DeviceReport> {
         }
         let name = registry_string(&set, &d, SPDRP_FRIENDLYNAME)
             .or_else(|| registry_string(&set, &d, SPDRP_DEVICEDESC))
-            .unwrap_or_else(|| "Неизвестное устройство".into());
+            .unwrap_or_else(|| t("Неизвестное устройство", "Unknown device").into());
         let mut id = [0u16; 512];
         // SAFETY: буфер и его длина в символах.
         let instance_id = if unsafe { CM_Get_Device_IDW(d.DevInst, id.as_mut_ptr(), id.len() as u32, 0) } == CR_SUCCESS {

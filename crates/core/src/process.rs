@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::hash::Sha256;
 use crate::time::Timestamp;
 
+use crate::i18n::t;
+use crate::tr;
 /// Результат проверки цифровой подписи (Authenticode на Windows).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SignatureStatus {
@@ -22,10 +24,10 @@ pub enum SignatureStatus {
 impl std::fmt::Display for SignatureStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Valid { signer } => write!(f, "подписан: {signer}"),
-            Self::Invalid { reason } => write!(f, "подпись недействительна: {reason}"),
-            Self::Unsigned => f.write_str("без подписи"),
-            Self::Unknown => f.write_str("подпись не проверена"),
+            Self::Valid { signer } => write!(f, "{}", tr!("подписан: {signer}", "signed: {signer}")),
+            Self::Invalid { reason } => write!(f, "{}", tr!("подпись недействительна: {reason}", "invalid signature: {reason}")),
+            Self::Unsigned => f.write_str(t("без подписи", "unsigned")),
+            Self::Unknown => f.write_str(t("подпись не проверена", "signature not checked")),
         }
     }
 }

@@ -32,6 +32,8 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 use super::{win, SERVICE_NAME};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 /// Обычный DACL службы Windows (как без самозащиты).
@@ -63,14 +65,14 @@ pub fn unlock_service(log: &mut Vec<String>) -> io::Result<()> {
     }
     match ask_daemon_for_maintenance() {
         Ok(()) if !service_locked(SERVICE_NAME)? => {
-            log.push("самозащита приостановлена службой на время установки".into());
+            log.push(t("самозащита приостановлена службой на время установки", "self-protection paused by the service for the installation").into());
             return Ok(());
         }
-        Ok(()) => log.push("служба ответила, но защита осталась".into()),
-        Err(e) => log.push(format!("служба не ответила на просьбу о паузе: {e}")),
+        Ok(()) => log.push(t("служба ответила, но защита осталась", "the service responded, but protection is still on").into()),
+        Err(e) => log.push(tr!("служба не ответила на просьбу о паузе: {e}", "the service did not respond to the pause request: {e}")),
     }
     force_unlock(SERVICE_NAME)?;
-    log.push("самозащита службы снята установщиком (служба не отвечала)".into());
+    log.push(t("самозащита службы снята установщиком (служба не отвечала)", "service self-protection removed by the installer (the service did not respond)").into());
     Ok(())
 }
 
@@ -80,7 +82,7 @@ fn ask_daemon_for_maintenance() -> io::Result<()> {
     std::thread::spawn(move || {
         let _ = tx.send(maintenance_call());
     });
-    rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "нет ответа за 5 с")))
+    rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, t("нет ответа за 5 с", "no response within 5 s"))))
 }
 
 fn maintenance_call() -> io::Result<()> {
@@ -98,7 +100,7 @@ fn maintenance_call() -> io::Result<()> {
             other => Err(format!("{other:?}")),
         })
     };
-    call(1, ClientRequest::Hello { protocol_version: PROTOCOL_VERSION, client_version: "setup".into() })?.map_err(io::Error::other)?;
+    call(1, ClientRequest::Hello { protocol_version: PROTOCOL_VERSION, client_version: "setup".into(), language: None })?.map_err(io::Error::other)?;
     call(2, ClientRequest::BeginMaintenance)?.map_err(io::Error::other)?;
     Ok(())
 }

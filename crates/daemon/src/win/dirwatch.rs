@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use tokio::sync::mpsc::UnboundedSender;
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_RENAMED_NEW_NAME,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
@@ -21,6 +21,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::CancelIoEx;
 
 use super::{last_error, owned, wide_path};
+
+/// Появление потока NTFS: в windows-sys этих значений нет (ntifs.h).
+///
+/// Событий об изменении потока (0x400, 0x800) не просим: Windows присылает их на
+/// каждое открытие потока, даже для чтения, и проверка будила бы сама себя без конца.
+/// Запись в поток видна как изменение его файла.
+const FILE_NOTIFY_CHANGE_STREAM_NAME: u32 = 0x200;
+const FILE_ACTION_ADDED_STREAM: u32 = 6;
 
 /// 64 КиБ — предел для сетевых путей и с запасом для локальных.
 const BUFFER_BYTES: usize = 64 * 1024;
@@ -33,7 +41,7 @@ pub struct FolderWatch {
 
 impl FolderWatch {
     /// Следит за `root` и всеми вложенными папками; в `tx` уходят полные пути
-    /// созданных, изменённых и переименованных файлов.
+    /// созданных, изменённых и переименованных файлов и потоков NTFS (`файл:поток`).
     pub fn start(root: &Path, tx: UnboundedSender<PathBuf>) -> io::Result<Self> {
         let w = wide_path(root);
         // SAFETY: путь NUL-терминирован; хэндл сразу оборачивается.
@@ -73,6 +81,7 @@ impl Drop for FolderWatch {
 fn watch(handle: &OwnedHandle, root: &Path, stop: &AtomicBool, tx: &UnboundedSender<PathBuf>) {
     let mut buf = vec![0u64; BUFFER_BYTES / 8];
     let h: HANDLE = handle.as_raw_handle();
+    let mut streams = FILE_NOTIFY_CHANGE_STREAM_NAME;
     while !stop.load(Ordering::SeqCst) {
         let mut bytes = 0u32;
         // SAFETY: буфер выровнен по 8 (DWORD-выравнивание записей) и живёт до конца вызова.
@@ -82,15 +91,21 @@ fn watch(handle: &OwnedHandle, root: &Path, stop: &AtomicBool, tx: &UnboundedSen
                 buf.as_mut_ptr().cast(),
                 BUFFER_BYTES as u32,
                 1,
-                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE | streams,
                 &mut bytes,
                 std::ptr::null_mut(),
                 None,
             )
         };
         if ok == 0 {
+            let error = last_error();
+            // Файловая система не знает потоков — следим за одними файлами.
+            if streams != 0 && error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                streams = 0;
+                continue;
+            }
             if !stop.load(Ordering::SeqCst) {
-                tracing::warn!(root = %root.display(), error = %last_error(), "наблюдение за папкой прекращено");
+                tracing::warn!(root = %root.display(), %error, "наблюдение за папкой прекращено");
             }
             return;
         }
@@ -98,9 +113,17 @@ fn watch(handle: &OwnedHandle, root: &Path, stop: &AtomicBool, tx: &UnboundedSen
         // их увидит быстрая проверка или запуск.
         // SAFETY: ядро записало `bytes` байт в начало буфера.
         let data = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes as usize) };
-        for name in parse(data) {
-            if tx.send(root.join(name)).is_err() {
-                return;
+        let mut names = parse(data);
+        // Одна запись в файл — несколько одинаковых событий подряд.
+        names.dedup();
+        for name in names {
+            let path = root.join(name);
+            // О записи в поток и о потоках файла, перенесённого в папку целиком,
+            // говорит только событие самого файла.
+            for p in crate::streams::list(&path).into_iter().chain([path]) {
+                if tx.send(p).is_err() {
+                    return;
+                }
             }
         }
     }
@@ -115,7 +138,13 @@ fn parse(data: &[u8]) -> Vec<String> {
     while let (Some(next), Some(action), Some(len)) = (u32_at(offset), u32_at(offset + 4), u32_at(offset + 8)) {
         let start = offset + 12;
         if let Some(name) = data.get(start..start + len as usize)
-            && matches!(action, FILE_ACTION_ADDED | FILE_ACTION_MODIFIED | FILE_ACTION_RENAMED_NEW_NAME)
+            && matches!(
+                action,
+                FILE_ACTION_ADDED
+                    | FILE_ACTION_MODIFIED
+                    | FILE_ACTION_RENAMED_NEW_NAME
+                    | FILE_ACTION_ADDED_STREAM
+            )
         {
             let units: Vec<u16> = name.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
             out.push(String::from_utf16_lossy(&units));
@@ -165,12 +194,31 @@ mod tests {
         // Изменения копятся только после первого вызова ReadDirectoryChangesW.
         std::thread::sleep(std::time::Duration::from_millis(200));
         std::fs::write(dir.join("sample.exe"), b"MZ").unwrap();
-        let got = (0..50).find_map(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            rx.try_recv().ok()
-        });
+        let mut wait = |wanted: PathBuf| {
+            (0..100).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::iter::from_fn(|| rx.try_recv().ok()).any(|p| p == wanted)
+            })
+        };
+        assert!(wait(dir.join("sample.exe")));
+        // Поток, дописанный к файлу, и файл с потоком, перенесённый в папку.
+        std::fs::write(dir.join("sample.exe:hidden"), b"MZ").unwrap();
+        assert!(wait(dir.join("sample.exe:hidden")));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        wait(PathBuf::new());
+        // Чтение потока само событий не порождает, а перезапись видна.
+        for _ in 0..5 {
+            assert_eq!(std::fs::read(dir.join("sample.exe:hidden")).unwrap(), b"MZ");
+        }
+        assert!(!wait(dir.join("sample.exe:hidden")), "проверка потока будит сама себя");
+        std::fs::write(dir.join("sample.exe:hidden"), b"MX").unwrap();
+        assert!(wait(dir.join("sample.exe:hidden")));
+        let outside = std::env::temp_dir().join(format!("heimdall-dirwatch-{}.txt", std::process::id()));
+        std::fs::write(&outside, b"x").unwrap();
+        std::fs::write(format!("{}:evil", outside.display()), b"MZ").unwrap();
+        std::fs::rename(&outside, dir.join("moved.txt")).unwrap();
+        assert!(wait(dir.join("moved.txt:evil")));
         drop(watch);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(got, Some(dir.join("sample.exe")));
     }
 }

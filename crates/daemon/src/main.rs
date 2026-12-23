@@ -14,6 +14,7 @@ mod feed_updater;
 mod health;
 mod firewall;
 mod intel;
+mod language;
 mod ipc;
 mod monitor;
 mod paths;
@@ -25,6 +26,7 @@ mod selfprotect;
 #[cfg(windows)]
 mod service;
 mod storage;
+mod streams;
 mod vt;
 #[cfg(windows)]
 mod win;

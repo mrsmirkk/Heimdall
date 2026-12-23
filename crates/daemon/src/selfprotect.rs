@@ -27,6 +27,8 @@ use heimdall_core::{Sha256, Timestamp};
 use sha2::Digest;
 use tokio::sync::{mpsc, watch, Notify};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 const INTERVAL: Duration = Duration::from_secs(10);
 pub const MAINTENANCE: Duration = Duration::from_secs(10 * 60);
 /// Метка «служба работает»: остаётся, если процесс завершили без остановки.
@@ -73,7 +75,7 @@ impl FileCheck {
             let path = self.dir.join(name);
             let Ok(meta) = std::fs::metadata(&path) else {
                 self.seen.remove(name);
-                modified.push(format!("{name} (файла нет)"));
+                modified.push(tr!("{name} (файла нет)", "{name} (file missing)"));
                 continue;
             };
             let key = (meta.len(), meta.modified().ok());
@@ -131,12 +133,12 @@ pub fn interrupted_alert(now: Timestamp) -> SecurityAlert {
     let mut a = SecurityAlert::new(
         Severity::Warning,
         AlertKind::SelfProtection,
-        "Служба Heimdall была завершена и перезапущена",
+        t("Служба Heimdall была завершена и перезапущена", "The Heimdall service was terminated and restarted"),
         DedupKey::Custom(format!("selfprotect:interrupted:{}", now.as_millis())),
         now,
     );
-    a.details = "Процесс службы завершился без обычной остановки: его завершили принудительно или произошёл сбой. \
-                 Windows перезапустила службу. Если вы ничего не делали, проверьте компьютер."
+    a.details = t("Процесс службы завершился без обычной остановки: его завершили принудительно или произошёл сбой. \
+                 Windows перезапустила службу. Если вы ничего не делали, проверьте компьютер.", "The service process ended without a normal stop: it was killed or crashed. Windows restarted the service. If you did nothing, check your computer.")
         .into();
     a
 }
@@ -174,8 +176,8 @@ fn tamper_alert(title: &str, key: &str, details: String, now: Timestamp) -> Secu
 
 fn restored(r: std::io::Result<()>) -> String {
     match r {
-        Ok(()) => "Heimdall вернул как было.".into(),
-        Err(e) => format!("Вернуть не удалось: {e}."),
+        Ok(()) => t("Heimdall вернул как было.", "Heimdall restored the original state.").into(),
+        Err(e) => tr!("Вернуть не удалось: {e}.", "Restoring failed: {e}."),
     }
 }
 
@@ -234,7 +236,7 @@ impl SelfProtect {
     pub fn begin_maintenance(&self, account: &str, now: Timestamp) -> Result<Option<SecurityAlert>, String> {
         let mut inner = self.inner.lock().unwrap();
         let Some(guard) = inner.guard.as_mut() else { return Ok(None) };
-        guard.set_service_locked(false).map_err(|e| format!("не удалось снять защиту службы: {e}"))?;
+        guard.set_service_locked(false).map_err(|e| tr!("не удалось снять защиту службы: {e}", "failed to remove service protection: {e}"))?;
         let until = now.saturating_add(MAINTENANCE);
         inner.maintenance_until = Some(until);
         inner.service_locked = false;
@@ -242,13 +244,13 @@ impl SelfProtect {
         let mut a = SecurityAlert::new(
             Severity::Info,
             AlertKind::SelfProtection,
-            "Самозащита приостановлена для обновления или удаления",
+            t("Самозащита приостановлена для обновления или удаления", "Self-protection paused for an update or uninstall"),
             DedupKey::Custom(format!("selfprotect:maintenance:{}", now.as_millis())),
             now,
         );
-        a.details = format!(
+        a.details = tr!(
             "Установщик Heimdall попросил снять защиту службы. Учётная запись: {account}. \
-             Защита вернётся через 10 минут или при следующем запуске службы."
+             Защита вернётся через 10 минут или при следующем запуске службы.", "The Heimdall installer asked to remove service protection. Account: {account}. Protection returns in 10 minutes or at the next service start."
         );
         a.acknowledged = true;
         Ok(Some(a))
@@ -274,10 +276,10 @@ impl SelfProtect {
         if !enabled {
             if inner.applied {
                 if let Err(e) = guard.set_service_locked(false) {
-                    inner.problems.push(format!("защита службы не снята: {e}"));
+                    inner.problems.push(tr!("защита службы не снята: {e}", "service protection not removed: {e}"));
                 }
                 if let Err(e) = guard.set_process_locked(false) {
-                    inner.problems.push(format!("защита процесса не снята: {e}"));
+                    inner.problems.push(tr!("защита процесса не снята: {e}", "process protection not removed: {e}"));
                 }
                 inner.applied = false;
             }
@@ -291,10 +293,10 @@ impl SelfProtect {
         } else {
             if !inner.applied {
                 if let Err(e) = guard.set_service_locked(true) {
-                    inner.problems.push(format!("служба: {e}"));
+                    inner.problems.push(tr!("служба: {e}", "service: {e}"));
                 }
                 if let Err(e) = guard.set_process_locked(true) {
-                    inner.problems.push(format!("процесс: {e}"));
+                    inner.problems.push(tr!("процесс: {e}", "process: {e}"));
                 }
                 inner.applied = true;
             } else {
@@ -302,9 +304,9 @@ impl SelfProtect {
                     inner.tamper += 1;
                     let r = restored(guard.set_service_locked(true));
                     alerts.push(tamper_alert(
-                        "Изменены права службы Heimdall",
+                        t("Изменены права службы Heimdall", "Heimdall service permissions changed"),
                         "service",
-                        format!("Кто-то переписал права службы, чтобы её можно было остановить, изменить или удалить. {r}"),
+                        tr!("Кто-то переписал права службы, чтобы её можно было остановить, изменить или удалить. {r}", "Someone rewrote the service permissions so it could be stopped, changed or deleted. {r}"),
                         now,
                     ));
                 }
@@ -312,9 +314,9 @@ impl SelfProtect {
                     inner.tamper += 1;
                     let r = restored(guard.set_process_locked(true));
                     alerts.push(tamper_alert(
-                        "Изменены права процесса службы Heimdall",
+                        t("Изменены права процесса службы Heimdall", "Heimdall service process permissions changed"),
                         "process",
-                        format!("Кто-то переписал права процесса службы, чтобы его можно было завершить. {r}"),
+                        tr!("Кто-то переписал права процесса службы, чтобы его можно было завершить. {r}", "Someone rewrote the service process permissions so it could be terminated. {r}"),
                         now,
                     ));
                 }
@@ -323,7 +325,7 @@ impl SelfProtect {
                 Ok(v) => inner.service_locked = v,
                 Err(e) => {
                     inner.service_locked = false;
-                    inner.problems.push(format!("права службы не читаются: {e}"));
+                    inner.problems.push(tr!("права службы не читаются: {e}", "service permissions cannot be read: {e}"));
                 }
             }
             inner.process_locked = guard.process_locked().unwrap_or(false);
@@ -333,22 +335,22 @@ impl SelfProtect {
                     inner.tamper += 1;
                     let r = restored(guard.restore_service());
                     alerts.push(tamper_alert(
-                        "Изменена регистрация службы Heimdall",
+                        t("Изменена регистрация службы Heimdall", "Heimdall service registration changed"),
                         "registry",
-                        format!("В реестре: {}. Такие изменения отключают защиту после перезагрузки. {r}", drift.join("; ")),
+                        tr!("В реестре: {}. Такие изменения отключают защиту после перезагрузки. {r}", "In the registry: {}. Such changes disable protection after a restart. {r}", drift.join("; ")),
                         now,
                     ));
                 }
                 Ok(_) => {}
-                Err(e) => inner.problems.push(format!("запись службы в реестре: {e}")),
+                Err(e) => inner.problems.push(tr!("запись службы в реестре: {e}", "service registry entry: {e}")),
             }
             for (dir, who) in guard.weak_dirs() {
                 inner.tamper += 1;
                 let r = restored(guard.resecure_dir(&dir));
                 alerts.push(tamper_alert(
-                    "Изменены права на папку Heimdall",
+                    t("Изменены права на папку Heimdall", "Heimdall folder permissions changed"),
                     &format!("dir:{}", dir.display()),
-                    format!("{}: {}. Так можно подменить файлы или базы программы. {r}", dir.display(), who.join(", ")),
+                    tr!("{}: {}. Так можно подменить файлы или базы программы. {r}", "{}: {}. This allows replacing the program files or databases. {r}", dir.display(), who.join(", ")),
                     now,
                 ));
             }
@@ -359,11 +361,11 @@ impl SelfProtect {
                     if let FilesIntegrity::Modified(list) = &state {
                         inner.tamper += 1;
                         alerts.push(tamper_alert(
-                            "Файлы Heimdall изменены",
+                            t("Файлы Heimdall изменены", "Heimdall files changed"),
                             &format!("files:{}", list.join(",")),
-                            format!(
+                            tr!(
                                 "Не совпадают с установленными: {}. Программу могли подменить. \
-                                 Переустановите Heimdall с официальной страницы проекта.",
+                                 Переустановите Heimdall с официальной страницы проекта.", "Do not match the installed ones: {}. The program may have been replaced. Reinstall Heimdall from the official project page.",
                                 list.join(", ")
                             ),
                             now,

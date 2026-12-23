@@ -27,6 +27,8 @@ use windows_sys::Win32::System::Threading::{
 
 use super::{from_wide, last_error, owned, wide, wide_path};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 /// Каталог данных: только SYSTEM и Administrators, наследуется на всё содержимое
 /// (БД, фиды, карантин, логи). Обычным пользователям доступ не нужен — всё через IPC.
 pub const DATA_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
@@ -65,7 +67,7 @@ impl SecurityDescriptor {
         // SAFETY: дескриптор валиден, указатели на локальные переменные.
         let ok = unsafe { GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted) };
         if ok == 0 || present == 0 {
-            return Err(io::Error::other("SDDL не содержит DACL"));
+            return Err(io::Error::other(t("SDDL не содержит DACL", "SDDL has no DACL")));
         }
         Ok(dacl)
     }
@@ -313,7 +315,7 @@ pub fn secure_directory(path: &Path, sddl: &str) -> io::Result<()> {
     if !trusted? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("владелец {} ({owner_str}) не SYSTEM/Administrators — каталог мог быть подменён", path.display()),
+            tr!("владелец {} ({owner_str}) не SYSTEM/Administrators — каталог мог быть подменён", "the owner of {} ({owner_str}) is not SYSTEM/Administrators: the folder may have been replaced", path.display()),
         ));
     }
 

@@ -10,6 +10,8 @@ use crate::icons::Icon;
 use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 /// Сколько DLL и имён экспорта показывать на экране (полный список — в отчёте).
 const SHOWN_DLLS: usize = 16;
 const SHOWN_EXPORTS: usize = 20;
@@ -24,7 +26,7 @@ pub fn card(c: &ThemeColors, state: &AppState, i: &FileInspection, cx: &Context<
         .flex()
         .flex_wrap()
         .gap_2()
-        .child(widgets::button_icon(c, "export-html", Icon::Download, "Экспорт HTML…", Tone::Accent).on_click(
+        .child(widgets::button_icon(c, "export-html", Icon::Download, t("Экспорт HTML…", "Export HTML…"), Tone::Accent).on_click(
             cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.export_report(ExportFormat::Html, cx))),
         ))
         .child(widgets::button_icon(c, "export-md", Icon::Download, "Markdown…", Tone::Neutral).on_click(
@@ -33,7 +35,7 @@ pub fn card(c: &ThemeColors, state: &AppState, i: &FileInspection, cx: &Context<
         .child(widgets::button_icon(c, "export-json", Icon::Download, "JSON…", Tone::Neutral).on_click(
             cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.export_report(ExportFormat::Json, cx))),
         ))
-        .child(widgets::button(c, "inspect-close", "Закрыть", Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
+        .child(widgets::button(c, "inspect-close", t("Закрыть", "Close"), Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
             this.state.update(cx, |s, cx| {
                 s.inspection = None;
                 cx.notify();
@@ -43,14 +45,14 @@ pub fn card(c: &ThemeColors, state: &AppState, i: &FileInspection, cx: &Context<
     match &state.sandbox {
         Some(Ok(())) => {
             let (path, sha256) = (i.path.clone(), i.sha256);
-            actions = actions.child(widgets::button_icon(c, "sandbox-run", Icon::Flask, "Запустить в песочнице…", Tone::Warn).on_click(
+            actions = actions.child(widgets::button_icon(c, "sandbox-run", Icon::Flask, t("Запустить в песочнице…", "Run in sandbox…"), Tone::Warn).on_click(
                 cx.listener(move |this, _, _, cx| {
                     this.confirm = Some(Confirm::Sandbox { path: path.clone(), sha256 });
                     cx.notify();
                 }),
             ));
         }
-        Some(Err(reason)) => sandbox_note = Some(widgets::muted(c, format!("Песочница недоступна: {reason}"))),
+        Some(Err(reason)) => sandbox_note = Some(widgets::muted(c, tr!("Песочница недоступна: {reason}", "Sandbox unavailable: {reason}"))),
         None => {}
     }
 
@@ -61,12 +63,12 @@ pub fn card(c: &ThemeColors, state: &AppState, i: &FileInspection, cx: &Context<
                 .items_center()
                 .gap_2()
                 .child(widgets::icon_tile(c, Icon::Eye, Tone::Accent, 32.))
-                .child(div().flex_1().min_w_0().truncate().child(widgets::heading(c, format!("Инспектор: {name}"))))
+                .child(div().flex_1().min_w_0().truncate().child(widgets::heading(c, tr!("Инспектор: {name}", "Inspector: {name}"))))
                 .child(widgets::badge(c, sig_tone, i.signature.to_string())),
         )
         .child(widgets::path_line(c, i.path.display().to_string()))
-        .child(div().text_xs().text_color(c.text_muted).child(format!(
-            "SHA-256 {} · {} · энтропия {:.2}",
+        .child(div().text_xs().text_color(c.text_muted).child(tr!(
+            "SHA-256 {} · {} · энтропия {:.2}", "SHA-256 {} · {} · entropy {:.2}",
             i.sha256,
             format::bytes(i.size),
             i.entropy
@@ -76,7 +78,7 @@ pub fn card(c: &ThemeColors, state: &AppState, i: &FileInspection, cx: &Context<
 
     match &i.pe {
         Some(pe) => card = card.child(pe_view(c, pe)),
-        None => card = card.child(widgets::muted(c, i.not_pe.clone().unwrap_or_else(|| "не PE-файл".into()))),
+        None => card = card.child(widgets::muted(c, i.not_pe.clone().unwrap_or_else(|| t("не PE-файл", "not a PE file").into()))),
     }
     if !i.strings.is_empty() {
         card = card.child(strings_view(c, &i.strings));
@@ -86,10 +88,10 @@ pub fn card(c: &ThemeColors, state: &AppState, i: &FileInspection, cx: &Context<
 
 /// Строки файла по группам: заметные (адреса, реестр, команды) первыми.
 fn strings_view(c: &ThemeColors, strings: &[FoundString]) -> impl IntoElement {
-    let mut col = div().flex().flex_col().gap_2().child(subheading(format!("Строки: {}", strings.len()))).child(widgets::muted(
+    let mut col = div().flex().flex_col().gap_2().child(subheading(tr!("Строки: {}", "Strings: {}", strings.len()))).child(widgets::muted(
         c,
-        "Текст, найденный в файле. Адреса и команды внутри программы — повод присмотреться, но не доказательство: \
-         автор файла может вписать что угодно.",
+        t("Текст, найденный в файле. Адреса и команды внутри программы — повод присмотреться, но не доказательство: \
+         автор файла может вписать что угодно.", "Text found in the file. Addresses and commands inside a program are a reason to look closer, not proof: the author can write anything there."),
     ));
     let mut kinds: Vec<StringKind> = strings.iter().map(|s| s.kind).collect();
     kinds.dedup();
@@ -114,7 +116,7 @@ fn strings_view(c: &ThemeColors, strings: &[FoundString]) -> impl IntoElement {
             );
         }
         if items.len() > SHOWN_STRINGS {
-            group = group.child(widgets::muted(c, format!("и ещё {} — полный список в экспорте", items.len() - SHOWN_STRINGS)));
+            group = group.child(widgets::muted(c, tr!("и ещё {} — полный список в экспорте", "and {} more; the full list is in the export", items.len() - SHOWN_STRINGS)));
         }
         col = col.child(group);
     }
@@ -123,9 +125,9 @@ fn strings_view(c: &ThemeColors, strings: &[FoundString]) -> impl IntoElement {
 
 fn pe_view(c: &ThemeColors, pe: &PeReport) -> impl IntoElement {
     let kind = match pe.kind {
-        PeKind::Exe => "программа (EXE)",
-        PeKind::Dll => "библиотека (DLL)",
-        PeKind::Driver => "драйвер",
+        PeKind::Exe => t("программа (EXE)", "program (EXE)"),
+        PeKind::Dll => t("библиотека (DLL)", "library (DLL)"),
+        PeKind::Driver => t("драйвер", "driver"),
     };
     let m = &pe.mitigations;
     let mitigation = |label: &'static str, on: bool| widgets::badge(c, if on { Tone::Safe } else { Tone::Warn }, label);
@@ -139,19 +141,19 @@ fn pe_view(c: &ThemeColors, pe: &PeReport) -> impl IntoElement {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(widgets::field(c, "Тип", format!("{kind}, {}{}", pe.machine, if pe.is_64 { ", 64-бит" } else { "" })))
-                .child(widgets::field(c, "Подсистема", pe.subsystem.clone()))
+                .child(widgets::field(c, t("Тип", "Type"), format!("{kind}, {}{}", pe.machine, if pe.is_64 { t(", 64-бит", ", 64-bit") } else { "" })))
+                .child(widgets::field(c, t("Подсистема", "Subsystem"), pe.subsystem.clone()))
                 .child(widgets::field(
                     c,
-                    "Метка сборки",
+                    t("Метка сборки", "Build timestamp"),
                     pe.timestamp.map(|t| t.to_utc_string()).unwrap_or_else(|| "—".into()),
                 ))
                 .child(widgets::field(
                     c,
-                    "Точка входа",
-                    format!("0x{:X} · {}", pe.entry_point, pe.entry_section.as_deref().unwrap_or("вне секций")),
+                    t("Точка входа", "Entry point"),
+                    format!("0x{:X} · {}", pe.entry_point, pe.entry_section.as_deref().unwrap_or(t("вне секций", "outside sections"))),
                 ))
-                .child(widgets::field(c, "Оверлей", if pe.overlay_size > 0 { format::bytes(pe.overlay_size) } else { "нет".into() }))
+                .child(widgets::field(c, t("Оверлей", "Overlay"), if pe.overlay_size > 0 { format::bytes(pe.overlay_size) } else { t("нет", "no").into() }))
                 .children(pe.pdb_path.clone().map(|p| widgets::field(c, "PDB", p))),
         )
         .child(
@@ -164,19 +166,19 @@ fn pe_view(c: &ThemeColors, pe: &PeReport) -> impl IntoElement {
                 .child(mitigation("CFG", m.cfg))
                 .child(mitigation("High-entropy VA", m.high_entropy_va))
                 .when(pe.dotnet, |d| d.child(widgets::badge(c, Tone::Info, ".NET")))
-                .when(pe.tls_callbacks, |d| d.child(widgets::badge(c, Tone::Warn, "TLS-колбэки"))),
+                .when(pe.tls_callbacks, |d| d.child(widgets::badge(c, Tone::Warn, t("TLS-колбэки", "TLS callbacks")))),
         );
 
     if !pe.indicators.is_empty() {
-        let mut list = div().flex().flex_col().gap_1().child(subheading("Признаки"));
+        let mut list = div().flex().flex_col().gap_1().child(subheading(t("Признаки", "Indicators")));
         for ind in &pe.indicators {
             list = list.child(div().text_sm().text_color(c.status_warn).child(ind.clone()));
         }
         col = col.child(list);
     }
 
-    let mut sections = div().flex().flex_col().gap_1().child(subheading("Секции")).child(
-        section_row(c, "Имя", "Вирт.", "На диске", "Энтропия", "Права", None),
+    let mut sections = div().flex().flex_col().gap_1().child(subheading(t("Секции", "Sections"))).child(
+        section_row(c, t("Имя", "Name"), t("Вирт.", "Virtual"), t("На диске", "On disk"), t("Энтропия", "Entropy"), t("Права", "Access"), None),
     );
     for s in &pe.sections {
         let rights = format!(
@@ -204,18 +206,18 @@ fn pe_view(c: &ThemeColors, pe: &PeReport) -> impl IntoElement {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(subheading("Заметные импорты"))
+                .child(subheading(t("Заметные импорты", "Notable imports")))
                 .child(widgets::muted(
                     c,
-                    "Встречаются и у честных программ (отладчики, удалённая помощь), но характерны для внедрения \
-                     кода, перехвата клавиатуры и кражи данных.",
+                    t("Встречаются и у честных программ (отладчики, удалённая помощь), но характерны для внедрения \
+                     кода, перехвата клавиатуры и кражи данных.", "Honest programs use them too (debuggers, remote help), but they are typical of code injection, keylogging and data theft."),
                 ))
                 .child(div().text_sm().text_color(c.status_warn).child(pe.notable_imports.join(", "))),
         );
     }
 
     let total: u32 = pe.imports.iter().map(|d| d.function_count).sum();
-    let mut imports = div().flex().flex_col().gap_1().child(subheading(format!("Импорт: {} DLL, {total} функций", pe.imports.len())));
+    let mut imports = div().flex().flex_col().gap_1().child(subheading(tr!("Импорт: {} DLL, {total} функций", "Imports: {} DLLs, {total} functions", pe.imports.len())));
     for d in pe.imports.iter().take(SHOWN_DLLS) {
         imports = imports.child(
             div()
@@ -227,7 +229,7 @@ fn pe_view(c: &ThemeColors, pe: &PeReport) -> impl IntoElement {
         );
     }
     if pe.imports.len() > SHOWN_DLLS {
-        imports = imports.child(widgets::muted(c, format!("и ещё {} — полный список в экспорте", pe.imports.len() - SHOWN_DLLS)));
+        imports = imports.child(widgets::muted(c, tr!("и ещё {} — полный список в экспорте", "and {} more; the full list is in the export", pe.imports.len() - SHOWN_DLLS)));
     }
     col = col.child(imports);
 
@@ -239,9 +241,9 @@ fn pe_view(c: &ThemeColors, pe: &PeReport) -> impl IntoElement {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(subheading(format!("Экспорт: {}", pe.export_count)))
+                .child(subheading(tr!("Экспорт: {}", "Exports: {}", pe.export_count)))
                 .child(div().text_xs().text_color(c.text_muted).child(if more > 0 {
-                    format!("{} и ещё {more}", shown.join(", "))
+                    tr!("{} и ещё {more}", "{} and {more} more", shown.join(", "))
                 } else {
                     shown.join(", ")
                 })),

@@ -27,6 +27,7 @@ use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
 use super::{code_error, wide};
 
+use heimdall_core::i18n::t;
 /// Фиксированные ключи — по ним администратор найдёт объекты Heimdall в `netsh wfp show state`.
 const PROVIDER_KEY: GUID = GUID::from_u128(0x6b1f_7e5a_3c2d_4e8f_9a01_48e1_6d0a_11d0);
 const SUBLAYER_KEY: GUID = GUID::from_u128(0x6b1f_7e5a_3c2d_4e8f_9a01_48e1_6d0a_11d1);
@@ -76,7 +77,7 @@ impl WfpFirewall {
 
     fn register(&self) -> io::Result<()> {
         let mut pdisp = Display::new("Heimdall", "Heimdall local security daemon");
-        let mut sdisp = Display::new("Heimdall blocklist", "Блокировки Heimdall (пользователь и фиды C2)");
+        let mut sdisp = Display::new("Heimdall blocklist", t("Блокировки Heimdall (пользователь и фиды C2)", "Heimdall blocks (user and C2 feeds)"));
         let mut provider_key = PROVIDER_KEY;
         // SAFETY: все указатели внутри структур живут до конца блока.
         unsafe {

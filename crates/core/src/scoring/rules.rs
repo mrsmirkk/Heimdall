@@ -5,6 +5,8 @@ use super::{
 };
 use crate::process::SignatureStatus;
 
+use crate::i18n::t;
+use crate::tr;
 const SYS32: &str = r"\windows\system32\";
 const SYSWOW64: &str = r"\windows\syswow64\";
 const WINDIR: &str = r"\windows\";
@@ -69,16 +71,16 @@ impl Rule for SystemNameMasqueradeRule {
             return None;
         }
         let (points, title) = if is_user_writable_location(&path) {
-            (45, "Системное имя запущено из пользовательского каталога")
+            (45, t("Системное имя запущено из пользовательского каталога", "System process name running from a user folder"))
         } else {
-            (30, "Системное имя запущено из нестандартного каталога")
+            (30, t("Системное имя запущено из нестандартного каталога", "System process name running from an unusual folder"))
         };
         let expected = dirs.iter().map(|d| format!("%SystemDrive%{d}")).collect::<Vec<_>>().join(", ");
         Some(
             RuleHit::new(Self::ID, RuleCategory::Masquerade, points, title)
-                .evidence(format!("Имя: {name}"))
-                .evidence(format!("Фактический путь: {}", ctx.process.exe_path.as_ref()?.display()))
-                .evidence(format!("Ожидаемое расположение: {expected}")),
+                .evidence(tr!("Имя: {name}", "Name: {name}"))
+                .evidence(tr!("Фактический путь: {}", "Actual path: {}", ctx.process.exe_path.as_ref()?.display()))
+                .evidence(tr!("Ожидаемое расположение: {expected}", "Expected location: {expected}")),
         )
     }
 }
@@ -111,9 +113,9 @@ impl Rule for TyposquatSystemNameRule {
             sys.len() >= 5 && osa_distance(stem.as_bytes(), sys.as_bytes()) == 1
         })?;
         Some(
-            RuleHit::new(Self::ID, RuleCategory::Masquerade, 35, "Имя почти совпадает с системным процессом")
-                .evidence(format!("Имя: {name}"))
-                .evidence(format!("Похоже на: {target}.exe")),
+            RuleHit::new(Self::ID, RuleCategory::Masquerade, 35, t("Имя почти совпадает с системным процессом", "Name closely resembles a system process"))
+                .evidence(tr!("Имя: {name}", "Name: {name}"))
+                .evidence(tr!("Похоже на: {target}.exe", "Resembles: {target}.exe")),
         )
     }
 }
@@ -173,20 +175,20 @@ impl Rule for UnsignedEarlyNetworkRule {
         let hit = match (invalid_reason, early) {
             (None, None) => return None,
             (Some(reason), None) => {
-                RuleHit::new(Self::ID, RuleCategory::Signature, 15, "Недействительная цифровая подпись")
-                    .evidence(format!("Причина: {reason}"))
+                RuleHit::new(Self::ID, RuleCategory::Signature, 15, t("Недействительная цифровая подпись", "Invalid digital signature"))
+                    .evidence(tr!("Причина: {reason}", "Reason: {reason}"))
             }
             (reason, Some((conn, delay))) => {
                 let (points, title) = match reason {
-                    Some(_) => (35, "Недействительная подпись и выход в сеть сразу после запуска"),
-                    None => (20, "Неподписанный файл вышел в сеть сразу после запуска"),
+                    Some(_) => (35, t("Недействительная подпись и выход в сеть сразу после запуска", "Invalid signature and network access right after start")),
+                    None => (20, t("Неподписанный файл вышел в сеть сразу после запуска", "Unsigned file accessed the network right after start")),
                 };
                 let mut hit = RuleHit::new(Self::ID, RuleCategory::Signature, points, title);
                 if let Some(remote) = conn.remote {
-                    hit = hit.evidence(format!("Соединение: {remote} через {} мс после старта", delay.as_millis()));
+                    hit = hit.evidence(tr!("Соединение: {remote} через {} мс после старта", "Connection: {remote} {} ms after start", delay.as_millis()));
                 }
                 if let Some(r) = reason {
-                    hit = hit.evidence(format!("Причина недействительности: {r}"));
+                    hit = hit.evidence(tr!("Причина недействительности: {r}", "Why it is invalid: {r}"));
                 }
                 hit
             }
@@ -219,10 +221,10 @@ impl Rule for HighEntropyRule {
 
         if let Some(e) = file.entropy.filter(|&e| e >= threshold) {
             points += if e >= 7.6 { 20 } else { 15 };
-            evidence.push(format!("Энтропия файла: {e:.2} (порог {threshold:.1})"));
+            evidence.push(tr!("Энтропия файла: {e:.2} (порог {threshold:.1})", "File entropy: {e:.2} (threshold {threshold:.1})"));
         }
         for s in file.sections.iter().filter(|s| s.executable && s.entropy >= 7.0) {
-            evidence.push(format!("Исполняемая секция {} с энтропией {:.2}", s.name, s.entropy));
+            evidence.push(tr!("Исполняемая секция {} с энтропией {:.2}", "Executable section {} with entropy {:.2}", s.name, s.entropy));
             points += 5;
         }
         let packers: Vec<_> = file
@@ -233,12 +235,12 @@ impl Rule for HighEntropyRule {
             .collect();
         if !packers.is_empty() {
             points += 10;
-            evidence.push(format!("Секции упаковщика: {}", packers.join(", ")));
+            evidence.push(tr!("Секции упаковщика: {}", "Packer sections: {}", packers.join(", ")));
         }
         if points == 0 {
             return None;
         }
-        let mut hit = RuleHit::new(Self::ID, RuleCategory::Packing, points.min(25), "Признаки упаковщика/криптора");
+        let mut hit = RuleHit::new(Self::ID, RuleCategory::Packing, points.min(25), t("Признаки упаковщика/криптора", "Packer/crypter indicators"));
         hit.evidence = evidence;
         Some(hit)
     }
@@ -267,9 +269,9 @@ impl Rule for AutorunAfterStartRule {
             .filter(|(_, d)| *d <= window)
             .min_by_key(|(_, d)| *d)?;
         Some(
-            RuleHit::new(Self::ID, RuleCategory::Persistence, 25, "Добавил себя в автозагрузку сразу после запуска")
-                .evidence(format!("Точка автозапуска: {}", w.location))
-                .evidence(format!("Через {} с после старта", delay.as_secs())),
+            RuleHit::new(Self::ID, RuleCategory::Persistence, 25, t("Добавил себя в автозагрузку сразу после запуска", "Added itself to autorun right after start"))
+                .evidence(tr!("Точка автозапуска: {}", "Autorun location: {}", w.location))
+                .evidence(tr!("Через {} с после старта", "{} s after start", delay.as_secs())),
         )
     }
 }
@@ -289,8 +291,8 @@ impl Rule for KnownBadHashRule {
 
     fn evaluate(&self, ctx: &ScoringContext<'_>) -> Option<RuleHit> {
         let family = ctx.known_bad_hash?;
-        let mut hit = RuleHit::new(Self::ID, RuleCategory::ThreatIntel, 100, "SHA-256 найден в базе известной малвари")
-            .evidence(format!("Источник/семейство: {family}"));
+        let mut hit = RuleHit::new(Self::ID, RuleCategory::ThreatIntel, 100, t("SHA-256 найден в базе известной малвари", "SHA-256 found in a known malware database"))
+            .evidence(tr!("Источник/семейство: {family}", "Source/family: {family}"));
         if let Some(h) = ctx.process.sha256 {
             hit = hit.evidence(format!("SHA-256: {h}"));
         }
@@ -318,9 +320,9 @@ impl Rule for MaliciousIpRule {
         if bad.is_empty() {
             return None;
         }
-        let mut hit = RuleHit::new(Self::ID, RuleCategory::ThreatIntel, 60, "Соединение с адресом из блоклиста C2/малвари");
+        let mut hit = RuleHit::new(Self::ID, RuleCategory::ThreatIntel, 60, t("Соединение с адресом из блоклиста C2/малвари", "Connection to an address on a C2/malware blocklist"));
         for r in bad.iter().take(5) {
-            hit = hit.evidence(format!("Адрес: {r}"));
+            hit = hit.evidence(tr!("Адрес: {r}", "Address: {r}"));
         }
         Some(hit)
     }
@@ -346,7 +348,7 @@ impl Rule for GenericYaraRule {
             return None;
         }
         let points = (30 + 10 * (matches.len() as u32 - 1)).min(60);
-        let mut hit = RuleHit::new(Self::ID, RuleCategory::Yara, points, "Сработали правила YARA");
+        let mut hit = RuleHit::new(Self::ID, RuleCategory::Yara, points, t("Сработали правила YARA", "YARA rules matched"));
         for m in matches.iter().take(8) {
             hit = hit.evidence(format!("{}:{}", m.namespace, m.rule));
         }

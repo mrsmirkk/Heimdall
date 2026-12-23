@@ -15,7 +15,7 @@ use windows_sys::Win32::Security::Cryptography::Catalog::{
     CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2, CryptCATAdminEnumCatalogFromHash,
     CryptCATAdminReleaseCatalogContext, CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext, CATALOG_INFO,
 };
-use windows_sys::Win32::Security::Cryptography::{CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE};
+use windows_sys::Win32::Security::Cryptography::{CertGetNameStringW, CERT_CONTEXT, CERT_NAME_SIMPLE_DISPLAY_TYPE};
 use windows_sys::Win32::Security::WinTrust::{
     WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2,
     WINTRUST_CATALOG_INFO, WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG,
@@ -24,6 +24,7 @@ use windows_sys::Win32::Security::WinTrust::{
 
 use super::{from_wide, wide, wide_path};
 
+use heimdall_core::i18n::t;
 /// TRUST_E_SUBJECT_FORM_UNKNOWN / TRUST_E_PROVIDER_UNKNOWN: формат без встроенной подписи.
 const NO_EMBEDDED: [i32; 3] = [TRUST_E_NOSIGNATURE, 0x800B_0003_u32 as i32, 0x800B_0001_u32 as i32];
 
@@ -47,12 +48,12 @@ enum Verdict {
 
 fn describe(code: i32) -> String {
     let what = match code as u32 {
-        0x800B_0101 => "сертификат просрочен",
-        0x800B_010C => "сертификат отозван",
-        0x800B_0109 => "недоверенный корневой сертификат",
-        0x8009_6010 => "хеш файла не совпадает с подписью (файл изменён)",
-        0x800B_0111 => "подпись явно запрещена политикой",
-        _ => "ошибка проверки",
+        0x800B_0101 => t("сертификат просрочен", "certificate expired"),
+        0x800B_010C => t("сертификат отозван", "certificate revoked"),
+        0x800B_0109 => t("недоверенный корневой сертификат", "untrusted root certificate"),
+        0x8009_6010 => t("хеш файла не совпадает с подписью (файл изменён)", "the file hash does not match the signature (the file was modified)"),
+        0x800B_0111 => t("подпись явно запрещена политикой", "the signature is explicitly forbidden by policy"),
+        _ => t("ошибка проверки", "scan error"),
     };
     format!("{what} (0x{:08X})", code as u32)
 }
@@ -63,7 +64,7 @@ fn run_trust(data: &mut WINTRUST_DATA) -> Verdict {
     // SAFETY: `data` полностью инициализирован вызывающим, указатели внутри живы.
     let status = unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (data as *mut WINTRUST_DATA).cast()) };
     let verdict = if status == 0 {
-        Verdict::Valid(signer_name(data.hWVTStateData).unwrap_or_else(|| "неизвестный издатель".into()))
+        Verdict::Valid(signer_name(data.hWVTStateData).unwrap_or_else(|| t("неизвестный издатель", "unknown publisher").into()))
     } else if NO_EMBEDDED.contains(&status) {
         Verdict::NoSignature
     } else {
@@ -182,10 +183,19 @@ fn signer_name(state: HANDLE) -> Option<String> {
         if cert.is_null() {
             return None;
         }
-        let mut buf = [0u16; 256];
-        let n = CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, std::ptr::null(), buf.as_mut_ptr(), buf.len() as u32);
-        (n > 1).then(|| from_wide(&buf))
+        common_name(cert)
     }
+}
+
+/// Имя владельца сертификата.
+///
+/// # Safety
+/// `cert` — живой сертификат.
+pub(super) unsafe fn common_name(cert: *const CERT_CONTEXT) -> Option<String> {
+    let mut buf = [0u16; 256];
+    // SAFETY: сертификат жив, длина буфера передана.
+    let n = unsafe { CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, std::ptr::null(), buf.as_mut_ptr(), buf.len() as u32) };
+    (n > 1).then(|| from_wide(&buf))
 }
 
 #[cfg(test)]

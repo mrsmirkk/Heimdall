@@ -32,6 +32,8 @@ pub use crate::single_instance::QUIT_EVENT;
 
 /// Коды возврата рабочего процесса (и `--quiet`).
 pub mod code {
+    use heimdall_core::i18n::t;
+
     pub const OK: i32 = 0;
     /// Готово, но часть файлов удалится только после перезагрузки.
     pub const REBOOT: i32 = 1;
@@ -46,16 +48,16 @@ pub mod code {
 
     pub fn describe(code: i32) -> &'static str {
         match code {
-            OK => "Готово",
-            REBOOT => "Готово; часть файлов удалится после перезагрузки",
-            USAGE => "Неверные аргументы",
-            NOT_ELEVATED => "Нужны права администратора",
-            PAYLOAD => "Файл установщика повреждён — скачайте его заново",
-            FILES => "Не удалось записать файлы программы",
-            SERVICE => "Не удалось зарегистрировать или остановить службу Heimdall",
-            SERVICE_START => "Программа установлена, но служба защиты не запустилась",
-            CANCELLED => "Запрос прав администратора отклонён",
-            _ => "Непредвиденная ошибка",
+            OK => t("Готово", "Done"),
+            REBOOT => t("Готово; часть файлов удалится после перезагрузки", "Done; some files will be removed after a restart"),
+            USAGE => t("Неверные аргументы", "Invalid arguments"),
+            NOT_ELEVATED => t("Нужны права администратора", "Administrator rights are required"),
+            PAYLOAD => t("Файл установщика повреждён — скачайте его заново", "The installer file is corrupted: download it again"),
+            FILES => t("Не удалось записать файлы программы", "Failed to write the program files"),
+            SERVICE => t("Не удалось зарегистрировать или остановить службу Heimdall", "Failed to register or stop the Heimdall service"),
+            SERVICE_START => t("Программа установлена, но служба защиты не запустилась", "The program is installed, but the protection service did not start"),
+            CANCELLED => t("Запрос прав администратора отклонён", "The administrator rights request was declined"),
+            _ => t("Непредвиденная ошибка", "Unexpected error"),
         }
     }
 }

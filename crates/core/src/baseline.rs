@@ -98,10 +98,22 @@ pub struct AutorunItem {
     pub owner_sid: Option<String>,
 }
 
+/// Имя, под которым хранится безымянное значение реестра. Это часть ключа записи
+/// в эталоне, поэтому не переводится: для показа есть [`AutorunEntry::display_name`].
+pub const DEFAULT_VALUE_NAME: &str = "(по умолчанию)";
+
 /// Разделитель, которым к команде службы общего svchost дописывается её ServiceDll.
 pub const SERVICE_DLL_MARK: &str = " [ServiceDll: ";
 
+/// Ярлык называет ещё одну программу, кроме основной, — так подменяют видимую цель.
+pub const SHORTCUT_TARGET_MARK: &str = " [LNK: ";
+
 impl AutorunEntry {
+    /// Имя для показа на текущем языке.
+    pub fn display_name(&self) -> &str {
+        if self.name == DEFAULT_VALUE_NAME { crate::i18n::t("(по умолчанию)", "(Default)") } else { &self.name }
+    }
+
     /// Уникальный ключ записи внутри снимка.
     pub fn key(&self) -> (AutorunLocation, String) {
         (self.location.clone(), self.name.to_lowercase())
@@ -138,6 +150,38 @@ impl AutorunEntry {
         rest.split('\\').next().filter(|s| s.starts_with("S-1-"))
     }
 
+    /// Имя без части, которую Windows каждый раз придумывает заново; `None` — имя постоянное.
+    ///
+    /// * Служба пользователя: при каждом входе из шаблона `cbdhsvc` создаётся
+    ///   экземпляр `cbdhsvc_1db956a9` (номер сеанса).
+    /// * Задание `\SoftLanding\…` (подсказки Windows): в имени новый GUID и номер.
+    ///
+    /// Само по себе такое имя ничего не доказывает — его может взять кто угодно.
+    /// Решает совпадение команды, см. [`BaselineDiff::compute`].
+    pub fn stable_name(&self) -> Option<String> {
+        let name = self.name.to_lowercase();
+        match self.location {
+            AutorunLocation::Service => {
+                let (stem, id) = name.rsplit_once('_')?;
+                let is_id = (4..=16).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit());
+                (is_id && !stem.is_empty()).then(|| stem.to_owned())
+            }
+            AutorunLocation::ScheduledTask if name.starts_with(r"\softlanding\") => {
+                let (folder, leaf) = name.rsplit_once('\\')?;
+                let (stem, guid) = leaf.strip_suffix('}')?.rsplit_once('{')?;
+                if guid.len() != 36 || !guid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+                    return None;
+                }
+                let parts: Vec<&str> = stem
+                    .split('-')
+                    .map(|p| if p.len() >= 10 && p.bytes().all(|b| b.is_ascii_digit()) { "*" } else { p })
+                    .collect();
+                Some(format!("{folder}\\{}", parts.join("-")))
+            }
+            _ => None,
+        }
+    }
+
     /// Команда без суффикса ServiceDll.
     fn command_without_service_dll(&self) -> &str {
         self.command.find(SERVICE_DLL_MARK).map_or(&self.command, |i| &self.command[..i])
@@ -152,6 +196,50 @@ fn only_service_dll_visibility(before: &AutorunEntry, after: &AutorunEntry) -> b
         && before.command_without_service_dll() == after.command_without_service_dll()
 }
 
+/// Что значит появление записи с меняющимся именем (см. [`AutorunEntry::stable_name`]).
+enum Renamed<'a> {
+    /// То же самое под новым именем.
+    Same,
+    /// Команда та же, а файл программы другой.
+    FileChanged(&'a AutorunEntry),
+    /// В эталоне такой команды под этим именем нет.
+    Unknown,
+}
+
+fn renamed<'a>(entry: &AutorunEntry, baseline: &'a [AutorunEntry]) -> Renamed<'a> {
+    let Some(stable) = entry.stable_name() else { return Renamed::Unknown };
+    let same_command = |b: &&AutorunEntry| {
+        b.location == entry.location && b.command == entry.command && b.stable_name().as_ref() == Some(&stable)
+    };
+    let mut changed = None;
+    for b in baseline.iter().filter(same_command) {
+        if b.sha256.is_none() || entry.sha256.is_none() || b.sha256 == entry.sha256 {
+            return Renamed::Same;
+        }
+        changed = Some(b);
+    }
+    if let Some(b) = changed {
+        return Renamed::FileChanged(b);
+    }
+    // Эталон снят до входа пользователя: есть только шаблон службы. Его ServiceDll
+    // экземпляр не повторяет, поэтому хеши (DLL и svchost.exe) не сравниваются.
+    let from_template = baseline.iter().any(|b| is_template(b, entry, &stable) && b.command_without_service_dll() == entry.command);
+    if from_template { Renamed::Same } else { Renamed::Unknown }
+}
+
+fn is_template(template: &AutorunEntry, instance: &AutorunEntry, stable: &str) -> bool {
+    instance.location == AutorunLocation::Service && template.location == AutorunLocation::Service && template.name.to_lowercase() == stable
+}
+
+/// Исчезновение временной записи Windows: пользователь вышел из системы, подсказка устарела.
+fn expired(entry: &AutorunEntry, current: &[AutorunEntry]) -> bool {
+    match (entry.stable_name(), &entry.location) {
+        (Some(stable), AutorunLocation::Service) => current.iter().any(|c| is_template(c, entry, &stable)),
+        (Some(_), _) => true,
+        (None, _) => false,
+    }
+}
+
 /// Изменение относительно эталона — показывается как «было → стало».
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BaselineDiff {
@@ -162,6 +250,10 @@ pub enum BaselineDiff {
 
 impl BaselineDiff {
     /// Сравнивает эталонный и текущий снимки. Порядок результата детерминирован.
+    ///
+    /// Записи, которым Windows каждый раз даёт новое имя, сопоставляются по постоянной
+    /// его части, но только при той же команде: другая программа под таким именем —
+    /// по-прежнему новая запись.
     pub fn compute(baseline: &[AutorunEntry], current: &[AutorunEntry], now: Timestamp) -> Vec<Self> {
         let old: BTreeMap<_, _> = baseline.iter().map(|e| (e.key(), e)).collect();
         let new: BTreeMap<_, _> = current.iter().map(|e| (e.key(), e)).collect();
@@ -169,6 +261,7 @@ impl BaselineDiff {
 
         for (key, before) in &old {
             match new.get(key) {
+                None if expired(before, current) => {}
                 None => out.push(Self::Removed { entry: (*before).clone(), detected_at: now }),
                 // Хеш, появившийся там, где раньше файл не читался (другие права), —
                 // не изменение: сравниваем хеши, только если известны оба.
@@ -188,8 +281,15 @@ impl BaselineDiff {
             }
         }
         for (key, after) in &new {
-            if !old.contains_key(key) {
-                out.push(Self::Added { entry: (*after).clone(), detected_at: now });
+            if old.contains_key(key) {
+                continue;
+            }
+            match renamed(after, baseline) {
+                Renamed::Same => {}
+                Renamed::FileChanged(before) => {
+                    out.push(Self::Modified { before: before.clone(), after: (*after).clone(), detected_at: now })
+                }
+                Renamed::Unknown => out.push(Self::Added { entry: (*after).clone(), detected_at: now }),
             }
         }
         out
@@ -257,6 +357,52 @@ mod tests {
         let mut replaced = after.clone();
         replaced.sha256 = Some(Sha256([2; 32]));
         assert_eq!(BaselineDiff::compute(&[after], &[replaced], Timestamp(1)).len(), 1);
+    }
+
+    fn service(name: &str, cmd: &str, hash: u8) -> AutorunEntry {
+        AutorunEntry { location: AutorunLocation::Service, sha256: Some(Sha256([hash; 32])), ..entry(name, cmd) }
+    }
+
+    /// Новый вход в систему меняет номер в имени службы пользователя — и только его.
+    #[test]
+    fn per_user_services_survive_a_new_logon() {
+        let host = r"C:\WINDOWS\system32\svchost.exe -k ClipboardSvcGroup -p";
+        let template = service("cbdhsvc", &format!(r"{host}{SERVICE_DLL_MARK}C:\WINDOWS\System32\cbdhsvc.dll]"), 9);
+        let diff = |base: &[AutorunEntry], cur: &[AutorunEntry]| BaselineDiff::compute(base, cur, Timestamp(1));
+        let old = [template.clone(), service("cbdhsvc_7c516", host, 1)];
+
+        assert!(diff(&old, &[template.clone(), service("cbdhsvc_1db956a9", host, 1)]).is_empty());
+        assert!(diff(&old, std::slice::from_ref(&template)).is_empty(), "пользователь вышел");
+        assert!(diff(std::slice::from_ref(&template), &old).is_empty(), "эталон снят до входа");
+
+        // Чужая программа или DLL под таким именем — новая запись.
+        for cmd in [r"C:\Users\u\evil.exe".to_string(), format!(r"{host}{SERVICE_DLL_MARK}C:\Users\u\evil.dll]")] {
+            let d = diff(&old, &[template.clone(), old[1].clone(), service("cbdhsvc_deadbeef", &cmd, 3)]);
+            assert!(matches!(&d[..], [BaselineDiff::Added { entry, .. }] if entry.name == "cbdhsvc_deadbeef"), "{d:?}");
+        }
+        // Подменён сам файл.
+        let d = diff(&old, &[template.clone(), service("cbdhsvc_1db956a9", host, 2)]);
+        assert!(matches!(&d[..], [BaselineDiff::Modified { .. }]), "{d:?}");
+        // Без шаблона имя с номером — обычная служба.
+        assert_eq!(diff(&[service("updater_1234", "u.exe", 1)], &[]).len(), 1);
+        assert_eq!(diff(&[], &[service("updater_1234", "u.exe", 1)]).len(), 1);
+    }
+
+    #[test]
+    fn windows_tips_tasks_are_matched_by_command() {
+        let task = |name: &str, cmd: &str| AutorunEntry { location: AutorunLocation::ScheduledTask, ..entry(name, cmd) };
+        let (a, b) = ("{92c2ef9f-2e19-4c83-901d-3919d7530ff9}", "{aa22d294-7647-4228-a31f-7d735b3a8a54}");
+        let com = "ComHandler {F47D8C53-0B74-4A66-959D-367710AB1F84}";
+        let tip = |number: &str, guid: &str, cmd: &str| task(&format!(r"\SoftLanding\S-1-5-21-1-2-3-1001\TriggerTask-{number}-render-{guid}"), cmd);
+        let base = [tip("128000000001627409", a, com)];
+        let now = Timestamp(1);
+        assert!(BaselineDiff::compute(&base, &[tip("128000000009999999", b, com)], now).is_empty());
+        assert!(BaselineDiff::compute(&base, &[], now).is_empty(), "подсказка устарела");
+        let evil = BaselineDiff::compute(&base, &[tip("128000000009999999", b, "evil.exe")], now);
+        assert!(matches!(&evil[..], [BaselineDiff::Added { .. }]), "{evil:?}");
+        // Такое же имя в другой папке — обычное задание.
+        let other = |guid: &str| task(&format!(r"\Vendor\Task-{guid}"), com);
+        assert_eq!(BaselineDiff::compute(&[other(a)], &[other(b)], now).len(), 2);
     }
 
     #[test]

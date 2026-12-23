@@ -37,6 +37,8 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 use super::security::{account_name, sid_to_string, SecurityDescriptor};
 use super::{code_error, from_wide, last_error, wide, wide_path};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 pub const SERVICE_NAME: &str = "HeimdallDaemon";
 const SERVICE_KEY: &str = r"SYSTEM\CurrentControlSet\Services\HeimdallDaemon";
 
@@ -247,21 +249,21 @@ pub fn service_registry_drift(exe: &Path) -> io::Result<Vec<String>> {
     let mut drift = Vec::new();
     match reg_dword("Start") {
         Ok(AUTO_START) => {}
-        Ok(v) => drift.push(format!("тип запуска изменён (Start = {v})")),
+        Ok(v) => drift.push(tr!("тип запуска изменён (Start = {v})", "start type changed (Start = {v})")),
         Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
-            drift.push("раздел службы в реестре удалён".into());
+            drift.push(t("раздел службы в реестре удалён", "the service registry key was deleted").into());
             return Ok(drift);
         }
         Err(e) => return Err(e),
     }
     match reg_string("ImagePath") {
         Ok(p) if same_exe(&p, exe) => {}
-        Ok(p) => drift.push(format!("путь к программе службы изменён на {p}")),
-        Err(e) => drift.push(format!("путь к программе службы не читается: {e}")),
+        Ok(p) => drift.push(tr!("путь к программе службы изменён на {p}", "the service program path was changed to {p}")),
+        Err(e) => drift.push(tr!("путь к программе службы не читается: {e}", "the service program path cannot be read: {e}")),
     }
     match reg_string("ObjectName") {
         Ok(a) if a.eq_ignore_ascii_case("LocalSystem") => {}
-        Ok(a) => drift.push(format!("учётная запись службы изменена на {a}")),
+        Ok(a) => drift.push(tr!("учётная запись службы изменена на {a}", "the service account was changed to {a}")),
         Err(_) => {}
     }
     Ok(drift)
@@ -358,10 +360,10 @@ pub fn weak_dir_access(path: &Path) -> io::Result<Vec<String>> {
     let mut weak = Vec::new();
     let trusted = |sid: PSID| sid_to_string(sid).map(|s| TRUSTED_SIDS.contains(&s.as_str())).unwrap_or(false);
     if !owner.is_null() && !trusted(owner) {
-        weak.push(format!("владелец {}", display(owner)));
+        weak.push(tr!("владелец {}", "owner {}", display(owner)));
     }
     if dacl.is_null() {
-        weak.push("все (нет списка доступа)".into());
+        weak.push(t("все (нет списка доступа)", "everyone (no access list)").into());
     } else {
         // SAFETY: dacl валиден; индексы в пределах AceCount.
         let count = unsafe { (*dacl).AceCount };
@@ -380,7 +382,7 @@ pub fn weak_dir_access(path: &Path) -> io::Result<Vec<String>> {
             let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
             let sid = (&allowed.SidStart as *const u32) as PSID;
             if allowed.Mask & WRITE_MASK != 0 && !trusted(sid) {
-                weak.push(format!("запись для {}", display(sid)));
+                weak.push(tr!("запись для {}", "write access for {}", display(sid)));
             }
         }
     }

@@ -15,6 +15,8 @@ use crate::icons::Icon;
 use crate::theme::ThemeColors;
 use crate::widgets::{self, TextField, Tone};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 /// Что можно добавить своим источником: тип данных и формат файла по ссылке.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomKind {
@@ -30,21 +32,21 @@ impl CustomKind {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Hashes => "Хеши SHA-256",
-            Self::Yara => "Правила YARA",
-            Self::Ips => "IP и подсети",
-            Self::Hosts => "Домены (hosts)",
-            Self::MiningPools => "Майнинг-пулы",
+            Self::Hashes => t("Хеши SHA-256", "SHA-256 hashes"),
+            Self::Yara => t("Правила YARA", "YARA rules"),
+            Self::Ips => t("IP и подсети", "IPs and subnets"),
+            Self::Hosts => t("Домены (hosts)", "Domains (hosts)"),
+            Self::MiningPools => t("Майнинг-пулы", "Mining pools"),
         }
     }
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Hashes => "Текстовый файл: один SHA-256 в строке, строки с # — комментарии.",
-            Self::Yara => "Файл .yar или zip-архив репозитория с правилами. Файлы с ошибками пропускаются.",
-            Self::Ips => "Текстовый файл: один IP-адрес или подсеть (CIDR) в строке. Блокируются только если включено в настройках фаервола.",
-            Self::Hosts => "Файл в формате hosts: «0.0.0.0 example.com» или просто домен в строке.",
-            Self::MiningPools => "IP или домены майнинг-пулов, по одному в строке. Соединение с ними повышает баллы риска процесса.",
+            Self::Hashes => t("Текстовый файл: один SHA-256 в строке, строки с # — комментарии.", "Text file: one SHA-256 per line; lines starting with # are comments."),
+            Self::Yara => t("Файл .yar или zip-архив репозитория с правилами. Файлы с ошибками пропускаются.", "A .yar file or a zip archive of a rules repository. Files with errors are skipped."),
+            Self::Ips => t("Текстовый файл: один IP-адрес или подсеть (CIDR) в строке. Блокируются только если включено в настройках фаервола.", "Text file: one IP address or subnet (CIDR) per line. They are blocked only if enabled in the firewall settings."),
+            Self::Hosts => t("Файл в формате hosts: «0.0.0.0 example.com» или просто домен в строке.", "A file in hosts format: \"0.0.0.0 example.com\", or just one domain per line."),
+            Self::MiningPools => t("IP или домены майнинг-пулов, по одному в строке. Соединение с ними повышает баллы риска процесса.", "Mining pool IPs or domains, one per line. Connecting to them raises the process risk score."),
         }
     }
 
@@ -70,7 +72,7 @@ pub struct FeedsUi {
 impl FeedsUi {
     pub fn new(cx: &mut Context<MainView>) -> Self {
         Self {
-            name: cx.new(|cx| TextField::new(cx, "Название, напр. «Блоклист компании»", false)),
+            name: cx.new(|cx| TextField::new(cx, ("Название, напр. «Блоклист компании»", "Name, e.g. \"Company blocklist\""), false)),
             url: cx.new(|cx| TextField::new(cx, "https://example.org/list.txt", false)),
             kind: CustomKind::Ips,
             adding: false,
@@ -79,8 +81,9 @@ impl FeedsUi {
 }
 
 /// Группы списка — в порядке слоёв мульти-скана.
-const GROUPS: [(&str, Icon); 3] =
-    [("Хеши файлов", Icon::Database), ("Правила YARA", Icon::Scan), ("IP-адреса и домены", Icon::Globe)];
+fn groups() -> [(&'static str, Icon); 3] {
+    [(t("Хеши файлов", "File hashes"), Icon::Database), (t("Правила YARA", "YARA rules"), Icon::Scan), (t("IP-адреса и домены", "IP addresses and domains"), Icon::Globe)]
+}
 
 fn group_of(kind: &FeedKind) -> usize {
     match kind {
@@ -96,11 +99,11 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         page = page.child(add_card(view, c, cx));
     }
     let Some(cfg) = state.daemon_config.as_ref() else {
-        return page.child(widgets::card(c).child(widgets::muted(c, "Список источников загружается…"))).into_any_element();
+        return page.child(widgets::card(c).child(widgets::muted(c, t("Список источников загружается…", "Loading sources…")))).into_any_element();
     };
     let now = now();
     let feeds: &[FeedStatus] = state.status.as_ref().map(|s| s.feeds.as_slice()).unwrap_or(&[]);
-    for (g, (title, icon)) in GROUPS.iter().enumerate() {
+    for (g, (title, icon)) in groups().iter().enumerate() {
         let sources: Vec<&FeedSource> = cfg.feeds.sources.iter().filter(|s| group_of(&s.kind) == g).collect();
         if sources.is_empty() {
             continue;
@@ -124,11 +127,11 @@ fn intro_card(view: &MainView, c: &ThemeColors, cx: &Context<MainView>) -> impl 
         .flex_wrap()
         .gap_2()
         .child(
-            widgets::small_button_icon(c, "feeds-update", Icon::Refresh, "Проверить обновления", Tone::Neutral)
+            widgets::small_button_icon(c, "feeds-update", Icon::Refresh, t("Проверить обновления", "Check for updates"), Tone::Neutral)
                 .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.update_feeds(cx)))),
         )
         .when(!view.feeds.adding, |d| {
-            d.child(widgets::small_button_solid(c, "feeds-add", Icon::Download, "Добавить источник", Tone::Accent).on_click(
+            d.child(widgets::small_button_solid(c, "feeds-add", Icon::Download, t("Добавить источник", "Add source"), Tone::Accent).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.feeds.adding = true;
                     cx.notify();
@@ -146,11 +149,11 @@ fn intro_card(view: &MainView, c: &ThemeColors, cx: &Context<MainView>) -> impl 
                 .gap_3()
                 .child(div().flex_1().min_w_0().child(super::protection::facts(
                     c,
-                    "Откуда Heimdall берёт базы угроз",
+                    t("Откуда Heimdall берёт базы угроз", "Where Heimdall gets its threat databases"),
                     vec![
-                        "Выключенный источник не обновляется, а его записи сразу удаляются из базы.".into(),
-                        "Без интернета базу можно загрузить из файла: кнопка «Из файла» у источника. \
-                         Файл проверяется так же, как скачанный."
+                        t("Выключенный источник не обновляется, а его записи сразу удаляются из базы.", "A disabled source is not updated, and its records are removed from the database right away.").into(),
+                        t("Без интернета базу можно загрузить из файла: кнопка «Из файла» у источника. \
+                         Файл проверяется так же, как скачанный.", "Without internet, a database can be loaded from a file with the \"From file\" button next to a source. The file is checked the same way as a download.")
                             .into(),
                     ],
                 )))
@@ -158,11 +161,11 @@ fn intro_card(view: &MainView, c: &ThemeColors, cx: &Context<MainView>) -> impl 
         )
         .child(
             div().flex().flex_wrap().items_center().gap_x_5().child(
-                widgets::link(c, "feeds-keys", "Ключи доступа (abuse.ch)")
+                widgets::link(c, "feeds-keys", t("Ключи доступа (abuse.ch)", "Access keys (abuse.ch)"))
                     .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.navigate(Screen::Settings, cx)))),
             ),
         )
-        .child(widgets::muted(c, "Изменения источников требуют прав администратора."))
+        .child(widgets::muted(c, t("Изменения источников требуют прав администратора.", "Changing sources requires administrator rights.")))
 }
 
 fn add_card(view: &MainView, c: &ThemeColors, cx: &Context<MainView>) -> impl IntoElement {
@@ -187,27 +190,27 @@ fn add_card(view: &MainView, c: &ThemeColors, cx: &Context<MainView>) -> impl In
     widgets::card(c)
         .p_4()
         .gap_3()
-        .child(widgets::card_header(c, Icon::Download, "Новый источник", None))
-        .child(row("Название", view.feeds.name.clone().into_any_element()))
-        .child(row("Адрес", view.feeds.url.clone().into_any_element()))
-        .child(row("Что внутри", kinds.into_any_element()))
+        .child(widgets::card_header(c, Icon::Download, t("Новый источник", "New source"), None))
+        .child(row(t("Название", "Name"), view.feeds.name.clone().into_any_element()))
+        .child(row(t("Адрес", "Address"), view.feeds.url.clone().into_any_element()))
+        .child(row(t("Что внутри", "Contents"), kinds.into_any_element()))
         .child(widgets::muted(c, kind.hint()))
         .child(widgets::muted(
             c,
-            "Только https://. Файл скачивается по расписанию и проверяется перед применением: если записей \
-             неверного формата слишком много, обновление отклоняется целиком.",
+            t("Только https://. Файл скачивается по расписанию и проверяется перед применением: если записей \
+             неверного формата слишком много, обновление отклоняется целиком.", "https:// only. The file is downloaded on a schedule and checked before it is applied: if too many records are malformed, the whole update is rejected."),
         ))
         .child(
             div()
                 .flex()
                 .gap_2()
-                .child(widgets::small_button_solid(c, "feed-add-save", Icon::Check, "Добавить", Tone::Accent).on_click(
+                .child(widgets::small_button_solid(c, "feed-add-save", Icon::Check, t("Добавить", "Add"), Tone::Accent).on_click(
                     cx.listener(move |this, _, _, cx| {
                         let name = this.feeds.name.read(cx).text().trim().to_owned();
                         let url = this.feeds.url.read(cx).text().trim().to_owned();
                         if name.is_empty() || url.is_empty() {
                             this.state.update(cx, |s, cx| {
-                                s.set_notice("Укажите название и адрес источника", true);
+                                s.set_notice(t("Укажите название и адрес источника", "Enter the source name and address"), true);
                                 cx.notify();
                             });
                             return;
@@ -221,7 +224,7 @@ fn add_card(view: &MainView, c: &ThemeColors, cx: &Context<MainView>) -> impl In
                         this.state.update(cx, |s, cx| s.add_feed(source, cx));
                     }),
                 ))
-                .child(widgets::small_button_icon(c, "feed-add-cancel", Icon::X, "Отмена", Tone::Neutral).on_click(cx.listener(
+                .child(widgets::small_button_icon(c, "feed-add-cancel", Icon::X, t("Отмена", "Cancel"), Tone::Neutral).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.feeds.adding = false;
                         cx.notify();
@@ -243,17 +246,17 @@ fn source_row(
         Some(f) if f.item_count > 0 => {
             let n = f.item_count as usize;
             let what = if s.kind == FeedKind::YaraRules {
-                plural(n, "правило", "правила", "правил")
+                plural(n, t("правило", "rule"), t("правила", "rules"), t("правил", "rules"))
             } else {
-                plural(n, "запись", "записи", "записей")
+                plural(n, t("запись", "record"), t("записи", "records"), t("записей", "records"))
             };
             let what = what.replacen(&n.to_string(), &format::count(f.item_count), 1);
-            let when = f.last_success.map(|t| format!(", обновлён {}", format::ago(t, now))).unwrap_or_default();
+            let when = f.last_success.map(|t| tr!(", обновлён {}", ", updated {}", format::ago(t, now))).unwrap_or_default();
             (Tone::Safe, format!("{what}{when}"))
         }
-        _ if !s.enabled && s.auth.is_some() => (Tone::Neutral, "нужен бесплатный ключ доступа — задаётся в настройках".into()),
-        _ if !s.enabled => (Tone::Neutral, "выключен".into()),
-        _ => (Tone::Neutral, "ещё не загружался".into()),
+        _ if !s.enabled && s.auth.is_some() => (Tone::Neutral, t("нужен бесплатный ключ доступа — задаётся в настройках", "a free access key is required; set it in Settings").into()),
+        _ if !s.enabled => (Tone::Neutral, t("выключен", "disabled").into()),
+        _ => (Tone::Neutral, t("ещё не загружался", "not loaded yet").into()),
     };
     let id = s.id.clone();
     let on = s.enabled;
@@ -265,7 +268,7 @@ fn source_row(
         .gap_2()
         .min_w_0()
         .child(div().min_w_0().truncate().text_sm().text_color(c.text_primary).child(s.name.clone()))
-        .when(!s.builtin, |d| d.child(widgets::badge(c, Tone::Info, "свой")));
+        .when(!s.builtin, |d| d.child(widgets::badge(c, Tone::Info, t("свой", "custom"))));
     let info = div()
         .flex()
         .flex_col()
@@ -292,7 +295,7 @@ fn source_row(
 
     let import_id = id.clone();
     let mut controls = div().flex().flex_shrink_0().items_center().gap_2().child(
-        widgets::small_button_icon(c, SharedString::from(format!("feed-import-{id}")), Icon::File, "Из файла", Tone::Neutral)
+        widgets::small_button_icon(c, SharedString::from(format!("feed-import-{id}")), Icon::File, t("Из файла", "From file"), Tone::Neutral)
             .on_click(cx.listener(move |this, _, _, cx| {
                 let id = import_id.clone();
                 this.state.update(cx, |s, cx| s.pick_and_import_feed(id, cx));

@@ -30,22 +30,24 @@ mod tray;
 mod views;
 mod widgets;
 
+use heimdall_core::tr;
 use theme::{Appearance, ThemeRegistry, BUILTIN_FAMILIES};
 
 fn main() {
     #[cfg(windows)]
     restrict_dll_search();
     let (cfg, cfg_error) = config::load();
+    heimdall_core::i18n::set(cfg.language.resolve());
     if let Some(e) = cfg_error {
-        eprintln!("предупреждение: конфиг UI повреждён, используются значения по умолчанию ({e})");
+        eprintln!("{}", tr!("предупреждение: конфиг UI повреждён, используются значения по умолчанию ({e})", "warning: the UI config is damaged, using defaults ({e})"));
     }
     let themes_dir = config::themes_dir(&cfg);
     let registry = ThemeRegistry::load_dir(&themes_dir);
     for e in &registry.errors {
-        eprintln!("тема пропущена: {e}");
+        eprintln!("{}", tr!("тема пропущена: {e}", "theme skipped: {e}"));
     }
     for w in &registry.warnings {
-        eprintln!("предупреждение темы: {w}");
+        eprintln!("{}", tr!("предупреждение темы: {w}", "theme warning: {w}"));
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -65,11 +67,11 @@ fn main() {
             for c in registry.custom_themes() {
                 println!("{:<12} {} ({}) — {}", "Custom", c.name, c.id, c.source.display());
             }
-            println!("\nПапка пользовательских тем: {}", themes_dir.display());
+            println!("\n{}", tr!("Папка пользовательских тем: {}", "Custom themes folder: {}", themes_dir.display()));
         }
         Some("--show-theme") => {
             let theme = registry.resolve(&cfg.theme, Appearance::Dark);
-            println!("Тема: {} ({}, {:?})", theme.name, theme.id, theme.appearance);
+            println!("{}", tr!("Тема: {} ({}, {:?})", "Theme: {} ({}, {:?})", theme.name, theme.id, theme.appearance));
             let c = theme.colors;
             for (name, color) in [
                 ("bg_base", c.bg_base),
@@ -89,7 +91,11 @@ fn main() {
         }
         Some(other) if other != "--tray" => {
             eprintln!(
-                "неизвестный аргумент: {other}\nиспользование: heimdall [--tray | --uninstall | --list-themes | --show-theme]"
+                "{}",
+                tr!(
+                    "неизвестный аргумент: {other}\nиспользование: heimdall [--tray | --uninstall | --list-themes | --show-theme]",
+                    "unknown argument: {other}\nusage: heimdall [--tray | --uninstall | --list-themes | --show-theme]"
+                )
             );
             std::process::exit(2);
         }

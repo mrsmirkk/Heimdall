@@ -17,6 +17,8 @@ use heimdall_core::sandbox::{SandboxError, SandboxNetwork, SandboxReport, Sandbo
 use heimdall_core::{Sha256, Timestamp};
 use sha2::Digest;
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 /// Если клиент песочницы завершился так быстро, это запускатель: сама ВМ
 /// продолжает работать, и время её жизни мы не контролируем.
 const LAUNCHER_EXIT: Duration = Duration::from_secs(15);
@@ -129,7 +131,7 @@ fn copy_hashed(src: &Path, dst: &Path) -> std::io::Result<Sha256> {
 
 impl SandboxRunner for WindowsSandboxRunner {
     fn name(&self) -> &'static str {
-        "Песочница Windows"
+        t("Песочница Windows", "Windows Sandbox")
     }
 
     fn is_available(&self) -> Result<(), SandboxError> {
@@ -137,8 +139,8 @@ impl SandboxRunner for WindowsSandboxRunner {
             Ok(())
         } else {
             Err(SandboxError::Unavailable(
-                "компонент «Песочница Windows» не включён (Windows Pro/Enterprise: \
-                 «Включение или отключение компонентов Windows»)"
+                t("компонент «Песочница Windows» не включён (Windows Pro/Enterprise: \
+                 «Включение или отключение компонентов Windows»)", "the Windows Sandbox feature is not enabled (Windows Pro/Enterprise: \"Turn Windows features on or off\")")
                     .into(),
             ))
         }
@@ -154,7 +156,7 @@ impl SandboxRunner for WindowsSandboxRunner {
         let copied = copy_hashed(&req.sample, &sample_dir.join("sample.bin"))?;
         if copied != req.sha256 {
             let _ = std::fs::remove_dir_all(&case_dir);
-            return Err(SandboxError::Setup("файл изменился после проверки — проверьте его заново".into()));
+            return Err(SandboxError::Setup(t("файл изменился после проверки — проверьте его заново", "the file changed after the scan: scan it again").into()));
         }
         let wsb_path = case_dir.join("heimdall.wsb");
         std::fs::write(&wsb_path, render_wsb(&sample_dir, &safe_extension(&req.sample), req.network))?;
@@ -177,19 +179,19 @@ impl SandboxRunner for WindowsSandboxRunner {
         };
 
         let mut observations = vec![
-            format!("Сеть: {}", if req.network == SandboxNetwork::Disabled { "отключена" } else { "включена" }),
-            "Папка с образцом смонтирована только для чтения; после закрытия окна всё внутри песочницы удаляется".into(),
-            "Поведение автоматически не записывается — наблюдения делаются в окне песочницы".into(),
+            tr!("Сеть: {}", "Network: {}", if req.network == SandboxNetwork::Disabled { t("отключена", "disabled") } else { t("включена", "enabled") }),
+            t("Папка с образцом смонтирована только для чтения; после закрытия окна всё внутри песочницы удаляется", "The sample folder is mounted read-only; everything inside the sandbox is deleted when the window closes").into(),
+            t("Поведение автоматически не записывается — наблюдения делаются в окне песочницы", "Behavior is not recorded automatically; observe it in the sandbox window").into(),
         ];
         if exited_early {
             // Новые версии Windows запускают ВМ отдельным процессом; папку не трогаем,
             // пока песочница может её использовать (удалится при следующем запуске).
-            observations.push("Песочница запущена; закройте её окно, когда закончите".into());
+            observations.push(t("Песочница запущена; закройте её окно, когда закончите", "The sandbox is running; close its window when you are done").into());
         } else {
             let _ = std::fs::remove_dir_all(&case_dir);
         }
         if timed_out {
-            observations.push(format!("Песочница закрыта по таймауту ({} мин)", req.timeout.as_secs() / 60));
+            observations.push(tr!("Песочница закрыта по таймауту ({} мин)", "The sandbox was closed after a timeout ({} min)", req.timeout.as_secs() / 60));
         }
         Ok(SandboxReport { sha256: req.sha256, started_at, finished_at: Timestamp::now(), timed_out, observations })
     }

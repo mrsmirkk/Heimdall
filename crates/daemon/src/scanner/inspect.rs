@@ -9,6 +9,8 @@ use heimdall_core::Timestamp;
 
 use super::pe;
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const SCN_MEM_READ: u32 = 0x4000_0000;
 const SCN_MEM_WRITE: u32 = 0x8000_0000;
@@ -54,9 +56,9 @@ const NOTABLE_IMPORTS: &[&str] = &[
 ];
 
 pub fn inspect(data: &[u8]) -> Result<PeReport, String> {
-    let parsed = goblin::pe::PE::parse(data).map_err(|e| format!("не PE-файл: {e}"))?;
+    let parsed = goblin::pe::PE::parse(data).map_err(|e| tr!("не PE-файл: {e}", "not a PE file: {e}"))?;
     let coff = &parsed.header.coff_header;
-    let opt = parsed.header.optional_header.ok_or("нет optional header (объектный файл?)")?;
+    let opt = parsed.header.optional_header.ok_or(t("нет optional header (объектный файл?)", "no optional header (object file?)"))?;
     let wf = &opt.windows_fields;
 
     let kind = if wf.subsystem == SUBSYSTEM_NATIVE {
@@ -190,13 +192,13 @@ fn machine_name(m: u16) -> String {
 
 fn subsystem_name(s: u16) -> String {
     match s {
-        1 => "Native (драйвер / ядро)".into(),
+        1 => t("Native (драйвер / ядро)", "Native (driver / kernel)").into(),
         2 => "Windows GUI".into(),
-        3 => "Windows консоль".into(),
+        3 => t("Windows консоль", "Windows console").into(),
         9 => "Windows CE".into(),
-        10 => "EFI-приложение".into(),
-        11 => "EFI boot-драйвер".into(),
-        12 => "EFI runtime-драйвер".into(),
+        10 => t("EFI-приложение", "EFI application").into(),
+        11 => t("EFI boot-драйвер", "EFI boot driver").into(),
+        12 => t("EFI runtime-драйвер", "EFI runtime driver").into(),
         14 => "Xbox".into(),
         16 => "Windows Boot".into(),
         other => format!("{other}"),

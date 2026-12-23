@@ -3,6 +3,8 @@
 //! Только чтение через `INetFwPolicy2`: права администратора не нужны, и
 //! Heimdall ничего в брандмауэре не меняет — его правила живут в WFP.
 
+use heimdall_core::i18n::t;
+
 /// Профиль сети, как его называет Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -16,9 +18,9 @@ impl Profile {
 
     pub fn title(self) -> &'static str {
         match self {
-            Profile::Domain => "Сеть домена",
-            Profile::Private => "Частная сеть",
-            Profile::Public => "Общедоступная сеть",
+            Profile::Domain => t("Сеть домена", "Domain network"),
+            Profile::Private => t("Частная сеть", "Private network"),
+            Profile::Public => t("Общедоступная сеть", "Public network"),
         }
     }
 

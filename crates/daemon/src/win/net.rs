@@ -16,6 +16,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
+use heimdall_core::i18n::t;
 type Key = (u32, Protocol, SocketAddr, Option<SocketAddr>);
 
 #[derive(Default)]
@@ -52,7 +53,7 @@ fn load(kind: Table, family: u16) -> io::Result<Vec<u64>> {
             other => return Err(super::code_error(other)),
         }
     }
-    Err(io::Error::other("таблица сокетов меняется слишком быстро"))
+    Err(io::Error::other(t("таблица сокетов меняется слишком быстро", "the socket table changes too fast")))
 }
 
 /// Строки таблицы после поля `dwNumEntries` (смещение выровнено по 4 байтам).

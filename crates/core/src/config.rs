@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::alert::Severity;
 use crate::theme::{ThemeFamily, ThemeMode};
 
+use crate::i18n::t;
 // ───────────────────────────── Фиды ─────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -218,7 +219,7 @@ impl FeedSource {
             // ── SHA-256 ──
             abuse_ch(Self::builtin(
                 "malwarebazaar-recent",
-                "MalwareBazaar — SHA-256 за 48 ч",
+                t("MalwareBazaar — SHA-256 за 48 ч", "MalwareBazaar — SHA-256, last 48 h"),
                 "https://mb-api.abuse.ch/v2/files/exports/{auth_key}/recent.csv",
                 FeedKind::Hashes { algo: HashAlgo::Sha256 },
                 csv(1, ValueTransform::None),
@@ -229,7 +230,7 @@ impl FeedSource {
             )),
             abuse_ch(Self::builtin(
                 "malwarebazaar-full",
-                "MalwareBazaar — полный дамп SHA-256",
+                t("MalwareBazaar — полный дамп SHA-256", "MalwareBazaar — full SHA-256 dump"),
                 // Имя файла полного дампа не подтверждено — уточнить после входа на bazaar.abuse.ch/export/.
                 "https://mb-api.abuse.ch/v2/files/exports/{auth_key}/full.csv.zip",
                 FeedKind::Hashes { algo: HashAlgo::Sha256 },
@@ -242,7 +243,7 @@ impl FeedSource {
             // VirusShare публикует только MD5 — используется как вспомогательный слой.
             Self::builtin(
                 "virusshare-md5",
-                "VirusShare — MD5 (пакет 00000)",
+                t("VirusShare — MD5 (пакет 00000)", "VirusShare — MD5 (batch 00000)"),
                 "https://virusshare.com/hashfiles/VirusShare_00000.md5",
                 FeedKind::Hashes { algo: HashAlgo::Md5 },
                 lines(),
@@ -299,7 +300,7 @@ impl FeedSource {
             ),
             abuse_ch(Self::builtin(
                 "urlhaus-hosts",
-                "URLhaus — домены раздачи малвари",
+                t("URLhaus — домены раздачи малвари", "URLhaus — malware distribution domains"),
                 "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/recent.csv",
                 FeedKind::NetIndicators { category: IndicatorCategory::MalwareDistribution },
                 csv(2, ValueTransform::UrlHost),
@@ -310,7 +311,7 @@ impl FeedSource {
             )),
             abuse_ch(Self::builtin(
                 "threatfox-ip-port",
-                "ThreatFox — IP:порт",
+                t("ThreatFox — IP:порт", "ThreatFox — IP:port"),
                 "https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/full.csv.zip",
                 FeedKind::NetIndicators { category: IndicatorCategory::C2 },
                 Zip {
@@ -339,7 +340,7 @@ impl FeedSource {
             // ── Майнинг-пулы ──
             Self::builtin(
                 "coinblocker-domains",
-                "CoinBlockerLists — домены пулов",
+                t("CoinBlockerLists — домены пулов", "CoinBlockerLists — mining pool domains"),
                 "https://zerodot1.gitlab.io/CoinBlockerLists/list.txt",
                 FeedKind::NetIndicators { category: IndicatorCategory::MiningPool },
                 lines(),
@@ -558,8 +559,26 @@ pub struct ScannerConfig {
     /// Адрес `clamd` для модуля ClamAV. Допускается только loopback: содержимое
     /// файлов не должно уходить с машины.
     pub clamd_address: Option<String>,
+    /// Проверять файлы внутри архивов ZIP, 7z, RAR и CAB, образов ISO и программ.
+    pub scan_archives: bool,
+    /// Сколько данных распаковывать из одного архива (защита от «zip-бомб»).
+    pub archive_max_unpacked_mib: u64,
+    /// Проверять заранее, пока компьютер простаивает и работает от сети.
+    pub idle_scan: bool,
     /// Расширения, которые смотрит быстрая проверка в папках пользователя.
     pub quick_scan_extensions: Vec<String>,
+}
+
+impl ScannerConfig {
+    /// Расширения быстрой проверки и защиты на лету, в нижнем регистре. Кабинеты
+    /// добавлены здесь: список в уже сохранённых настройках о них не знает.
+    pub fn quick_extensions(&self) -> std::collections::HashSet<String> {
+        let mut out: std::collections::HashSet<String> = self.quick_scan_extensions.iter().map(|e| e.to_ascii_lowercase()).collect();
+        if self.scan_archives {
+            out.extend(["cab", "msp"].map(String::from));
+        }
+        out
+    }
 }
 
 impl Default for ScannerConfig {
@@ -568,6 +587,9 @@ impl Default for ScannerConfig {
             max_file_size_mib: 256,
             yara_timeout_secs: 10,
             clamd_address: Some("127.0.0.1:3310".into()),
+            scan_archives: true,
+            archive_max_unpacked_mib: 1024,
+            idle_scan: true,
             quick_scan_extensions: [
                 "exe", "dll", "scr", "com", "sys", "cpl", "msi", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf",
                 "hta", "bat", "cmd", "lnk", "jar", "iso", "img", "zip", "rar", "7z", "docm", "xlsm", "pptm",
@@ -625,6 +647,8 @@ pub struct UiConfig {
     pub sidebar_collapsed: bool,
     /// Спрашивать подтверждение перед очисткой истории событий и проверок.
     pub confirm_clear_history: bool,
+    /// Язык интерфейса; по умолчанию — по языку Windows.
+    pub language: crate::i18n::LanguagePref,
 }
 
 impl Default for UiConfig {
@@ -636,6 +660,7 @@ impl Default for UiConfig {
             toast_min_severity: Severity::Warning,
             sidebar_collapsed: false,
             confirm_clear_history: true,
+            language: crate::i18n::LanguagePref::System,
         }
     }
 }

@@ -32,7 +32,7 @@ fn ok(msg: DaemonMessage) -> Option<ResponseBody> {
 
 fn main() -> anyhow::Result<()> {
     let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(ipc::PIPE_NAME)?;
-    let hello = ClientRequest::Hello { protocol_version: PROTOCOL_VERSION, client_version: "ipc_ping".into() };
+    let hello = ClientRequest::Hello { protocol_version: PROTOCOL_VERSION, client_version: "ipc_ping".into(), language: None };
     println!("Hello          → {:?}", call(&mut pipe, 1, hello)?);
 
     if let Some(ResponseBody::Status(s)) = ok(call(&mut pipe, 2, ClientRequest::GetStatus)?) {
@@ -51,7 +51,8 @@ fn main() -> anyhow::Result<()> {
             }
         }
         for f in s.feeds {
-            println!("                 {:<24} записей: {:>6}  ошибка: {:?}", f.source_id, f.item_count, f.last_error);
+            let applied = f.last_success.map_or_else(|| "никогда".into(), |t| t.to_utc_string());
+            println!("                 {:<24} записей: {:>6}  обновлён: {applied}  ошибка: {:?}", f.source_id, f.item_count, f.last_error);
         }
     }
 

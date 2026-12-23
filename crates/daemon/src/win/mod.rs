@@ -14,8 +14,11 @@ pub mod net;
 pub mod process;
 pub mod security;
 pub mod selfprotect;
+pub mod shortcut;
 pub mod signature;
 pub mod traffic;
+pub mod trust;
+pub mod usn;
 pub mod wfp;
 
 use std::ffi::OsStr;
@@ -78,9 +81,74 @@ pub fn filetime_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
 }
 
+/// Корни постоянных дисков: `C:\\`, `D:\\`. Сеть, флешки и дисководы сюда не входят.
+pub(crate) fn fixed_drives() -> Vec<std::path::PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    const DRIVE_FIXED: u32 = 3;
+    // SAFETY: аргументов нет.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|n| mask & (1 << n) != 0)
+        .map(|n| format!("{}:\\", char::from(b'A' + n)))
+        // SAFETY: строка NUL-терминирована и живёт до конца вызова.
+        .filter(|root| unsafe { GetDriveTypeW(wide(root).as_ptr()) } == DRIVE_FIXED)
+        .map(Into::into)
+        .collect()
+}
+
+/// Отображает файл в память, чтобы разбирать его, не читая целиком.
+///
+/// Только для постоянных дисков: у флешки или сети чтение может оборваться, а ошибка
+/// чтения отображённой страницы завершает процесс. Пока отображение живо, менять файл
+/// никому нельзя; если он уже открыт на запись — `None`.
+pub(crate) fn map_file(file: &std::fs::File) -> Option<(memmap2::Mmap, std::fs::File)> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, GetFinalPathNameByHandleW, ReOpenFile};
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: описатель открыт, длина буфера передана верно.
+    let n = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+    let real = String::from_utf16_lossy(buf.get(..n)?);
+    // Настоящий путь, а не тот, по которому открыли: ссылка могла увести в сеть.
+    let real = real.strip_prefix(r"\\?\")?.to_ascii_uppercase();
+    if !fixed_drives().iter().any(|d| real.starts_with(&*d.to_string_lossy())) {
+        return None;
+    }
+    // SAFETY: описатель открыт; новый проверяется и сразу передаётся во владение File.
+    let locked = unsafe {
+        let h = ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
+        if h == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        std::fs::File::from_raw_handle(h)
+    };
+    // SAFETY: отображение хранит копию описателя `locked`, поэтому запись в файл закрыта
+    // для всех, пока оно живо.
+    let map = unsafe { memmap2::Mmap::map(&locked) }.ok()?;
+    Some((map, locked))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_file_cannot_be_changed() {
+        let path = std::env::temp_dir().join(format!("heimdall-map-{}.bin", std::process::id()));
+        std::fs::write(&path, b"12345").unwrap();
+        let writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        assert!(map_file(&file).is_none(), "файл открыт на запись");
+        drop(writer);
+        let (map, locked) = map_file(&file).unwrap();
+        drop(locked);
+        drop(file);
+        assert!(std::fs::OpenOptions::new().append(true).open(&path).is_err());
+        assert_eq!(&map[..], b"12345");
+        drop(map);
+        assert!(std::fs::OpenOptions::new().append(true).open(&path).is_ok());
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn filetime_epoch() {

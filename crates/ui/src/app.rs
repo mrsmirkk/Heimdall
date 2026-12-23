@@ -33,6 +33,8 @@ use crate::ipc_client::{ClientError, ClientEvent, IpcClient};
 use crate::theme::{Appearance, Theme, ThemeRegistry};
 use crate::views::MainView;
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 #[cfg(all(feature = "sandbox", windows))]
 const SANDBOX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -112,18 +114,18 @@ impl Screen {
 
     pub fn title(self) -> &'static str {
         match self {
-            Screen::Overview => "Главная",
-            Screen::Protection => "Защита от угроз",
-            Screen::Events => "События",
-            Screen::Processes => "Процессы",
-            Screen::Network => "Сеть и фаервол",
-            Screen::Scanner => "Сканер",
-            Screen::Autorun => "Автозагрузка",
-            Screen::Quarantine => "Карантин",
-            Screen::ScanHistory => "История проверок",
-            Screen::Feeds => "Источники баз",
-            Screen::Health => "Здоровье устройства",
-            Screen::Settings => "Настройки",
+            Screen::Overview => t("Главная", "Home"),
+            Screen::Protection => t("Защита от угроз", "Threat protection"),
+            Screen::Events => t("События", "Events"),
+            Screen::Processes => t("Процессы", "Processes"),
+            Screen::Network => t("Сеть и фаервол", "Network and firewall"),
+            Screen::Scanner => t("Сканер", "Scanner"),
+            Screen::Autorun => t("Автозагрузка", "Autorun"),
+            Screen::Quarantine => t("Карантин", "Quarantine"),
+            Screen::ScanHistory => t("История проверок", "Scan history"),
+            Screen::Feeds => t("Источники баз", "Database sources"),
+            Screen::Health => t("Здоровье устройства", "Device health"),
+            Screen::Settings => t("Настройки", "Settings"),
         }
     }
 
@@ -249,7 +251,7 @@ impl AppState {
         .detach();
 
         #[cfg(windows)]
-        let tray = crate::tray::Tray::start("Heimdall — подключение к службе…").map(|(tray, mut rx)| {
+        let tray = crate::tray::Tray::start(t("Heimdall — подключение к службе…", "Heimdall: connecting to the service…")).map(|(tray, mut rx)| {
             cx.spawn(async move |this, cx| {
                 while let Some(ev) = rx.next().await {
                     let _ = this.update(cx, |s, cx| match ev {
@@ -459,7 +461,9 @@ impl AppState {
         if self.daemon_config.is_none() {
             self.fetch(Fetch::Config, ClientRequest::GetConfig, cx, |s, b| {
                 if let ResponseBody::Config(c) = b {
-                    s.daemon_config = Some(*c);
+                    let mut c = *c;
+                    localize_builtin_feeds(&mut c);
+                    s.daemon_config = Some(c);
                 }
             });
         }
@@ -695,11 +699,11 @@ impl AppState {
 
     pub fn process_action(&mut self, pid: u32, action: ProcessAction, cx: &mut Context<Self>) {
         let verb = match action {
-            ProcessAction::Freeze => "заморожен",
-            ProcessAction::Resume => "возобновлён",
-            ProcessAction::Kill => "завершён",
+            ProcessAction::Freeze => t("заморожен", "frozen"),
+            ProcessAction::Resume => t("возобновлён", "resumed"),
+            ProcessAction::Kill => t("завершён", "ended"),
         };
-        self.act(ClientRequest::ProcessAction { pid, action }, format!("Процесс {pid} {verb}"), cx, |s, cx| {
+        self.act(ClientRequest::ProcessAction { pid, action }, tr!("Процесс {pid} {verb}", "Process {pid} {verb}"), cx, |s, cx| {
             s.fetch_processes(cx);
             s.fetch_details(cx);
         });
@@ -723,8 +727,8 @@ impl AppState {
 
     pub fn block_remote(&mut self, ip: std::net::IpAddr, prefix: Option<u8>, cx: &mut Context<Self>) {
         let text = match prefix {
-            Some(p) => format!("Заблокировано: {ip}/{p}"),
-            None => format!("Заблокировано: {ip}"),
+            Some(p) => tr!("Заблокировано: {ip}/{p}", "Blocked: {ip}/{p}"),
+            None => tr!("Заблокировано: {ip}", "Blocked: {ip}"),
         };
         self.act(ClientRequest::BlockRemote { ip, prefix }, text, cx, |s, cx| {
             s.in_flight.remove(&Fetch::Rules);
@@ -733,7 +737,7 @@ impl AppState {
     }
 
     pub fn unblock_remote(&mut self, ip: std::net::IpAddr, prefix: u8, cx: &mut Context<Self>) {
-        self.act(ClientRequest::UnblockRemote { ip, prefix: Some(prefix) }, format!("Разблокировано: {ip}/{prefix}"), cx, |s, cx| {
+        self.act(ClientRequest::UnblockRemote { ip, prefix: Some(prefix) }, tr!("Разблокировано: {ip}/{prefix}", "Unblocked: {ip}/{prefix}"), cx, |s, cx| {
             s.refresh(cx)
         });
     }
@@ -744,7 +748,7 @@ impl AppState {
     }
 
     pub fn block_app(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let text = format!("Сеть программы «{}» заблокирована", file_name(&path));
+        let text = tr!("Сеть программы «{}» заблокирована", "Network blocked for \"{}\"", file_name(&path));
         self.act(ClientRequest::BlockApp { path }, text, cx, |s, cx| {
             s.in_flight.remove(&Fetch::Rules);
             s.fetch_rules(cx);
@@ -752,7 +756,7 @@ impl AppState {
     }
 
     pub fn unblock_app(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let text = format!("Сеть программы «{}» разблокирована", file_name(&path));
+        let text = tr!("Сеть программы «{}» разблокирована", "Network unblocked for \"{}\"", file_name(&path));
         self.act(ClientRequest::UnblockApp { path }, text, cx, |s, cx| {
             s.in_flight.remove(&Fetch::Rules);
             s.fetch_rules(cx);
@@ -785,20 +789,30 @@ impl AppState {
     }
 
     pub fn cancel_scan(&mut self, cx: &mut Context<Self>) {
-        self.act(ClientRequest::CancelScan, "Проверка остановлена".into(), cx, |_, _| {});
+        self.act(ClientRequest::CancelScan, t("Проверка остановлена", "Scan stopped").into(), cx, |_, _| {});
     }
 
     /// Проверяет один файл и показывает отчёт (экран «Сканер» или детали процесса).
     pub fn scan_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        self.set_notice(format!("Проверка «{name}»…"), false);
+        self.set_notice(tr!("Проверка «{name}»…", "Scanning \"{name}\"…"), false);
         cx.notify();
         let req = ClientRequest::ScanFile { path: path.clone() };
         self.request(req, cx, move |s, result, cx| match result {
             Ok(ResponseBody::ScanReport(report)) => {
                 let (d, m) = report.detection_ratio();
-                let verdict = if d > 0 { format!("сработало {d} из {m} модулей") } else { format!("чисто, {m} из {m} модулей") };
-                s.set_notice(format!("«{name}»: {verdict}"), d > 0);
+                let unchecked = report.archive.as_ref().filter(|a| !a.complete());
+                let verdict = if d > 0 {
+                    tr!("сработало {d} из {m} модулей", "{d} of {m} modules triggered")
+                } else if let Some(a) = unchecked {
+                    // Непрочитанное содержимое — не «чисто».
+                    tr!("угроз не найдено, но архив проверен не полностью: {}", "no threats found, but the archive was not fully checked: {}", a.summary())
+                } else if report.genuine {
+                    t("чисто: файл подписан Microsoft и не изменён", "clean: the file is signed by Microsoft and unmodified").into()
+                } else {
+                    tr!("чисто, {m} из {m} модулей", "clean, {m} of {m} modules")
+                };
+                s.set_notice(tr!("«{name}»: {verdict}", "\"{name}\": {verdict}"), d > 0 || unchecked.is_some());
                 s.file_report = Some((path, *report));
                 // Детали процесса покажут свежий отчёт.
                 s.fetch_details(cx);
@@ -814,7 +828,7 @@ impl AppState {
             files: !folder,
             directories: folder,
             multiple: false,
-            prompt: Some(if folder { "Проверить папку".into() } else { "Проверить файл".into() }),
+            prompt: Some(if folder { t("Проверить папку", "Scan folder").into() } else { t("Проверить файл", "Scan file").into() }),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
@@ -838,7 +852,7 @@ impl AppState {
         self.request(ClientRequest::QuarantineFile { path: path.clone(), alert_id }, cx, move |s, result, cx| {
             match result {
                 Ok(_) => {
-                    s.set_notice(format!("«{name}» перемещён в карантин"), false);
+                    s.set_notice(tr!("«{name}» перемещён в карантин", "\"{name}\" moved to quarantine"), false);
                     if let Some(id) = alert_id
                         && let Some(a) = s.alerts.iter_mut().find(|a| a.id == id)
                     {
@@ -863,7 +877,7 @@ impl AppState {
             match result {
                 Ok(ResponseBody::Quarantine(e)) => {
                     let path = e.first().map(|e| e.original_path.display().to_string()).unwrap_or_default();
-                    s.set_notice(format!("Файл восстановлен: {path}"), false);
+                    s.set_notice(tr!("Файл восстановлен: {path}", "File restored: {path}"), false);
                 }
                 Ok(_) => {}
                 Err(e) => s.set_notice(describe_error(&e), true),
@@ -873,7 +887,7 @@ impl AppState {
     }
 
     pub fn delete_quarantine(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        self.act(ClientRequest::DeleteQuarantine { id }, "Файл удалён навсегда".into(), cx, |s, cx| s.fetch_quarantine(cx));
+        self.act(ClientRequest::DeleteQuarantine { id }, t("Файл удалён навсегда", "File deleted permanently").into(), cx, |s, cx| s.fetch_quarantine(cx));
     }
 
     // ───────────── Инспектор, отчёт, песочница ─────────────
@@ -937,8 +951,8 @@ impl AppState {
             let result = text.and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string()));
             let _ = this.update(cx, |s, cx| {
                 match result {
-                    Ok(()) => s.set_notice(format!("Отчёт сохранён: {}", path.display()), false),
-                    Err(e) => s.set_notice(format!("Не удалось сохранить отчёт: {e}"), true),
+                    Ok(()) => s.set_notice(tr!("Отчёт сохранён: {}", "Report saved: {}", path.display()), false),
+                    Err(e) => s.set_notice(tr!("Не удалось сохранить отчёт: {e}", "Failed to save the report: {e}"), true),
                 }
                 cx.notify();
             });
@@ -951,7 +965,7 @@ impl AppState {
     pub fn run_in_sandbox(&mut self, path: PathBuf, sha256: Sha256, cx: &mut Context<Self>) {
         use heimdall_core::sandbox::{SandboxNetwork, SandboxRequest, SandboxRunner};
         let name = file_name(&path);
-        self.set_notice(format!("«{name}» запускается в песочнице…"), false);
+        self.set_notice(tr!("«{name}» запускается в песочнице…", "Starting \"{name}\" in the sandbox…"), false);
         cx.notify();
         let req = SandboxRequest { sample: path, sha256, network: SandboxNetwork::Disabled, timeout: SANDBOX_TIMEOUT };
         let task = cx.background_executor().spawn(async move { crate::sandbox::WindowsSandboxRunner::new().run(&req) });
@@ -959,8 +973,8 @@ impl AppState {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 match result {
-                    Ok(r) => s.set_notice(format!("Песочница: {}", r.observations.last().cloned().unwrap_or_default()), false),
-                    Err(e) => s.set_notice(format!("Песочница: {e}"), true),
+                    Ok(r) => s.set_notice(tr!("Песочница: {}", "Sandbox: {}", r.observations.last().cloned().unwrap_or_default()), false),
+                    Err(e) => s.set_notice(tr!("Песочница: {e}", "Sandbox: {e}"), true),
                 }
                 cx.notify();
             });
@@ -987,7 +1001,7 @@ impl AppState {
                 }
                 Ok(ResponseBody::VtQueued) => {
                     s.vt_queued.insert(sha256);
-                    s.set_notice("VirusTotal сейчас недоступен или лимит исчерпан: хеш в очереди, результат придёт тревогой", false);
+                    s.set_notice(t("VirusTotal сейчас недоступен или лимит исчерпан: хеш в очереди, результат придёт тревогой", "VirusTotal is unavailable or the quota is used up: the hash is queued and the result will arrive as an event"), false);
                 }
                 Ok(_) => {}
                 Err(e) => s.set_notice(describe_error(&e), true),
@@ -998,11 +1012,11 @@ impl AppState {
 
     pub fn vt_submit(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let name = file_name(&path);
-        self.set_notice(format!("Отправка «{name}» в VirusTotal…"), false);
+        self.set_notice(tr!("Отправка «{name}» в VirusTotal…", "Uploading \"{name}\" to VirusTotal…"), false);
         cx.notify();
         self.act(
             ClientRequest::VtSubmitFile { path, user_confirmed: true },
-            format!("«{name}» отправлен в VirusTotal; результат анализа придёт тревогой через несколько минут"),
+            tr!("«{name}» отправлен в VirusTotal; результат анализа придёт тревогой через несколько минут", "\"{name}\" was uploaded to VirusTotal; the analysis result will arrive as an event in a few minutes"),
             cx,
             |_, _| {},
         );
@@ -1027,7 +1041,7 @@ impl AppState {
     pub fn set_vt_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let Some(mut cfg) = self.daemon_config.clone() else { return };
         cfg.virustotal.enabled = enabled;
-        let text = if enabled { "VirusTotal включён" } else { "VirusTotal выключен" };
+        let text = if enabled { t("VirusTotal включён", "VirusTotal turned on") } else { t("VirusTotal выключен", "VirusTotal turned off") };
         self.act(ClientRequest::SetConfig(Box::new(cfg)), text.into(), cx, |s, cx| {
             s.daemon_config = None;
             s.in_flight.remove(&Fetch::Status);
@@ -1037,7 +1051,7 @@ impl AppState {
 
     /// Очистка журнала событий. Служба оставит в нём запись об очистке.
     pub fn clear_alerts(&mut self, cx: &mut Context<Self>) {
-        self.act(ClientRequest::ClearAlerts, "История событий очищена".into(), cx, |s, cx| {
+        self.act(ClientRequest::ClearAlerts, t("История событий очищена", "Event history cleared").into(), cx, |s, cx| {
             s.selected_alert = None;
             s.in_flight.remove(&Fetch::Alerts);
             s.in_flight.remove(&Fetch::Status);
@@ -1048,7 +1062,7 @@ impl AppState {
 
     /// Очистка журнала проверок; итог последней проверки забывается вместе с ним.
     pub fn clear_scan_history(&mut self, cx: &mut Context<Self>) {
-        self.act(ClientRequest::ClearScanHistory, "История проверок очищена".into(), cx, |s, cx| {
+        self.act(ClientRequest::ClearScanHistory, t("История проверок очищена", "Scan history cleared").into(), cx, |s, cx| {
             s.scan_history.clear();
             if s.scan_job.as_ref().is_some_and(|j| !j.state.is_active()) {
                 s.scan_job = None;
@@ -1065,11 +1079,11 @@ impl AppState {
         if !self.autorun_pending.insert(key.clone()) {
             return;
         }
-        let leaf = crate::format::task_leaf(&entry.name).to_owned();
+        let leaf = crate::format::task_leaf(entry.display_name()).to_owned();
         let ok = match action {
-            AutorunAction::Enable => format!("«{leaf}» снова запускается при входе"),
-            AutorunAction::Disable => format!("«{leaf}» больше не запускается при входе"),
-            AutorunAction::Delete => format!("«{leaf}» убрана из автозагрузки"),
+            AutorunAction::Enable => tr!("«{leaf}» снова запускается при входе", "\"{leaf}\" runs at sign-in again"),
+            AutorunAction::Disable => tr!("«{leaf}» больше не запускается при входе", "\"{leaf}\" no longer runs at sign-in"),
+            AutorunAction::Delete => tr!("«{leaf}» убрана из автозагрузки", "\"{leaf}\" removed from autorun"),
         };
         let req = ClientRequest::EditAutorun { location: entry.location.clone(), name: entry.name.clone(), action };
         cx.notify();
@@ -1083,7 +1097,7 @@ impl AppState {
 
     /// Скрывает показанные изменения автозагрузки (эталон не меняется).
     pub fn clear_autorun_history(&mut self, cx: &mut Context<Self>) {
-        self.act(ClientRequest::ClearAutorunHistory, "История автозагрузки очищена".into(), cx, |s, cx| {
+        self.act(ClientRequest::ClearAutorunHistory, t("История автозагрузки очищена", "Autorun history cleared").into(), cx, |s, cx| {
             s.baseline.clear();
             s.in_flight.remove(&Fetch::Baseline);
             s.fetch_baseline(cx);
@@ -1091,13 +1105,13 @@ impl AppState {
     }
 
     pub fn accept_baseline(&mut self, cx: &mut Context<Self>) {
-        self.act(ClientRequest::AcceptBaseline, "Текущая автозагрузка принята как эталон".into(), cx, |s, cx| {
+        self.act(ClientRequest::AcceptBaseline, t("Текущая автозагрузка принята как эталон", "Current autorun accepted as the baseline").into(), cx, |s, cx| {
             s.fetch_baseline(cx)
         });
     }
 
     pub fn update_feeds(&mut self, cx: &mut Context<Self>) {
-        self.act(ClientRequest::UpdateFeedsNow, "Обновление фидов запущено".into(), cx, |_, _| {});
+        self.act(ClientRequest::UpdateFeedsNow, t("Обновление фидов запущено", "Feed update started").into(), cx, |_, _| {});
     }
 
     fn feed_name(&self, id: &str) -> String {
@@ -1109,7 +1123,7 @@ impl AppState {
 
     pub fn set_feed_enabled(&mut self, id: String, enabled: bool, cx: &mut Context<Self>) {
         let name = self.feed_name(&id);
-        let text = if enabled { format!("«{name}» включён") } else { format!("«{name}» выключен, его записи удалены") };
+        let text = if enabled { tr!("«{name}» включён", "\"{name}\" turned on") } else { tr!("«{name}» выключен, его записи удалены", "\"{name}\" turned off, its records removed") };
         self.update_daemon_config(text, cx, |d| {
             if let Some(s) = d.feeds.sources.iter_mut().find(|s| s.id == id) {
                 s.enabled = enabled;
@@ -1118,12 +1132,12 @@ impl AppState {
     }
 
     pub fn add_feed(&mut self, source: heimdall_core::config::FeedSource, cx: &mut Context<Self>) {
-        let text = format!("Источник «{}» добавлен, загрузка начнётся в течение минуты", source.name);
+        let text = tr!("Источник «{}» добавлен, загрузка начнётся в течение минуты", "Source \"{}\" added; the download starts within a minute", source.name);
         self.update_daemon_config(text, cx, |d| d.feeds.sources.push(source));
     }
 
     pub fn remove_feed(&mut self, id: String, cx: &mut Context<Self>) {
-        let text = format!("Источник «{}» удалён", self.feed_name(&id));
+        let text = tr!("Источник «{}» удалён", "Source \"{}\" removed", self.feed_name(&id));
         self.update_daemon_config(text, cx, |d| d.feeds.sources.retain(|s| s.id != id || s.builtin));
     }
 
@@ -1133,7 +1147,7 @@ impl AppState {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Импортировать".into()),
+            prompt: Some(t("Импортировать", "Import").into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
@@ -1145,12 +1159,12 @@ impl AppState {
 
     pub fn import_feed(&mut self, source_id: String, path: PathBuf, cx: &mut Context<Self>) {
         let name = self.feed_name(&source_id);
-        self.set_notice(format!("«{name}»: проверка файла…"), false);
+        self.set_notice(tr!("«{name}»: проверка файла…", "\"{name}\": checking the file…"), false);
         cx.notify();
         self.request(ClientRequest::ImportFeedFile { source_id, path }, cx, move |s, result, cx| {
             match result {
                 Ok(ResponseBody::FeedImported { items }) => {
-                    s.set_notice(format!("«{name}»: загружено из файла — {}", crate::format::count(items)), false)
+                    s.set_notice(tr!("«{name}»: загружено из файла — {}", "\"{name}\": loaded from file: {}", crate::format::count(items)), false)
                 }
                 Ok(_) => {}
                 Err(e) => s.set_notice(describe_error(&e), true),
@@ -1161,19 +1175,40 @@ impl AppState {
     }
 
     pub fn set_feed_key(&mut self, source_id: String, key: String, cx: &mut Context<Self>) {
-        let text = if key.is_empty() { format!("Ключ «{source_id}» удалён") } else { format!("Ключ «{source_id}» сохранён") };
+        let text = if key.is_empty() { tr!("Ключ «{source_id}» удалён", "Key \"{source_id}\" removed") } else { tr!("Ключ «{source_id}» сохранён", "Key \"{source_id}\" saved") };
         self.act(ClientRequest::SetFeedAuthKey { source_id, key: SecretString::new(key) }, text, cx, |_, _| {});
     }
 
     pub fn set_vt_key(&mut self, key: String, cx: &mut Context<Self>) {
-        let text = if key.is_empty() { "Ключ VirusTotal удалён" } else { "Ключ VirusTotal сохранён" };
+        let text = if key.is_empty() { t("Ключ VirusTotal удалён", "VirusTotal key removed") } else { t("Ключ VirusTotal сохранён", "VirusTotal key saved") };
         self.act(ClientRequest::VtSetApiKey { api_key: SecretString::new(key) }, text.into(), cx, |_, _| {});
+    }
+
+    /// Язык интерфейса: применяется сразу ко всем окнам и уведомлениям и передаётся
+    /// службе, чтобы её тревоги и ответы шли на том же языке.
+    pub fn set_language(&mut self, pref: heimdall_core::i18n::LanguagePref, cx: &mut Context<Self>) {
+        self.update_ui_config(cx, |u| u.language = pref);
+        let lang = pref.resolve();
+        heimdall_core::i18n::set(lang);
+        if let Some(c) = &mut self.daemon_config {
+            localize_builtin_feeds(c);
+        }
+        self.update_tray();
+        if matches!(self.connection, Connection::Online { .. }) {
+            self.request(ClientRequest::SetLanguage { lang }, cx, |s, result, cx| {
+                // Списки модулей и баз приходят от службы уже переведёнными.
+                if result.is_ok() {
+                    s.refresh(cx);
+                }
+            });
+        }
+        cx.refresh_windows();
     }
 
     pub fn update_ui_config(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut UiConfig)) {
         change(&mut self.ui_config);
         if let Err(e) = crate::config::save(&self.ui_config) {
-            self.set_notice(format!("Не удалось сохранить настройки: {e}"), true);
+            self.set_notice(tr!("Не удалось сохранить настройки: {e}", "Failed to save settings: {e}"), true);
         }
         cx.notify();
     }
@@ -1262,10 +1297,15 @@ impl AppState {
         if self.window_open() || job.state != ScanJobState::Completed || job.findings_total > 0 {
             return;
         }
+        let mut body = tr!("Проверено файлов: {}. Угроз не найдено.", "Files scanned: {}. No threats found.", job.scanned);
+        if job.unchecked_total > 0 {
+            body.push(' ');
+            body.push_str(&tr!("Архивов, проверенных не полностью: {}.", "Archives not fully checked: {}.", job.unchecked_total));
+        }
         cx.show_system_notification(SystemNotification {
             tag: format!("scan-{}", job.id).into(),
-            title: "Проверка завершена".into(),
-            body: format!("Проверено файлов: {}. Угроз не найдено.", job.scanned).into(),
+            title: t("Проверка завершена", "Scan finished").into(),
+            body: body.into(),
             actions: Vec::new(),
         });
     }
@@ -1295,15 +1335,15 @@ impl AppState {
                 let window_open = self.window_open();
                 self.request(ClientRequest::ProcessAction { pid, action: ProcessAction::Freeze }, cx, move |s, result, cx| {
                     let (text, error) = match result {
-                        Ok(_) => (format!("Процесс {pid} заморожен. Решите, что с ним делать, в разделе «Процессы»."), false),
-                        Err(e) => (format!("Не удалось заморозить процесс {pid}: {}", describe_error(&e)), true),
+                        Ok(_) => (tr!("Процесс {pid} заморожен. Решите, что с ним делать, в разделе «Процессы».", "Process {pid} is frozen. Decide what to do with it in Processes."), false),
+                        Err(e) => (tr!("Не удалось заморозить процесс {pid}: {}", "Failed to freeze process {pid}: {}", describe_error(&e)), true),
                     };
                     if window_open {
                         s.set_notice(text, error);
                     } else {
                         cx.show_system_notification(SystemNotification {
                             tag: format!("{id}-result").into(),
-                            title: if error { "Действие не выполнено" } else { "Процесс заморожен" }.into(),
+                            title: if error { t("Действие не выполнено", "Action failed") } else { t("Процесс заморожен", "Process frozen") }.into(),
                             body: text.into(),
                             actions: vec![],
                         });
@@ -1321,13 +1361,13 @@ impl AppState {
 /// Уведомление о тревоге. «Завершить» здесь сознательно нет: необратимое действие —
 /// только в окне, с подтверждением. Заморозка обратима.
 fn alert_notification(alert: &SecurityAlert) -> SystemNotification {
-    let mut actions = vec![SystemNotificationAction { id: "open".into(), label: "Открыть".into() }];
+    let mut actions = vec![SystemNotificationAction { id: "open".into(), label: t("Открыть", "Open").into() }];
     if alert.pid.is_some() && alert.actions.contains(&AlertAction::Freeze) {
-        actions.push(SystemNotificationAction { id: "freeze".into(), label: "Заморозить".into() });
+        actions.push(SystemNotificationAction { id: "freeze".into(), label: t("Заморозить", "Freeze").into() });
     }
     let mut body = alert.details.clone();
     if let Some(score) = alert.risk_score {
-        body = format!("Риск {score}. {body}");
+        body = tr!("Риск {score}. {body}", "Risk {score}. {body}");
     }
     SystemNotification {
         tag: alert.id.to_string().into(),
@@ -1339,13 +1379,13 @@ fn alert_notification(alert: &SecurityAlert) -> SystemNotification {
 
 fn tray_tooltip(conn: &Connection, status: Option<&DaemonStatus>) -> String {
     match (conn, status) {
-        (Connection::Offline, _) => "Heimdall — служба недоступна".into(),
-        (Connection::Connecting, _) | (_, None) => "Heimdall — подключение…".into(),
+        (Connection::Offline, _) => t("Heimdall — служба недоступна", "Heimdall: service unavailable").into(),
+        (Connection::Connecting, _) | (_, None) => t("Heimdall — подключение…", "Heimdall: connecting…").into(),
         (Connection::Online { .. }, Some(st)) => {
-            let state = if st.protection_active { "защита активна" } else { "защита выключена" };
+            let state = if st.protection_active { t("защита активна", "protection active") } else { t("защита выключена", "protection off") };
             match st.unacknowledged_alerts {
                 0 => format!("Heimdall — {state}"),
-                n => format!("Heimdall — {state}, тревог: {n}"),
+                n => tr!("Heimdall — {state}, тревог: {n}", "Heimdall: {state}, alerts: {n}"),
             }
         }
     }
@@ -1354,12 +1394,12 @@ fn tray_tooltip(conn: &Connection, status: Option<&DaemonStatus>) -> String {
 pub fn describe_error(e: &ClientError) -> String {
     match e {
         ClientError::Daemon(IpcError::PermissionDenied { required: Privilege::Admin }) => {
-            "Нужны права администратора: запустите Heimdall от имени администратора".into()
+            t("Нужны права администратора: запустите Heimdall от имени администратора", "Administrator rights are required: run Heimdall as administrator").into()
         }
         ClientError::Daemon(IpcError::PermissionDenied { .. }) => {
-            "Недостаточно прав: служба разрешает это действие только для ваших процессов".into()
+            t("Недостаточно прав: служба разрешает это действие только для ваших процессов", "Insufficient rights: the service allows this only for your own processes").into()
         }
-        ClientError::Daemon(IpcError::NotImplemented) => "Эта функция ещё не реализована в службе".into(),
+        ClientError::Daemon(IpcError::NotImplemented) => t("Эта функция ещё не реализована в службе", "This feature is not implemented in the service yet").into(),
         other => other.to_string(),
     }
 }
@@ -1396,6 +1436,17 @@ pub fn run(ui_config: UiConfig, themes: ThemeRegistry, start_in_tray: bool) {
             }
         });
     });
+}
+
+/// Названия встроенных источников задаёт код: служба сохраняет их на своём языке,
+/// а интерфейс показывает на текущем.
+fn localize_builtin_feeds(cfg: &mut heimdall_core::config::DaemonConfig) {
+    let defaults = heimdall_core::config::FeedSource::builtin_defaults();
+    for s in cfg.feeds.sources.iter_mut().filter(|s| s.builtin) {
+        if let Some(d) = defaults.iter().find(|d| d.id == s.id) {
+            s.name.clone_from(&d.name);
+        }
+    }
 }
 
 #[cfg(test)]

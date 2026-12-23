@@ -17,6 +17,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use heimdall_core::config::ThemeSelection;
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 pub use heimdall_core::theme::{Appearance, ThemeFamily};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -89,9 +91,9 @@ impl Rgba {
             3 => format!("{}ff", expand(hex)),
             6 => format!("{hex}ff"),
             8 => hex.to_owned(),
-            _ => return Err(format!("некорректный цвет {s:?}: ожидается #rrggbb или #rrggbbaa")),
+            _ => return Err(tr!("некорректный цвет {s:?}: ожидается #rrggbb или #rrggbbaa", "invalid color {s:?}: expected #rrggbb or #rrggbbaa")),
         };
-        u32::from_str_radix(&full, 16).map(Self).map_err(|_| format!("некорректный цвет {s:?}"))
+        u32::from_str_radix(&full, 16).map(Self).map_err(|_| tr!("некорректный цвет {s:?}", "invalid color {s:?}"))
     }
 }
 
@@ -555,9 +557,9 @@ impl PartialVariant {
     fn resolve(&self, appearance: Appearance, id: String, name: String) -> Result<Theme, String> {
         let base = match &self.extends {
             Some(parent) => {
-                let v = builtin_variant(parent).ok_or_else(|| format!("неизвестная базовая тема {parent:?}"))?;
+                let v = builtin_variant(parent).ok_or_else(|| tr!("неизвестная базовая тема {parent:?}", "unknown base theme {parent:?}"))?;
                 if v.appearance != appearance {
-                    return Err(format!("{parent:?} — тема другой яркости"));
+                    return Err(tr!("{parent:?} — тема другой яркости", "{parent:?} is a theme of a different brightness"));
                 }
                 v.colors
             }
@@ -594,10 +596,10 @@ impl CustomTheme {
         };
         let id = file.id.trim().to_owned();
         if id.is_empty() || builtin_variant(&id).is_some() {
-            return Err(format!("id {id:?} пуст или совпадает со встроенной темой"));
+            return Err(tr!("id {id:?} пуст или совпадает со встроенной темой", "id {id:?} is empty or matches a built-in theme"));
         }
         if file.dark.is_none() && file.light.is_none() {
-            return Err("нужна хотя бы одна секция [dark] или [light]".into());
+            return Err(t("нужна хотя бы одна секция [dark] или [light]", "at least one [dark] or [light] section is required").into());
         }
         let make = |v: &Option<PartialVariant>, a: Appearance, suffix: &str| {
             v.as_ref()
@@ -657,7 +659,7 @@ impl ThemeRegistry {
             // Темы — маленькие файлы; лимит защищает от случайно положенного гигабайтного JSON.
             let meta_ok = std::fs::metadata(&path).map(|m| m.len() <= 256 * 1024).unwrap_or(false);
             if !meta_ok {
-                reg.errors.push(ThemeLoadError::Invalid { path, message: "файл больше 256 КБ".into() });
+                reg.errors.push(ThemeLoadError::Invalid { path, message: t("файл больше 256 КБ", "the file is larger than 256 KB").into() });
                 continue;
             }
             match std::fs::read_to_string(&path) {
@@ -667,8 +669,8 @@ impl ThemeRegistry {
                         for v in theme.dark.iter().chain(theme.light.iter()) {
                             let ratio = v.colors.text_primary.contrast(v.colors.bg_surface);
                             if ratio < MIN_TEXT_CONTRAST {
-                                reg.warnings.push(format!(
-                                    "{}: контраст text_primary/bg_surface {ratio:.2} < {MIN_TEXT_CONTRAST}",
+                                reg.warnings.push(tr!(
+                                    "{}: контраст text_primary/bg_surface {ratio:.2} < {MIN_TEXT_CONTRAST}", "{}: text_primary/bg_surface contrast {ratio:.2} < {MIN_TEXT_CONTRAST}",
                                     v.id
                                 ));
                             }
@@ -677,7 +679,7 @@ impl ThemeRegistry {
                     }
                     Ok(theme) => reg.errors.push(ThemeLoadError::Invalid {
                         path,
-                        message: format!("повторяющийся id {:?}", theme.id),
+                        message: tr!("повторяющийся id {:?}", "duplicate id {:?}", theme.id),
                     }),
                     Err(message) => reg.errors.push(ThemeLoadError::Invalid { path, message }),
                 },

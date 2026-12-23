@@ -14,6 +14,8 @@ use crate::icons::{icon, Icon};
 use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone, SCROLLBAR_GUTTER};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 const ROW_H: f32 = 58.;
 /// Сколько записей без файла перечислить в предупреждении.
 const MISSING_SHOWN: usize = 3;
@@ -41,10 +43,10 @@ impl Filter {
 
     fn label(self) -> &'static str {
         match self {
-            Filter::Programs => "Программы",
-            Filter::Tasks => "Задания",
-            Filter::Services => "Службы",
-            Filter::Missing => "Нет файла",
+            Filter::Programs => t("Программы", "Programs"),
+            Filter::Tasks => t("Задания", "Tasks"),
+            Filter::Services => t("Службы", "Services"),
+            Filter::Missing => t("Нет файла", "Missing file"),
         }
     }
 
@@ -104,7 +106,7 @@ fn sorted(items: &[AutorunItem]) -> Vec<AutorunItem> {
         AutorunClass::ScheduledTask => 1,
         AutorunClass::Service => 2,
     };
-    v.sort_by_cached_key(|i| (rank(i.entry.location.class()), !i.missing, format::task_leaf(&i.entry.name).to_lowercase()));
+    v.sort_by_cached_key(|i| (rank(i.entry.location.class()), !i.missing, format::task_leaf(i.entry.display_name()).to_lowercase()));
     v
 }
 
@@ -114,7 +116,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
     let changes = state.baseline.len();
 
     let mut tabs = widgets::segmented(c);
-    for (tab, label) in [(Tab::Entries, format!("Записи · {}", items.len())), (Tab::History, format!("История изменений · {changes}"))] {
+    for (tab, label) in [(Tab::Entries, tr!("Записи · {}", "Entries · {}", items.len())), (Tab::History, tr!("История изменений · {changes}", "Change history · {changes}"))] {
         tabs = tabs.child(widgets::segment(c, SharedString::from(format!("autorun-tab-{tab:?}")), label, ui.tab == tab).on_click(
             cx.listener(move |this, _, _, cx| {
                 this.autorun.tab = tab;
@@ -137,13 +139,13 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
     let body: AnyElement = match ui.tab {
         Tab::Entries => {
             let disabled = items.iter().filter(|i| i.entry.disabled).count();
-            header = header.when(disabled > 0, |d| d.child(widgets::badge(c, Tone::Neutral, format!("выключено: {disabled}"))));
+            header = header.when(disabled > 0, |d| d.child(widgets::badge(c, Tone::Neutral, tr!("выключено: {disabled}", "disabled: {disabled}"))));
             entries(ui, c, state, items, cx)
         }
         Tab::History => {
             header = header
                 .when(changes > 0, |d| {
-                    d.child(widgets::small_button_icon(c, "baseline-accept", Icon::CheckCircle, "Принять как эталон…", Tone::Neutral).on_click(
+                    d.child(widgets::small_button_icon(c, "baseline-accept", Icon::CheckCircle, t("Принять как эталон…", "Accept as baseline…"), Tone::Neutral).on_click(
                         cx.listener(move |this, _, _, cx| {
                             this.confirm = Some(Confirm::AcceptBaseline { changes });
                             cx.notify();
@@ -151,7 +153,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
                     ))
                 })
                 .when(changes > 0, |d| {
-                    d.child(widgets::small_button_icon(c, "autorun-clear", Icon::Trash, "Очистить историю", Tone::Neutral).on_click(
+                    d.child(widgets::small_button_icon(c, "autorun-clear", Icon::Trash, t("Очистить историю", "Clear history"), Tone::Neutral).on_click(
                         cx.listener(|this, _, _, cx| this.request_clear(ClearTarget::AutorunHistory, cx)),
                     ))
                 });
@@ -204,10 +206,10 @@ fn entries(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[AutorunIt
         );
     }
     let hint = match filter {
-        Filter::Services => "Службы только показываются: их отключение может сломать Windows или драйверы.",
-        Filter::Tasks => "Задания Microsoft можно выключить, но не удалить.",
-        _ if !ui.elevated => "Записи для всех пользователей меняются только в окне, запущенном от имени администратора.",
-        _ => "Выключенная запись остаётся на месте — её можно включить обратно. Так же работает Диспетчер задач.",
+        Filter::Services => t("Службы только показываются: их отключение может сломать Windows или драйверы.", "Services are shown only: disabling them can break Windows or drivers."),
+        Filter::Tasks => t("Задания Microsoft можно выключить, но не удалить.", "Microsoft tasks can be disabled but not deleted."),
+        _ if !ui.elevated => t("Записи для всех пользователей меняются только в окне, запущенном от имени администратора.", "Entries for all users can only be changed in a window run as administrator."),
+        _ => t("Выключенная запись остаётся на месте — её можно включить обратно. Так же работает Диспетчер задач.", "A disabled entry stays in place and can be turned back on, the same way Task Manager does it."),
     };
     let toolbar = div()
         .flex()
@@ -221,11 +223,11 @@ fn entries(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[AutorunIt
         .child(div().text_xs().text_color(c.text_muted).child(hint));
 
     if state.autorun.is_none() {
-        return div().flex().flex_col().flex_1().min_h_0().child(toolbar).child(widgets::empty_state(c, "Загрузка…")).into_any_element();
+        return div().flex().flex_col().flex_1().min_h_0().child(toolbar).child(widgets::empty_state(c, t("Загрузка…", "Loading…"))).into_any_element();
     }
     let rows: Rc<Vec<AutorunItem>> = Rc::new(sorted(items).into_iter().filter(|i| filter.accepts(i)).collect());
     let body: AnyElement = if rows.is_empty() {
-        widgets::empty_state(c, "Здесь записей нет")
+        widgets::empty_state(c, t("Здесь записей нет", "No entries here"))
     } else {
         let list_rows = Rc::clone(&rows);
         let colors = *c;
@@ -263,20 +265,20 @@ fn class_icon(l: &AutorunLocation) -> Icon {
 
 /// Короткое «где» для строки списка.
 fn short_location(i: &AutorunItem) -> String {
-    let whose = if i.owner_sid.is_some() { "пользователь" } else { "все пользователи" };
+    let whose = if i.owner_sid.is_some() { t("пользователь", "user") } else { t("все пользователи", "all users") };
     match &i.entry.location {
         AutorunLocation::Registry { key } => {
             let lower = key.to_ascii_lowercase();
             let leaf = key.rsplit('\\').next().unwrap_or(key);
-            let bits = if lower.contains(r"\wow6432node\") { " (32-бит)" } else { "" };
-            format!("Реестр · {leaf}{bits} · {whose}")
+            let bits = if lower.contains(r"\wow6432node\") { t(" (32-бит)", " (32-bit)") } else { "" };
+            tr!("Реестр · {leaf}{bits} · {whose}", "Registry · {leaf}{bits} · {whose}")
         }
-        AutorunLocation::StartupFolder { .. } => format!("Папка автозагрузки · {whose}"),
+        AutorunLocation::StartupFolder { .. } => tr!("Папка автозагрузки · {whose}", "Startup folder · {whose}"),
         AutorunLocation::ScheduledTask => match format::task_folder(&i.entry.name) {
-            Some(f) => format!("Планировщик · {}", f.trim_matches('\\')),
-            None => "Планировщик".into(),
+            Some(f) => tr!("Планировщик · {}", "Scheduler · {}", f.trim_matches('\\')),
+            None => t("Планировщик", "Scheduler").into(),
         },
-        AutorunLocation::Service => "Служба".into(),
+        AutorunLocation::Service => t("Служба", "Service").into(),
     }
 }
 
@@ -356,10 +358,10 @@ fn entry_row(ui: &AutorunUi, c: &ThemeColors, i: &AutorunItem, ix: usize, select
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(if e.disabled { c.text_muted } else { c.text_primary })
-                                .child(format::task_leaf(&e.name).to_owned()),
+                                .child(format::task_leaf(e.display_name()).to_owned()),
                         )
-                        .when(i.missing, |d| d.child(widgets::badge(c, Tone::Warn, "Файл не найден")))
-                        .when(e.disabled, |d| d.child(widgets::badge(c, Tone::Neutral, "Выключено"))),
+                        .when(i.missing, |d| d.child(widgets::badge(c, Tone::Warn, t("Файл не найден", "File not found"))))
+                        .when(e.disabled, |d| d.child(widgets::badge(c, Tone::Neutral, t("Выключено", "Disabled")))),
                 )
                 .child(div().min_w_0().truncate().text_xs().text_color(c.text_muted).child(format!("{} · {}", short_location(i), e.command))),
         )
@@ -380,7 +382,7 @@ fn details_panel(ui: &AutorunUi, c: &ThemeColors, state: &AppState, i: &AutorunI
     if ui.can_edit(i) && !busy {
         if caps.toggle {
             let (label, action, ic) =
-                if e.disabled { ("Включить", AutorunAction::Enable, Icon::Check) } else { ("Выключить", AutorunAction::Disable, Icon::Stop) };
+                if e.disabled { (t("Включить", "Enable"), AutorunAction::Enable, Icon::Check) } else { (t("Выключить", "Disable"), AutorunAction::Disable, Icon::Stop) };
             let entry = e.clone();
             actions = actions.child(widgets::small_button_icon(c, "autorun-panel-toggle", ic, label, Tone::Neutral).on_click(cx.listener(
                 move |this, _, _, cx| this.state.update(cx, |s, cx| s.edit_autorun(&entry, action, cx)),
@@ -388,7 +390,7 @@ fn details_panel(ui: &AutorunUi, c: &ThemeColors, state: &AppState, i: &AutorunI
         }
         if caps.delete {
             let entry = e.clone();
-            actions = actions.child(widgets::small_button_solid(c, "autorun-panel-delete", Icon::Trash, "Убрать из автозагрузки", Tone::Danger).on_click(
+            actions = actions.child(widgets::small_button_solid(c, "autorun-panel-delete", Icon::Trash, t("Убрать из автозагрузки", "Remove from autorun"), Tone::Danger).on_click(
                 cx.listener(move |this, _, _, cx| {
                     this.confirm = Some(Confirm::DeleteAutorun { entry: Box::new(entry.clone()) });
                     cx.notify();
@@ -398,13 +400,13 @@ fn details_panel(ui: &AutorunUi, c: &ThemeColors, state: &AppState, i: &AutorunI
     }
     let note: Option<&str> = if !caps.toggle && !caps.delete {
         Some(match e.location {
-            AutorunLocation::Service => "Службы только показываются: их отключение может сломать Windows или драйверы.",
-            _ => "Системная точка автозапуска (вход в систему, отладчики, библиотеки) — менять её из Heimdall нельзя.",
+            AutorunLocation::Service => t("Службы только показываются: их отключение может сломать Windows или драйверы.", "Services are shown only: disabling them can break Windows or drivers."),
+            _ => t("Системная точка автозапуска (вход в систему, отладчики, библиотеки) — менять её из Heimdall нельзя.", "A system autorun point (sign-in, debuggers, libraries): it cannot be changed from Heimdall."),
         })
     } else if busy {
-        Some("Изменяется…")
+        Some(t("Изменяется…", "Changing…"))
     } else if !ui.can_edit(i) {
-        Some("Запись для всех пользователей: менять её можно, запустив Heimdall от имени администратора.")
+        Some(t("Запись для всех пользователей: менять её можно, запустив Heimdall от имени администратора.", "An entry for all users: run Heimdall as administrator to change it."))
     } else {
         None
     };
@@ -417,7 +419,7 @@ fn details_panel(ui: &AutorunUi, c: &ThemeColors, state: &AppState, i: &AutorunI
                 .items_center()
                 .gap_2()
                 .child(widgets::icon_tile(c, class_icon(&e.location), if i.missing { Tone::Warn } else { Tone::Info }, 32.))
-                .child(div().flex_1().min_w_0().child(widgets::heading(c, format::task_leaf(&e.name).to_owned()).truncate()))
+                .child(div().flex_1().min_w_0().child(widgets::heading(c, format::task_leaf(e.display_name()).to_owned()).truncate()))
                 .child(close),
         )
         .when(i.missing, |d| {
@@ -430,7 +432,7 @@ fn details_panel(ui: &AutorunUi, c: &ThemeColors, state: &AppState, i: &AutorunI
                     .bg(c.status_warn.with_alpha(0.1))
                     .child(icon(Icon::AlertTriangle, 16., c.status_warn))
                     .child(div().flex_1().min_w_0().text_xs().text_color(c.text_primary).child(
-                        "Файла программы больше нет: вероятно, её удалили, а запись осталась. Запись можно убрать.",
+                        t("Файла программы больше нет: вероятно, её удалили, а запись осталась. Запись можно убрать.", "The program file is gone: it was probably removed while the entry stayed. You can remove the entry."),
                     )),
             )
         })
@@ -443,9 +445,9 @@ fn details_panel(ui: &AutorunUi, c: &ThemeColors, state: &AppState, i: &AutorunI
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .child(widgets::field(c, "Состояние", if e.disabled { "Выключено" } else { "Включено" }))
+                .child(widgets::field(c, t("Состояние", "State"), if e.disabled { t("Выключено", "Disabled") } else { t("Включено", "Enabled") }))
                 .child(entry_fields(c, e))
-                .children(e.image_path.clone().map(|p| widgets::field(c, "Файл", p))),
+                .children(e.image_path.clone().map(|p| widgets::field(c, t("Файл", "File"), p))),
         )
         .children(note.map(|n| widgets::muted(c, n).text_xs()))
         .child(actions)
@@ -462,7 +464,7 @@ fn missing_banner(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[Au
     for (n, i) in missing.iter().take(MISSING_SHOWN).enumerate() {
         let e = &i.entry;
         let busy = state.autorun_pending.contains(&e.key());
-        let mut remove = widgets::small_button_icon(c, ("autorun-missing-remove", n), Icon::Trash, "Убрать", Tone::Neutral);
+        let mut remove = widgets::small_button_icon(c, ("autorun-missing-remove", n), Icon::Trash, t("Убрать", "Remove"), Tone::Neutral);
         if ui.can_edit(i) && !busy {
             let entry = e.clone();
             // Файла нет — запускать нечего: убираем без лишнего вопроса.
@@ -484,7 +486,7 @@ fn missing_banner(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[Au
                         .text_sm()
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(c.text_primary)
-                        .child(format::task_leaf(&e.name).to_owned()),
+                        .child(format::task_leaf(e.display_name()).to_owned()),
                 )
                 .child(div().flex_1().min_w_0().child(widgets::path_line(c, e.image_path.clone().unwrap_or_default())))
                 .child(remove),
@@ -494,7 +496,7 @@ fn missing_banner(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[Au
     let admin_only = missing.iter().any(|i| !ui.can_edit(i));
     // В низком окне предупреждение свёрнуто в одну строку: место нужно списку.
     let open = ui.banner_open.unwrap_or(tall);
-    let fold = widgets::link(c, "autorun-missing-fold", if open { "Свернуть" } else { "Показать" }).on_click(cx.listener(move |this, _, _, cx| {
+    let fold = widgets::link(c, "autorun-missing-fold", if open { t("Свернуть", "Collapse") } else { t("Показать", "Show") }).on_click(cx.listener(move |this, _, _, cx| {
         this.autorun.banner_open = Some(!open);
         cx.notify();
     }));
@@ -516,18 +518,18 @@ fn missing_banner(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[Au
                             .flex_1()
                             .min_w_0()
                             .child(widgets::heading(c, if missing.len() == 1 {
-                                "Программы из автозагрузки больше нет".to_owned()
+                                t("Программы из автозагрузки больше нет", "An autorun program no longer exists").to_owned()
                             } else {
-                                format!("Программ из автозагрузки больше нет: {}", missing.len())
+                                tr!("Программ из автозагрузки больше нет: {}", "Autorun programs that no longer exist: {}", missing.len())
                             }))
                             .when(open, |d| {
                                 d.child(div().text_xs().text_color(c.text_muted).child(
-                                    "Файлы удалены, а записи остались. Они ничего не запускают — их можно убрать.",
+                                    t("Файлы удалены, а записи остались. Они ничего не запускают — их можно убрать.", "The files were removed but the entries remain. They run nothing and can be removed."),
                                 ))
                             }),
                     )
                     .when(rest > 0 && open, |d| {
-                        d.child(widgets::link(c, "autorun-missing-all", format!("Все ({})", missing.len())).on_click(cx.listener(
+                        d.child(widgets::link(c, "autorun-missing-all", tr!("Все ({})", "All ({})", missing.len())).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.autorun.tab = Tab::Entries;
                                 this.autorun.filter = Filter::Missing;
@@ -539,7 +541,7 @@ fn missing_banner(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[Au
             )
             .when(open, |d| d.child(rows))
             .when(open && admin_only, |d| {
-                d.child(widgets::muted(c, "Записи для всех пользователей убираются из окна, запущенного от имени администратора.").text_xs())
+                d.child(widgets::muted(c, t("Записи для всех пользователей убираются из окна, запущенного от имени администратора.", "Entries for all users are removed from a window run as administrator.")).text_xs())
             })
             .into_any_element(),
     )
@@ -551,8 +553,8 @@ fn history(ui: &AutorunUi, c: &ThemeColors, state: &AppState) -> AnyElement {
     let now = now();
     let note = div().px_4().pt_3().child(widgets::muted(
         c,
-        "Эталон — снимок автозагрузки. Новые, изменённые и пропавшие записи показываются здесь. «Очистить историю» \
-         скрывает показанное, «Принять как эталон» (нужны права администратора) делает текущее состояние нормой.",
+        t("Эталон — снимок автозагрузки. Новые, изменённые и пропавшие записи показываются здесь. «Очистить историю» \
+         скрывает показанное, «Принять как эталон» (нужны права администратора) делает текущее состояние нормой.", "The baseline is a snapshot of autorun. New, changed and missing entries show up here. \"Clear history\" hides what is shown; \"Accept as baseline\" (administrator rights required) makes the current state the norm."),
     ).text_xs());
     if state.baseline.is_empty() {
         return div()
@@ -561,7 +563,7 @@ fn history(ui: &AutorunUi, c: &ThemeColors, state: &AppState) -> AnyElement {
             .flex_1()
             .min_h_0()
             .child(note)
-            .child(widgets::empty_state(c, "Новых изменений нет"))
+            .child(widgets::empty_state(c, t("Новых изменений нет", "No new changes")))
             .into_any_element();
     }
     let mut list = div().flex().flex_col().gap_2().pl_4().py_3();
@@ -582,10 +584,10 @@ fn diff_row(c: &ThemeColors, d: &BaselineDiff, now: heimdall_core::time::Timesta
     let (tone, label, entry, before, at) = match d {
         BaselineDiff::Added { entry, detected_at } => {
             let tone = if matches!(entry.signature, SignatureStatus::Valid { .. }) { Tone::Info } else { Tone::Warn };
-            (tone, "Добавлено", entry, None, *detected_at)
+            (tone, t("Добавлено", "Added"), entry, None, *detected_at)
         }
-        BaselineDiff::Modified { before, after, detected_at } => (Tone::Warn, "Изменено", after, Some(before), *detected_at),
-        BaselineDiff::Removed { entry, detected_at } => (Tone::Neutral, "Удалено", entry, None, *detected_at),
+        BaselineDiff::Modified { before, after, detected_at } => (Tone::Warn, t("Изменено", "Changed"), after, Some(before), *detected_at),
+        BaselineDiff::Removed { entry, detected_at } => (Tone::Neutral, t("Удалено", "Removed"), entry, None, *detected_at),
     };
     let mut col = div()
         .flex()
@@ -602,14 +604,14 @@ fn diff_row(c: &ThemeColors, d: &BaselineDiff, now: heimdall_core::time::Timesta
                 .items_center()
                 .gap_2()
                 .child(widgets::badge(c, tone, label))
-                .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(format::task_leaf(&entry.name).to_owned()))
+                .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(format::task_leaf(entry.display_name()).to_owned()))
                 .child(div().text_xs().text_color(c.text_muted).child(format::ago(at, now))),
         )
         .child(entry_fields(c, entry));
     if let Some(b) = before
         && b.command != entry.command
     {
-        col = col.child(widgets::field(c, "Было", b.command.clone()).text_color(c.text_muted));
+        col = col.child(widgets::field(c, t("Было", "Was"), b.command.clone()).text_color(c.text_muted));
     }
     col
 }
@@ -619,9 +621,9 @@ fn entry_fields(c: &ThemeColors, e: &AutorunEntry) -> impl IntoElement {
         .flex()
         .flex_col()
         .gap_1()
-        .child(widgets::field(c, "Где", format::autorun_location(&e.location)))
-        .children(format::task_folder(&e.name).map(|f| widgets::field(c, "Папка задания", f.to_owned())))
-        .child(widgets::field(c, "Команда", e.command.clone()))
-        .child(widgets::field(c, "Подпись", format::signature(&e.signature)))
+        .child(widgets::field(c, t("Где", "Where"), format::autorun_location(&e.location)))
+        .children(format::task_folder(&e.name).map(|f| widgets::field(c, t("Папка задания", "Task folder"), f.to_owned())))
+        .child(widgets::field(c, t("Команда", "Command"), e.command.clone()))
+        .child(widgets::field(c, t("Подпись", "Signature"), format::signature(&e.signature)))
         .children(e.sha256.map(|h| widgets::field(c, "SHA-256", h.to_string())))
 }

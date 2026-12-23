@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use heimdall_core::scan::ModuleVerdict;
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 /// Кусок потока; `StreamMaxLength` clamd по умолчанию — 25 МБ на весь файл.
@@ -27,8 +29,8 @@ pub enum ClamdError {
 impl std::fmt::Display for ClamdError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BadAddress(a) => write!(f, "адрес clamd «{a}» не loopback: файлы не отправляются по сети"),
-            Self::NotRunning => f.write_str("clamd не запущен"),
+            Self::BadAddress(a) => write!(f, "{}", tr!("адрес clamd «{a}» не loopback: файлы не отправляются по сети", "clamd address \"{a}\" is not loopback: files are not sent over the network")),
+            Self::NotRunning => f.write_str(t("clamd не запущен", "clamd is not running")),
             Self::Io(e) => write!(f, "clamd: {e}"),
         }
     }

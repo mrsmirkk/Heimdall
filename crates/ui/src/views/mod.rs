@@ -26,6 +26,8 @@ use crate::icons::{icon, Icon};
 use crate::theme::{Rgba, ThemeColors};
 use crate::widgets::{self, Colors, TextField, Tone};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 #[cfg(target_os = "windows")]
 pub const UI_FONT: &str = "Segoe UI";
 #[cfg(not(target_os = "windows"))]
@@ -58,25 +60,25 @@ pub enum ClearTarget {
 impl ClearTarget {
     fn title(self) -> &'static str {
         match self {
-            ClearTarget::Alerts => "Очистить историю событий?",
-            ClearTarget::ScanHistory => "Очистить историю проверок?",
-            ClearTarget::AutorunHistory => "Очистить историю автозагрузки?",
+            ClearTarget::Alerts => t("Очистить историю событий?", "Clear event history?"),
+            ClearTarget::ScanHistory => t("Очистить историю проверок?", "Clear scan history?"),
+            ClearTarget::AutorunHistory => t("Очистить историю автозагрузки?", "Clear autorun history?"),
         }
     }
 
     fn detail(self) -> &'static str {
         match self {
             ClearTarget::Alerts => {
-                "Все события будут удалены без возможности восстановления. В журнале останется запись \
-                 об очистке с вашей учётной записью: стереть историю незаметно нельзя."
+                t("Все события будут удалены без возможности восстановления. В журнале останется запись \
+                 об очистке с вашей учётной записью: стереть историю незаметно нельзя.", "All events will be deleted permanently. The log keeps a record of the clearing with your account: history cannot be erased unnoticed.")
             }
             ClearTarget::ScanHistory => {
-                "Итоги всех завершённых проверок будут удалены без возможности восстановления. \
-                 Идущая проверка продолжится."
+                t("Итоги всех завершённых проверок будут удалены без возможности восстановления. \
+                 Идущая проверка продолжится.", "Results of all finished scans will be deleted permanently. A running scan will continue.")
             }
             ClearTarget::AutorunHistory => {
-                "Показанные изменения автозагрузки будут скрыты. Эталон не меняется: если запись \
-                 изменится снова, изменение появится. В журнале событий останется запись об очистке."
+                t("Показанные изменения автозагрузки будут скрыты. Эталон не меняется: если запись \
+                 изменится снова, изменение появится. В журнале событий останется запись об очистке.", "The shown autorun changes will be hidden. The baseline does not change: if an entry changes again, the change will show up. The event log keeps a record of the clearing.")
             }
         }
     }
@@ -126,9 +128,9 @@ fn appearance_of(window: &Window) -> Appearance {
 
 impl MainView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let process_filter = cx.new(|cx| TextField::new(cx, "Фильтр: имя, PID, путь, пользователь", false));
-        let block_input = cx.new(|cx| TextField::new(cx, "IP или подсеть, напр. 203.0.113.7 или 198.51.100.0/24", false));
-        let scan_path = cx.new(|cx| TextField::new(cx, r"Путь к файлу или папке, напр. C:\Users\Имя\Downloads", false));
+        let process_filter = cx.new(|cx| TextField::new(cx, ("Фильтр: имя, PID, путь, пользователь", "Filter: name, PID, path, user"), false));
+        let block_input = cx.new(|cx| TextField::new(cx, ("IP или подсеть, напр. 203.0.113.7 или 198.51.100.0/24", "IP or subnet, e.g. 203.0.113.7 or 198.51.100.0/24"), false));
+        let scan_path = cx.new(|cx| TextField::new(cx, (r"Путь к файлу или папке, напр. C:\Users\Имя\Downloads", r"Path to a file or folder, e.g. C:\Users\Name\Downloads"), false));
         let settings = settings::SettingsFields::new(&state, cx);
 
         let subs = vec![
@@ -192,7 +194,7 @@ impl MainView {
         let collapsed = self.sidebar_collapsed(state);
         let hover = c.bg_hover();
         let toggle = widgets::ghost_icon_button(c, "sidebar-toggle", Icon::Menu, 40.)
-            .tooltip(tip(c, if collapsed { "Развернуть меню" } else { "Свернуть меню" }))
+            .tooltip(tip(c, if collapsed { t("Развернуть меню", "Expand menu") } else { t("Свернуть меню", "Collapse menu") }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.narrow {
                     // В узком окне раскрытие временное и настройку не трогает.
@@ -354,7 +356,7 @@ impl MainView {
                     .border_color(if dont_ask { c.accent } else { c.border_subtle.mix(c.text_muted, 0.5) })
                     .when(dont_ask, |d| d.bg(c.accent).child(icon(Icon::Check, 12., widgets::on_accent(c)))),
             )
-            .child(div().text_sm().text_color(c.text_primary).child("Больше не спрашивать"))
+            .child(div().text_sm().text_color(c.text_primary).child(t("Больше не спрашивать", "Do not ask again")))
             .on_click(cx.listener(|this, _, _, cx| {
                 if let Some(d) = this.clear_dialog.as_mut() {
                     d.dont_ask = !d.dont_ask;
@@ -398,11 +400,11 @@ impl MainView {
                     .flex()
                     .justify_end()
                     .gap_2()
-                    .child(widgets::button(c, "clear-cancel", "Отмена", Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
+                    .child(widgets::button(c, "clear-cancel", t("Отмена", "Cancel"), Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
                         this.clear_dialog = None;
                         cx.notify();
                     })))
-                    .child(widgets::button_solid(c, "clear-yes", "Очистить", Tone::Danger).on_click(cx.listener(
+                    .child(widgets::button_solid(c, "clear-yes", t("Очистить", "Clear"), Tone::Danger).on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.clear_dialog = None;
                             if dont_ask {
@@ -463,79 +465,79 @@ impl MainView {
         // Вопрос — заголовком, объект (путь, процесс) — отдельной строкой, последствия — мелко.
         let (title, subject, detail, action): (&str, Option<String>, String, &str) = match &confirm {
             Confirm::Kill { pid, name, .. } => (
-                "Завершить процесс?",
+                t("Завершить процесс?", "End the process?"),
                 Some(format!("{name} (PID {pid})")),
-                "Несохранённые данные процесса будут потеряны.".into(),
-                "Завершить",
+                t("Несохранённые данные процесса будут потеряны.", "Unsaved data of the process will be lost.").into(),
+                t("Завершить", "End"),
             ),
             Confirm::AcceptBaseline { changes } => (
-                "Принять текущую автозагрузку как эталон?",
+                t("Принять текущую автозагрузку как эталон?", "Accept the current autorun as the baseline?"),
                 None,
-                format!(
-                    "{changes} изменений перестанут считаться новыми. Делайте это, только если все изменения вам знакомы."
+                tr!(
+                    "{changes} изменений перестанут считаться новыми. Делайте это, только если все изменения вам знакомы.", "{changes} changes will no longer count as new. Do this only if you recognize all of them."
                 ),
-                "Принять",
+                t("Принять", "Accept"),
             ),
             Confirm::DeleteAutorun { entry } => (
-                "Убрать из автозагрузки?",
-                Some(crate::format::task_leaf(&entry.name).to_owned()),
-                format!(
+                t("Убрать из автозагрузки?", "Remove from autorun?"),
+                Some(crate::format::task_leaf(entry.display_name()).to_owned()),
+                tr!(
                     "Команда: {}. Запись будет удалена, и программа перестанет запускаться сама. Программа при этом \
-                     не удаляется. Чтобы только приостановить запуск, лучше выключите запись.",
+                     не удаляется. Чтобы только приостановить запуск, лучше выключите запись.", "Command: {}. The entry will be deleted and the program will stop starting by itself. The program itself is not removed. To only pause it, disable the entry instead.",
                     entry.command
                 ),
-                "Убрать",
+                t("Убрать", "Remove"),
             ),
             Confirm::BlockApp { path, name } => (
-                "Заблокировать сеть программы?",
+                t("Заблокировать сеть программы?", "Block network access for the program?"),
                 Some(name.clone()),
-                format!(
+                tr!(
                     "{}: все входящие и исходящие соединения будут запрещены, в том числе после перезапуска. \
-                     Снять блокировку можно здесь же или во вкладке «Сеть и фаервол» › «Правила».",
+                     Снять блокировку можно здесь же или во вкладке «Сеть и фаервол» › «Правила».", "{}: all incoming and outgoing connections will be blocked, including after a restart. You can remove the block here or in Network and firewall › Rules.",
                     path.display()
                 ),
-                "Заблокировать",
+                t("Заблокировать", "Block"),
             ),
             Confirm::DeleteFeed { name, .. } => (
-                "Удалить источник?",
+                t("Удалить источник?", "Delete the source?"),
                 Some(name.clone()),
-                "Источник перестанет обновляться, а загруженные из него записи будут удалены из базы.".to_owned(),
-                "Удалить",
+                t("Источник перестанет обновляться, а загруженные из него записи будут удалены из базы.", "The source will stop updating, and the records loaded from it will be removed from the database.").to_owned(),
+                t("Удалить", "Delete"),
             ),
             Confirm::Quarantine { path, .. } => (
-                "Переместить в карантин?",
+                t("Переместить в карантин?", "Move to quarantine?"),
                 Some(path.display().to_string()),
-                "Файл будет удалён с этого места и сохранён в зашифрованном виде; его можно будет восстановить.".into(),
-                "В карантин",
+                t("Файл будет удалён с этого места и сохранён в зашифрованном виде; его можно будет восстановить.", "The file will be removed from this place and stored encrypted; it can be restored.").into(),
+                t("В карантин", "Quarantine"),
             ),
             Confirm::Restore { path, .. } => (
-                "Восстановить файл из карантина?",
+                t("Восстановить файл из карантина?", "Restore the file from quarantine?"),
                 Some(path.display().to_string()),
-                "Если файл вредоносный, он снова сможет навредить. Восстанавливайте, только если уверены, что это ложная тревога."
+                t("Если файл вредоносный, он снова сможет навредить. Восстанавливайте, только если уверены, что это ложная тревога.", "If the file is malicious, it can do harm again. Restore it only if you are sure this is a false alarm.")
                     .into(),
-                "Восстановить",
+                t("Восстановить", "Restore"),
             ),
             Confirm::DeleteQuarantine { name, .. } => (
-                "Удалить из карантина навсегда?",
+                t("Удалить из карантина навсегда?", "Delete from quarantine permanently?"),
                 Some(name.clone()),
-                "Восстановить файл будет нельзя.".into(),
-                "Удалить навсегда",
+                t("Восстановить файл будет нельзя.", "The file cannot be restored.").into(),
+                t("Удалить навсегда", "Delete permanently"),
             ),
             Confirm::VtSubmit { path } => (
-                "Отправить файл в VirusTotal?",
+                t("Отправить файл в VirusTotal?", "Upload the file to VirusTotal?"),
                 Some(path.display().to_string()),
-                "Файл станет доступен исследователям VirusTotal и его клиентам. Не отправляйте документы с личными \
-                 или рабочими данными. Путь и имя файла не передаются."
+                t("Файл станет доступен исследователям VirusTotal и его клиентам. Не отправляйте документы с личными \
+                 или рабочими данными. Путь и имя файла не передаются.", "The file becomes available to VirusTotal researchers and customers. Do not upload documents with personal or work data. The file path and name are not sent.")
                     .into(),
-                "Отправить",
+                t("Отправить", "Upload"),
             ),
             Confirm::Sandbox { path, .. } => (
-                "Запустить в Песочнице Windows?",
+                t("Запустить в Песочнице Windows?", "Run in Windows Sandbox?"),
                 Some(path.display().to_string()),
-                "Сеть, буфер обмена и устройства отключены, файл смонтирован только для чтения; всё внутри исчезнет \
-                 после закрытия окна. Поведение не записывается автоматически — наблюдайте в окне песочницы."
+                t("Сеть, буфер обмена и устройства отключены, файл смонтирован только для чтения; всё внутри исчезнет \
+                 после закрытия окна. Поведение не записывается автоматически — наблюдайте в окне песочницы.", "Network, clipboard and devices are disabled, and the file is mounted read-only; everything inside disappears when the window closes. Behavior is not recorded automatically: watch it in the sandbox window.")
                     .into(),
-                "Запустить",
+                t("Запустить", "Run"),
             ),
         };
         let text = div()
@@ -605,7 +607,7 @@ impl MainView {
                         cx.notify();
                     },
                 )))
-                .child(widgets::button(c, "confirm-no", "Отмена", Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
+                .child(widgets::button(c, "confirm-no", t("Отмена", "Cancel"), Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
                     this.confirm = None;
                     cx.notify();
                 })))
@@ -717,18 +719,18 @@ pub fn screen_icon(screen: Screen) -> Icon {
 
 fn screen_subtitle(screen: Screen) -> &'static str {
     match screen {
-        Screen::Overview => "Состояние защиты, мониторинг и базы угроз",
-        Screen::Protection => "Проверки, защита на лету и базы угроз",
-        Screen::Events => "Что обнаружила защита и что с этим можно сделать",
-        Screen::Processes => "Запущенные программы и оценка их риска",
-        Screen::Network => "Сетевые соединения, блокировки и правила фаервола",
-        Screen::Scanner => "Проверка файлов и папок по требованию",
-        Screen::Autorun => "Что запускается вместе с Windows и что изменилось",
-        Screen::Quarantine => "Изолированные файлы: зашифрованы и не могут запуститься",
-        Screen::ScanHistory => "Итоги последних завершённых проверок",
-        Screen::Feeds => "Откуда берутся базы угроз, свои источники и загрузка из файла",
-        Screen::Health => "Батарея, диски и драйверы",
-        Screen::Settings => "Внешний вид, уведомления, источники угроз и VirusTotal",
+        Screen::Overview => t("Состояние защиты, мониторинг и базы угроз", "Protection status, monitoring and threat databases"),
+        Screen::Protection => t("Проверки, защита на лету и базы угроз", "Scans, real-time protection and threat databases"),
+        Screen::Events => t("Что обнаружила защита и что с этим можно сделать", "What protection found and what you can do about it"),
+        Screen::Processes => t("Запущенные программы и оценка их риска", "Running programs and their risk scores"),
+        Screen::Network => t("Сетевые соединения, блокировки и правила фаервола", "Network connections, blocks and firewall rules"),
+        Screen::Scanner => t("Проверка файлов и папок по требованию", "On-demand scanning of files and folders"),
+        Screen::Autorun => t("Что запускается вместе с Windows и что изменилось", "What starts with Windows and what changed"),
+        Screen::Quarantine => t("Изолированные файлы: зашифрованы и не могут запуститься", "Isolated files: encrypted and unable to run"),
+        Screen::ScanHistory => t("Итоги последних завершённых проверок", "Results of recent finished scans"),
+        Screen::Feeds => t("Откуда берутся базы угроз, свои источники и загрузка из файла", "Where threat databases come from, custom sources and loading from a file"),
+        Screen::Health => t("Батарея, диски и драйверы", "Battery, disks and drivers"),
+        Screen::Settings => t("Внешний вид, уведомления, источники угроз и VirusTotal", "Appearance, notifications, threat sources and VirusTotal"),
     }
 }
 
@@ -858,12 +860,12 @@ fn offline_screen(c: &ThemeColors) -> AnyElement {
                 .items_center()
                 .gap_3()
                 .child(widgets::icon_tile(c, Icon::ShieldOff, Tone::Danger, 40.))
-                .child(widgets::heading(c, "Служба Heimdall недоступна")),
+                .child(widgets::heading(c, t("Служба Heimdall недоступна", "The Heimdall service is unavailable"))),
         )
         .child(widgets::muted(
             c,
-            "Интерфейс не нашёл службу heimdalld. Проверьте, что она установлена и запущена \
-             (services.msc → Heimdall). Подключение повторяется автоматически каждые несколько секунд.",
+            t("Интерфейс не нашёл службу heimdalld. Проверьте, что она установлена и запущена \
+             (services.msc → Heimdall). Подключение повторяется автоматически каждые несколько секунд.", "The interface could not find the heimdalld service. Check that it is installed and running (services.msc → Heimdall). The connection is retried automatically every few seconds."),
         ))
         .into_any_element()
 }

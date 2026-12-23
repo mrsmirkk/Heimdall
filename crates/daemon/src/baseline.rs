@@ -20,13 +20,16 @@ use heimdall_core::config::DaemonConfig;
 use heimdall_core::ipc::DaemonEvent;
 use heimdall_core::platform::AutorunSource;
 use heimdall_core::scoring::{normalize_path, AutorunWrite};
-use heimdall_core::{AutorunClass, AutorunEntry, AutorunItem, AutorunLocation, AutorunSnapshot, BaselineDiff, SignatureStatus, Timestamp};
+use heimdall_core::{AutorunClass, AutorunEntry, AutorunItem, AutorunLocation, AutorunSnapshot, BaselineDiff, Sha256, SignatureStatus, Timestamp};
+use sha2::Digest;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::analysis::FileAnalyzer;
 use crate::monitor::AutorunWrites;
 use crate::storage::Storage;
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 pub enum BaselineCommand {
     Accept(oneshot::Sender<anyhow::Result<()>>),
     /// Скрыть показанные изменения; ответ — сколько скрыто.
@@ -66,8 +69,8 @@ fn location_label(l: &AutorunLocation) -> String {
     match l {
         AutorunLocation::Registry { key } => key.clone(),
         AutorunLocation::StartupFolder { path } => path.clone(),
-        AutorunLocation::ScheduledTask => "Планировщик заданий".into(),
-        AutorunLocation::Service => "Службы".into(),
+        AutorunLocation::ScheduledTask => t("Планировщик заданий", "Task Scheduler").into(),
+        AutorunLocation::Service => t("Службы", "Services").into(),
     }
 }
 
@@ -96,12 +99,12 @@ fn missing_alert(e: &AutorunEntry, fp: &str, now: Timestamp) -> SecurityAlert {
     let mut a = SecurityAlert::new(
         Severity::Info,
         AlertKind::AutorunChanged,
-        format!("Программы из автозагрузки больше нет: {}", e.name),
+        tr!("Программы из автозагрузки больше нет: {}", "Autorun program no longer exists: {}", e.display_name()),
         DedupKey::Custom(format!("autorun-missing:{fp}")),
         now,
     );
-    a.details = format!(
-        "Файл не найден: {}\nГде: {}\nЗапись осталась после удаления программы. Её можно убрать в разделе «Автозагрузка».",
+    a.details = tr!(
+        "Файл не найден: {}\nГде: {}\nЗапись осталась после удаления программы. Её можно убрать в разделе «Автозагрузка».", "File not found: {}\nWhere: {}\nThe entry was left behind after the program was removed. You can remove it in the Autorun section.",
         e.image_path.as_deref().unwrap_or("?"),
         location_label(&e.location)
     );
@@ -117,7 +120,8 @@ pub fn fingerprint(d: &BaselineDiff) -> String {
         format!(
             "{:?}|{}|{}|{}",
             e.location,
-            e.name.to_lowercase(),
+            // Меняющееся имя не должно превращать одно изменение в новое при каждом входе.
+            e.stable_name().unwrap_or_else(|| e.name.to_lowercase()),
             e.command,
             e.sha256.map(|h| h.to_string()).unwrap_or_default()
         )
@@ -144,17 +148,17 @@ fn alert_for(d: &BaselineDiff, fp: &str, now: Timestamp) -> SecurityAlert {
                 SignatureStatus::Valid { .. } => Severity::Info,
                 _ => Severity::Warning,
             };
-            (sev, format!("Новая запись автозагрузки: {}", entry.name), entry)
+            (sev, tr!("Новая запись автозагрузки: {}", "New autorun entry: {}", entry.display_name()), entry)
         }
-        BaselineDiff::Modified { after, .. } => (Severity::Warning, format!("Изменена запись автозагрузки: {}", after.name), after),
-        BaselineDiff::Removed { entry, .. } => (Severity::Info, format!("Удалена запись автозагрузки: {}", entry.name), entry),
+        BaselineDiff::Modified { after, .. } => (Severity::Warning, tr!("Изменена запись автозагрузки: {}", "Autorun entry changed: {}", after.display_name()), after),
+        BaselineDiff::Removed { entry, .. } => (Severity::Info, tr!("Удалена запись автозагрузки: {}", "Autorun entry removed: {}", entry.display_name()), entry),
     };
     let mut a = SecurityAlert::new(severity, AlertKind::AutorunChanged, title, DedupKey::Custom(format!("baseline:{fp}")), now);
-    let mut details = vec![format!("Где: {}", location_label(&entry.location)), format!("Команда: {}", entry.command)];
+    let mut details = vec![tr!("Где: {}", "Where: {}", location_label(&entry.location)), tr!("Команда: {}", "Command: {}", entry.command)];
     if let BaselineDiff::Modified { before, .. } = d {
-        details.push(format!("Было: {}", before.command));
+        details.push(tr!("Было: {}", "Was: {}", before.command));
     }
-    details.push(format!("Подпись: {}", entry.signature));
+    details.push(tr!("Подпись: {}", "Signature: {}", entry.signature));
     a.details = details.join("\n");
     a.process_path = entry.image_path.as_ref().map(Into::into);
     a.sha256 = entry.sha256;
@@ -195,7 +199,7 @@ impl BaselineService {
 
     /// Снимок + хеши и подписи образов (в blocking-пуле, по одному файлу под мьютексом).
     async fn collect(&mut self) -> anyhow::Result<AutorunSnapshot> {
-        let mut source = self.source.take().ok_or_else(|| anyhow::anyhow!("источник автозагрузки занят"))?;
+        let mut source = self.source.take().ok_or_else(|| anyhow::anyhow!("{}", tr!("источник автозагрузки занят", "autorun source is busy")))?;
         let analyzer = Arc::clone(&self.analyzer);
         let (source, res) = tokio::task::spawn_blocking(move || {
             let res = source.collect().map(|mut snap| {
@@ -282,7 +286,7 @@ impl BaselineService {
         let before = entries.len();
         entries.retain(|e| &e.key() != key);
         if entries.len() != before {
-            self.storage.save_baseline(entries, stored.unavailable, Some("удалено через редактор".into()), false).await?;
+            self.storage.save_baseline(entries, stored.unavailable, Some(t("удалено через редактор", "removed in the editor").into()), false).await?;
         }
         Ok(())
     }
@@ -293,7 +297,7 @@ impl BaselineService {
             None => self.collect().await?,
         };
         let n = snap.entries.len();
-        self.storage.save_baseline(snap.entries, snap.unavailable, Some("принято пользователем".into()), true).await?;
+        self.storage.save_baseline(snap.entries, snap.unavailable, Some(t("принято пользователем", "accepted by the user").into()), true).await?;
         self.view.store(Arc::new(Vec::new()));
         tracing::info!(entries = n, "новый эталон автозагрузки принят");
         Ok(())
@@ -335,7 +339,7 @@ impl BaselineService {
         let Some(stored) = self.storage.active_baseline().await? else {
             tracing::info!(entries = current.entries.len(), unavailable = ?current.unavailable, "первый снимок автозагрузки сохранён как эталон");
             self.storage
-                .save_baseline(current.entries.clone(), current.unavailable.clone(), Some("первоначальный снимок".into()), true)
+                .save_baseline(current.entries.clone(), current.unavailable.clone(), Some(t("первоначальный снимок", "initial snapshot").into()), true)
                 .await?;
             let mut next = HashMap::new();
             self.publish_items(&current, reported, &mut next, alerts, now).await;
@@ -355,7 +359,7 @@ impl BaselineService {
             base_entries.extend(current.entries.iter().filter(|e| gained.contains(&e.location.class())).cloned());
             base_unavailable.retain(|c| !gained.contains(c));
             self.storage
-                .save_baseline(base_entries.clone(), base_unavailable.clone(), Some(format!("расширен охват: {gained:?}")), false)
+                .save_baseline(base_entries.clone(), base_unavailable.clone(), Some(tr!("расширен охват: {gained:?}", "coverage extended: {gained:?}")), false)
                 .await?;
             tracing::info!(?gained, "эталон автозагрузки дополнен ранее недоступными классами");
         }
@@ -366,6 +370,13 @@ impl BaselineService {
             let c = e.location.class();
             !current.unavailable.contains(&c) && !base_unavailable.contains(&c)
         };
+        let expanded = adopt_expanded_shortcuts(&mut base_entries, &current.entries);
+        if expanded > 0 {
+            self.storage
+                .save_baseline(base_entries.clone(), base_unavailable.clone(), Some(t("ярлыки раскрыты до программ", "shortcuts resolved to programs").into()), false)
+                .await?;
+            tracing::info!(entries = expanded, "ярлыки автозагрузки в эталоне заменены программами, которые они запускают");
+        }
         let base: Vec<AutorunEntry> = base_entries.iter().filter(comparable).cloned().collect();
         let cur: Vec<AutorunEntry> = current.entries.iter().filter(comparable).cloned().collect();
 
@@ -378,7 +389,7 @@ impl BaselineService {
                 base_entries.push(entry.clone());
             }
             self.storage
-                .save_baseline(base_entries.clone(), base_unavailable.clone(), Some("обновление Heimdall".into()), false)
+                .save_baseline(base_entries.clone(), base_unavailable.clone(), Some(t("обновление Heimdall", "Heimdall update").into()), false)
                 .await?;
             tracing::info!(entries = own.len(), "записи автозагрузки Heimdall обновлены в эталоне");
         }
@@ -447,6 +458,31 @@ impl BaselineService {
     }
 }
 
+/// Прежние версии хранили ярлык как файл: команда — путь к `.lnk`, хеш — самого ярлыка.
+/// Если файл ярлыка с тех пор не менялся, запись эталона заменяется раскрытой. Другой
+/// хеш или нечитаемый файл — настоящее изменение, о нём сообщит обычное сравнение.
+fn adopt_expanded_shortcuts(base: &mut [AutorunEntry], current: &[AutorunEntry]) -> usize {
+    let mut n = 0;
+    for old in base.iter_mut() {
+        let AutorunLocation::StartupFolder { path } = &old.location else { continue };
+        let file = std::path::Path::new(path).join(&old.name);
+        if !old.name.to_ascii_lowercase().ends_with(".lnk") || std::path::Path::new(&old.command) != file {
+            continue;
+        }
+        let Some(known) = old.sha256 else { continue };
+        let key = old.key();
+        let Some(new) = current.iter().find(|e| e.key() == key && e.command != old.command) else { continue };
+        // Папка доступна пользователю на запись: неправдоподобно большой файл не читаем.
+        let same = std::fs::metadata(&file).is_ok_and(|m| m.len() <= 1024 * 1024)
+            && std::fs::read(&file).is_ok_and(|d| Sha256(sha2::Sha256::digest(&d).into()) == known);
+        if same {
+            *old = new.clone();
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Файл внутри `%SystemRoot%` (путь уже нормализован: нижний регистр, `\`).
 fn is_system_binary(normalized: &str) -> bool {
     let root = std::env::var("SystemRoot").map(|r| normalize_path(&r)).unwrap_or_else(|_| r"c:\windows".into());
@@ -498,6 +534,39 @@ mod tests {
             signature: SignatureStatus::Unknown,
             disabled: false,
         }
+    }
+
+    /// Обновление, научившее Heimdall читать ярлыки, не выглядит как подмена
+    /// автозагрузки, а подменённый до обновления ярлык — выглядит.
+    #[tokio::test]
+    async fn shortcut_expansion_is_silent_unless_the_file_changed() {
+        let dir = std::env::temp_dir().join(format!("heimdall-base-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = |name: &str, command: String, sha: Option<Sha256>| AutorunEntry {
+            location: AutorunLocation::StartupFolder { path: dir.to_string_lossy().into_owned() },
+            sha256: sha,
+            ..e(name, &command)
+        };
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for name in ["same.lnk", "changed.lnk"] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"old").unwrap();
+            before.push(entry(name, file.to_string_lossy().into_owned(), Some(Sha256(sha2::Sha256::digest(b"old").into()))));
+            after.push(entry(name, r#""C:\App\app.exe" --tray"#.into(), None));
+        }
+        std::fs::write(dir.join("changed.lnk"), b"new").unwrap();
+
+        let storage = Storage::open_in_memory().unwrap();
+        let (mut svc, view) = service(Script(vec![snap(before, vec![]), snap(after, vec![])]), &storage);
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut reported = HashMap::new();
+        svc.poll(&mut reported, &tx).await.unwrap();
+        svc.poll(&mut reported, &tx).await.unwrap();
+        let alert = rx.try_recv().unwrap();
+        assert!(alert.title.contains("changed.lnk"), "{}", alert.title);
+        assert!(rx.try_recv().is_err(), "неизменённый ярлык тревоги не вызывает");
+        assert_eq!(view.load().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

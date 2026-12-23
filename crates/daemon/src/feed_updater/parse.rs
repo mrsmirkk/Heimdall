@@ -13,6 +13,8 @@ use std::str::FromStr;
 use heimdall_core::config::{FeedFormat, FeedKind, HashAlgo, IndicatorCategory, ValueTransform};
 use heimdall_core::{Md5, Sha256};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 /// Максимальная доля отклонённых строк, при которой фид ещё принимается.
 const MAX_REJECT_RATIO: f64 = 0.05;
 /// Порог, ниже которого доля мусора не проверяется (маленькие списки).
@@ -35,14 +37,14 @@ impl NetIndicator {
             return Ok(Self::Ip(ip));
         }
         if let Some((addr, prefix)) = s.split_once('/') {
-            let addr = IpAddr::from_str(addr).map_err(|_| format!("некорректный CIDR: {raw}"))?;
-            let prefix: u8 = prefix.parse().map_err(|_| format!("некорректная маска: {raw}"))?;
+            let addr = IpAddr::from_str(addr).map_err(|_| tr!("некорректный CIDR: {raw}", "invalid CIDR: {raw}"))?;
+            let prefix: u8 = prefix.parse().map_err(|_| tr!("некорректная маска: {raw}", "invalid mask: {raw}"))?;
             let (max, min) = if addr.is_ipv4() { (32, 8) } else { (128, 16) };
             if prefix > max {
-                return Err(format!("маска больше {max}: {raw}"));
+                return Err(tr!("маска больше {max}: {raw}", "mask larger than {max}: {raw}"));
             }
             if prefix < min {
-                return Err(format!("слишком широкая сеть /{prefix}: {raw}"));
+                return Err(tr!("слишком широкая сеть /{prefix}: {raw}", "network too wide /{prefix}: {raw}"));
             }
             check_public(addr)?;
             return Ok(Self::Cidr { addr: mask(addr, prefix), prefix });
@@ -84,7 +86,7 @@ fn check_public(ip: IpAddr) -> Result<(), String> {
             v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
         }
     };
-    if bad { Err(format!("непубличный адрес отклонён: {ip}")) } else { Ok(()) }
+    if bad { Err(tr!("непубличный адрес отклонён: {ip}", "non-public address rejected: {ip}")) } else { Ok(()) }
 }
 
 fn mask(addr: IpAddr, prefix: u8) -> IpAddr {
@@ -111,7 +113,7 @@ fn validate_domain(s: &str) -> Result<String, String> {
             && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     });
     let reserved = matches!(d.as_str(), "localhost" | "localhost.localdomain" | "local") || d.ends_with(".local");
-    if ok_len && ok_labels && !reserved { Ok(d) } else { Err(format!("некорректный домен: {s}")) }
+    if ok_len && ok_labels && !reserved { Ok(d) } else { Err(tr!("некорректный домен: {s}", "invalid domain: {s}")) }
 }
 
 /// Результат разбора текстового фида.
@@ -131,17 +133,17 @@ pub struct ParseStats {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ValidationError {
-    #[error("формат {0:?} пока не поддерживается")]
+    #[error("{p}{0:?}", p = heimdall_core::i18n::t("формат пока не поддерживается: ", "format not supported yet: "))]
     Unsupported(&'static str),
-    #[error("фид не содержит ни одной валидной записи")]
+    #[error("{}", heimdall_core::i18n::t("фид не содержит ни одной валидной записи", "the feed has no valid records"))]
     Empty,
-    #[error("повреждённый архив: {0}")]
+    #[error("{p}{0}", p = heimdall_core::i18n::t("повреждённый архив: ", "corrupted archive: "))]
     Archive(String),
-    #[error("распакованный архив больше лимита {0} байт")]
+    #[error("{p}{0}", p = heimdall_core::i18n::t("распакованный архив больше лимита, байт: ", "unpacked archive exceeds the limit, bytes: "))]
     UnpackedTooLarge(u64),
-    #[error("YARA: ни одно правило не скомпилировалось ({0})")]
+    #[error("{p} ({0})", p = heimdall_core::i18n::t("YARA: ни одно правило не скомпилировалось", "YARA: no rule compiled"))]
     NoYaraRules(String),
-    #[error("слишком много некорректных строк: {rejected} из {total} (примеры: {samples:?})")]
+    #[error("{p}{rejected} / {total} ({e}{samples:?})", p = heimdall_core::i18n::t("слишком много некорректных строк: ", "too many invalid lines: "), e = heimdall_core::i18n::t("примеры: ", "examples: "))]
     TooManyRejected { rejected: usize, total: usize, samples: Vec<String> },
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -295,7 +297,7 @@ struct FeedParser<'a> {
 impl<'a> FeedParser<'a> {
     fn new(kind: &FeedKind, format: &'a FeedFormat) -> Result<Self, ValidationError> {
         if !is_text_format(format) {
-            return Err(ValidationError::Unsupported("архив"));
+            return Err(ValidationError::Unsupported(t("архив", "archive")));
         }
         let parsed = match kind {
             FeedKind::Hashes { algo } => ParsedFeed::Hashes { algo: *algo, items: Vec::new() },

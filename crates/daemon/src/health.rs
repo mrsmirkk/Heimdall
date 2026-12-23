@@ -14,6 +14,8 @@ use heimdall_core::platform::HealthSource;
 use heimdall_core::Timestamp;
 use tokio::sync::{mpsc, watch};
 
+#[cfg(not(windows))]
+use heimdall_core::i18n::t;
 const INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// Первая проверка — после старта остальных модулей.
 const FIRST_DELAY: Duration = Duration::from_secs(20);
@@ -103,7 +105,7 @@ pub struct UnsupportedHealthSource;
 impl HealthSource for UnsupportedHealthSource {
     fn collect(&mut self, _previous: Option<&DeviceHealth>) -> DeviceHealth {
         let mut h = DeviceHealth::empty(Timestamp::now());
-        h.problems.push("на этой платформе пока не поддерживается".into());
+        h.problems.push(t("на этой платформе пока не поддерживается", "not supported on this platform yet").into());
         h
     }
 }

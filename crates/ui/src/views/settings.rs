@@ -8,6 +8,7 @@ use gpui::{div, prelude::*, px, AnyElement, Context, Entity, SharedString};
 use heimdall_core::alert::Severity;
 use heimdall_core::config::RealtimeConfig;
 use heimdall_core::ipc::{FilesIntegrity, ProcessEventSource};
+use heimdall_core::i18n::{Lang, LanguagePref};
 use heimdall_core::theme::{ThemeFamily, ThemeMode};
 
 use super::MainView;
@@ -16,6 +17,8 @@ use crate::icons::{icon, Icon};
 use crate::theme::{builtin_family, ThemeColors};
 use crate::widgets::{self, TextField, Tone};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 pub struct FeedKeyField {
     pub source_id: String,
     pub name: String,
@@ -29,7 +32,7 @@ pub struct SettingsFields {
 
 impl SettingsFields {
     pub fn new(state: &Entity<AppState>, cx: &mut Context<MainView>) -> Self {
-        let mut s = Self { vt_key: cx.new(|cx| TextField::new(cx, "Ключ API VirusTotal", true)), feed_keys: Vec::new() };
+        let mut s = Self { vt_key: cx.new(|cx| TextField::new(cx, ("Ключ API VirusTotal", "VirusTotal API key"), true)), feed_keys: Vec::new() };
         s.sync(state, cx);
         s
     }
@@ -42,7 +45,7 @@ impl SettingsFields {
         };
         for (id, name) in sources {
             if !self.feed_keys.iter().any(|f| f.source_id == id) {
-                let field = cx.new(|cx| TextField::new(cx, "Ключ доступа", true));
+                let field = cx.new(|cx| TextField::new(cx, ("Ключ доступа", "Access key"), true));
                 self.feed_keys.push(FeedKeyField { source_id: id, name, field });
             }
         }
@@ -69,24 +72,24 @@ fn realtime_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> i
     let mut card = widgets::card(c).child(widgets::card_header(
         c,
         Icon::ShieldCheck,
-        "Защита на лету",
-        Some("Проверка запускаемых программ и новых файлов".into()),
+        t("Защита на лету", "Real-time protection"),
+        Some(t("Проверка запускаемых программ и новых файлов", "Scanning programs as they start and new files").into()),
     ));
     if let Some(st) = st {
         let (tone, text) = if !st.enabled {
-            (Tone::Danger, "Выключена: программы и новые файлы автоматически не проверяются".to_owned())
+            (Tone::Danger, t("Выключена: программы и новые файлы автоматически не проверяются", "Off: programs and new files are not scanned automatically").to_owned())
         } else if !st.active() {
-            (Tone::Danger, "Включена, но не работает: источники событий не запустились".to_owned())
+            (Tone::Danger, t("Включена, но не работает: источники событий не запустились", "On but not working: event sources did not start").to_owned())
         } else {
             let source = match st.process_events {
-                Some(ProcessEventSource::Etw) => "запуск программ — события ядра",
-                Some(ProcessEventSource::Polling) => "запуск программ — опрос",
-                None => "запуск программ не отслеживается",
+                Some(ProcessEventSource::Etw) => t("запуск программ — события ядра", "program starts: kernel events"),
+                Some(ProcessEventSource::Polling) => t("запуск программ — опрос", "program starts: polling"),
+                None => t("запуск программ не отслеживается", "program starts are not tracked"),
             };
             (
                 Tone::Safe,
-                format!(
-                    "Работает · {source} · папок под наблюдением: {} · проверено файлов: {} · угроз: {}",
+                tr!(
+                    "Работает · {source} · папок под наблюдением: {} · проверено файлов: {} · угроз: {}", "Running · {source} · folders watched: {} · files scanned: {} · threats: {}",
                     st.watched_folders,
                     crate::format::count(st.files_scanned),
                     st.threats
@@ -105,19 +108,19 @@ fn realtime_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> i
             card = card.child(div().text_xs().text_color(c.status_warn).child(p.clone()));
         }
     }
-    let Some(cfg) = state.daemon_config.as_ref().map(|d| d.realtime.clone()) else {
-        return card.child(widgets::muted(c, "Настройки загружаются…"));
+    let Some((cfg, archives)) = state.daemon_config.as_ref().map(|d| (d.realtime.clone(), d.scanner.scan_archives)) else {
+        return card.child(widgets::muted(c, t("Настройки загружаются…", "Loading settings…")));
     };
     let toggle = |id: &'static str, title: &'static str, hint: &'static str, on: bool, set: fn(&mut RealtimeConfig, bool)| {
         widgets::switch_row(c, id, title, Some(hint.into()), on).on_click(cx.listener(move |this, _, _, cx| {
-            let text = if on { format!("{title}: выключено") } else { format!("{title}: включено") };
+            let text = if on { tr!("{title}: выключено", "{title}: off") } else { tr!("{title}: включено", "{title}: on") };
             this.state.update(cx, |s, cx| s.update_daemon_config(text, cx, |d| set(&mut d.realtime, !on)))
         }))
     };
     card = card.child(widgets::divider(c)).child(toggle(
         "rt-enabled",
-        "Защита на лету",
-        "Главный выключатель",
+        t("Защита на лету", "Real-time protection"),
+        t("Главный выключатель", "Main switch"),
         cfg.enabled,
         |r, v| r.enabled = v,
     ));
@@ -125,35 +128,64 @@ fn realtime_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> i
         card = card
             .child(toggle(
                 "rt-processes",
-                "Проверять запускаемые программы",
-                "Каждая программа проверяется при запуске; повторный запуск берётся из кеша, пока не обновятся базы",
+                t("Проверять запускаемые программы", "Scan programs as they start"),
+                t("Каждая программа проверяется при запуске; повторный запуск берётся из кеша, пока не обновятся базы", "Each program is scanned when it starts; repeat starts use the cache until the databases update"),
                 cfg.scan_process_starts,
                 |r, v| r.scan_process_starts = v,
             ))
             .child(toggle(
                 "rt-folders",
-                "Следить за папками пользователей",
-                "«Загрузки», «Рабочий стол», временные файлы и автозапуск: новый файл проверяется сразу после записи",
+                t("Следить за папками пользователей", "Watch user folders"),
+                t("«Загрузки», «Рабочий стол», временные файлы и автозапуск: новый файл проверяется сразу после записи", "Downloads, Desktop, temporary files and startup folders: a new file is scanned right after it is written"),
                 cfg.watch_user_folders,
                 |r, v| r.watch_user_folders = v,
             ))
             .child(toggle(
                 "rt-freeze",
-                "Замораживать процесс при уверенном обнаружении",
-                "Хеш-база, ClamAV или два модуля сразу. Заморозка обратима: завершить, убрать в карантин или возобновить решаете вы",
+                t("Замораживать процесс при уверенном обнаружении", "Freeze the process on a confident detection"),
+                t("Хеш-база, ClamAV или два модуля сразу. Заморозка обратима: завершить, убрать в карантин или возобновить решаете вы", "Hash database, ClamAV, or two modules at once. Freezing is reversible: you decide whether to end, quarantine or resume"),
                 cfg.freeze_on_detection,
                 |r, v| r.freeze_on_detection = v,
             ));
     }
-    card.child(widgets::muted(c, "Изменение настроек — с правами администратора."))
+    let title = t("Проверять файлы внутри архивов", "Scan files inside archives");
+    card = card.child(
+        widgets::switch_row(
+            c,
+            "scan-archives",
+            title,
+            Some(t("ZIP, 7z, RAR, CAB, образы ISO, установщики MSI и NSIS, самораспаковывающиеся программы — на лету и по запросу. Содержимое под паролем не читается", "ZIP, 7z, RAR, CAB, ISO images, MSI and NSIS installers and self-extracting programs, in real time and on demand. Password-protected contents cannot be read").into()),
+            archives,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let text = if archives { tr!("{title}: выключено", "{title}: off") } else { tr!("{title}: включено", "{title}: on") };
+            this.state.update(cx, |s, cx| s.update_daemon_config(text, cx, |d| d.scanner.scan_archives = !archives))
+        })),
+    );
+    let idle = state.daemon_config.as_ref().is_some_and(|d| d.scanner.idle_scan);
+    let title = t("Проверять заранее, во время простоя", "Scan ahead while idle");
+    card = card.child(
+        widgets::switch_row(
+            c,
+            "scan-idle",
+            title,
+            Some(t("Когда компьютер свободен и работает от сети, служба тихо проверяет обновившееся. Тогда быстрая проверка занимает секунды", "When the computer is idle and plugged in, the service quietly checks what has changed. A quick scan then takes seconds").into()),
+            idle,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let text = if idle { tr!("{title}: выключено", "{title}: off") } else { tr!("{title}: включено", "{title}: on") };
+            this.state.update(cx, |s, cx| s.update_daemon_config(text, cx, |d| d.scanner.idle_scan = !idle))
+        })),
+    );
+    card.child(widgets::muted(c, t("Изменение настроек — с правами администратора.", "Changing settings requires administrator rights.")))
 }
 
 fn self_protection_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
     let mut card = widgets::card(c).child(widgets::card_header(
         c,
         Icon::Lock,
-        "Самозащита",
-        Some("Защита службы Heimdall от остановки и подмены".into()),
+        t("Самозащита", "Self-protection"),
+        Some(t("Защита службы Heimdall от остановки и подмены", "Protects the Heimdall service from being stopped or replaced").into()),
     ));
     let line = |tone: Tone, text: String| {
         div()
@@ -165,44 +197,44 @@ fn self_protection_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView
     };
     if let Some(sp) = state.status.as_ref().map(|s| &s.self_protection) {
         if !sp.supported {
-            card = card.child(line(Tone::Neutral, "Работает, только когда службу запускает Windows (не в консольном режиме разработки)".into()));
+            card = card.child(line(Tone::Neutral, t("Работает, только когда службу запускает Windows (не в консольном режиме разработки)", "Works only when Windows starts the service (not in console development mode)").into()));
         } else if !sp.enabled {
-            card = card.child(line(Tone::Danger, "Выключена: службу можно остановить, изменить и удалить".into()));
+            card = card.child(line(Tone::Danger, t("Выключена: службу можно остановить, изменить и удалить", "Off: the service can be stopped, changed and deleted").into()));
         } else {
             if let Some(until) = sp.maintenance_until {
                 card = card.child(line(
                     Tone::Warn,
-                    format!("Приостановлена для обновления или удаления до {}", crate::format::when(until, heimdall_core::Timestamp::now())),
+                    tr!("Приостановлена для обновления или удаления до {}", "Paused for an update or uninstall until {}", crate::format::when(until, heimdall_core::Timestamp::now())),
                 ));
             } else {
                 card = card.child(line(
                     if sp.service_locked { Tone::Safe } else { Tone::Danger },
                     if sp.service_locked {
-                        "Служба: остановить, изменить или удалить её нельзя".into()
+                        t("Служба: остановить, изменить или удалить её нельзя", "Service: it cannot be stopped, changed or deleted").into()
                     } else {
-                        "Служба: защита не установлена".into()
+                        t("Служба: защита не установлена", "Service: protection is not applied").into()
                     },
                 ));
             }
             card = card.child(line(
                 if sp.process_locked { Tone::Safe } else { Tone::Danger },
                 if sp.process_locked {
-                    "Процесс: без отладочных привилегий его нельзя завершить, приостановить или прочитать память".into()
+                    t("Процесс: без отладочных привилегий его нельзя завершить, приостановить или прочитать память", "Process: without debug privileges it cannot be ended, suspended or have its memory read").into()
                 } else {
-                    "Процесс: защита не установлена".into()
+                    t("Процесс: защита не установлена", "Process: protection is not applied").into()
                 },
             ));
             let (tone, text) = match &sp.files {
-                FilesIntegrity::Ok => (Tone::Safe, "Файлы программы совпадают с установленными".to_owned()),
-                FilesIntegrity::Unknown => (Tone::Neutral, "Файлы программы ещё не проверены".to_owned()),
+                FilesIntegrity::Ok => (Tone::Safe, t("Файлы программы совпадают с установленными", "Program files match the installed ones").to_owned()),
+                FilesIntegrity::Unknown => (Tone::Neutral, t("Файлы программы ещё не проверены", "Program files have not been checked yet").to_owned()),
                 FilesIntegrity::NoManifest => {
-                    (Tone::Warn, "Нет сведений от установщика о файлах программы — переустановите Heimdall".to_owned())
+                    (Tone::Warn, t("Нет сведений от установщика о файлах программы — переустановите Heimdall", "No file information from the installer: reinstall Heimdall").to_owned())
                 }
-                FilesIntegrity::Modified(list) => (Tone::Danger, format!("Файлы изменены: {} — переустановите Heimdall", list.join(", "))),
+                FilesIntegrity::Modified(list) => (Tone::Danger, tr!("Файлы изменены: {} — переустановите Heimdall", "Files changed: {}; reinstall Heimdall", list.join(", "))),
             };
             card = card.child(line(tone, text));
             if sp.tamper_events > 0 {
-                card = card.child(line(Tone::Danger, format!("Попыток вмешательства с запуска службы: {}", sp.tamper_events)));
+                card = card.child(line(Tone::Danger, tr!("Попыток вмешательства с запуска службы: {}", "Tampering attempts since the service started: {}", sp.tamper_events)));
             }
         }
         for p in &sp.problems {
@@ -210,28 +242,28 @@ fn self_protection_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView
         }
     }
     let Some(on) = state.daemon_config.as_ref().map(|d| d.self_protection.enabled) else {
-        return card.child(widgets::muted(c, "Настройки загружаются…"));
+        return card.child(widgets::muted(c, t("Настройки загружаются…", "Loading settings…")));
     };
     card.child(widgets::divider(c))
         .child(
             widgets::switch_row(
                 c,
                 "sp-enabled",
-                "Самозащита",
-                Some("Выключите, только если нужно остановить службу вручную: тогда её сможет остановить и вредоносная программа".into()),
+                t("Самозащита", "Self-protection"),
+                Some(t("Выключите, только если нужно остановить службу вручную: тогда её сможет остановить и вредоносная программа", "Turn it off only if you need to stop the service by hand: malware could then stop it too").into()),
                 on,
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                let text = if on { "Самозащита выключена" } else { "Самозащита включена" };
+                let text = if on { t("Самозащита выключена", "Self-protection is off") } else { t("Самозащита включена", "Self-protection is on") };
                 this.state.update(cx, |s, cx| s.update_daemon_config(text, cx, |d| d.self_protection.enabled = !on))
             })),
         )
         .child(widgets::muted(
             c,
-            "Закрывает приёмы обычных вредоносных скриптов: sc stop, net stop, sc config, правку службы в реестре и подмену файлов. \
+            t("Закрывает приёмы обычных вредоносных скриптов: sc stop, net stop, sc config, правку службы в реестре и подмену файлов. \
              Программа с отладочными привилегиями (например, taskkill от администратора) процесс завершить может, но Windows \
              сразу перезапустит службу, а вы получите уведомление. Полную защиту процесса Windows даёт только антивирусам, \
-             подписанным Microsoft. Изменение — с правами администратора.",
+             подписанным Microsoft. Изменение — с правами администратора.", "Blocks the tricks of ordinary malicious scripts: sc stop, net stop, sc config, editing the service in the registry and replacing files. A program with debug privileges (for example, taskkill run as administrator) can still end the process, but Windows restarts the service right away and you get a notification. Full process protection is given by Windows only to antivirus programs signed by Microsoft. Changing this requires administrator rights."),
         ))
 }
 
@@ -252,7 +284,7 @@ fn theme_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl
     }));
 
     let modes = widgets::segmented(c).children(
-        [(ThemeMode::System, "Как в системе"), (ThemeMode::Dark, "Тёмная"), (ThemeMode::Light, "Светлая")].into_iter().map(|(mode, label)| {
+        [(ThemeMode::System, t("Как в системе", "Same as system")), (ThemeMode::Dark, t("Тёмная", "Dark")), (ThemeMode::Light, t("Светлая", "Light"))].into_iter().map(|(mode, label)| {
             widgets::segment(c, SharedString::from(format!("mode-{mode:?}")), label, sel.mode == mode).on_click(cx.listener(
                 move |this, _, _, cx| this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.theme.mode = mode)),
             ))
@@ -264,8 +296,8 @@ fn theme_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl
         widgets::switch_row(
             c,
             "dark-alt",
-            format!("Тёмный вариант: {}", alt.name),
-            Some("Альтернативная тёмная палитра этого семейства".into()),
+            tr!("Тёмный вариант: {}", "Dark variant: {}", alt.name),
+            Some(t("Альтернативная тёмная палитра этого семейства", "An alternative dark palette of this family").into()),
             on,
         )
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -289,22 +321,46 @@ fn theme_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl
         }))
     });
 
+    let lang_pref = state.ui_config.language;
+    let system_lang = heimdall_core::i18n::detect_system(true);
+    let languages = widgets::segmented(c).children(
+        [
+            (LanguagePref::System, tr!("Как в системе ({})", "Same as system ({})", system_lang.native_name())),
+            (LanguagePref::Russian, Lang::Ru.native_name().to_string()),
+            (LanguagePref::English, Lang::En.native_name().to_string()),
+        ]
+        .into_iter()
+        .map(|(pref, label)| {
+            widgets::segment(c, SharedString::from(format!("lang-{pref:?}")), label, lang_pref == pref)
+                .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.set_language(pref, cx))))
+        }),
+    );
+
     let dir = crate::config::themes_dir(&state.ui_config);
     widgets::card(c)
-        .child(widgets::card_header(c, Icon::Palette, "Оформление", Some("Цветовая схема и яркость интерфейса".into())))
+        .child(widgets::card_header(c, Icon::Palette, t("Оформление", "Appearance"), Some(t("Язык, цветовая схема и яркость интерфейса", "Language, color scheme and interface brightness").into())))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_4()
+                .child(div().text_sm().text_color(c.text_primary).child(t("Язык", "Language")))
+                .child(languages),
+        )
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_4()
-                .child(div().text_sm().text_color(c.text_primary).child("Яркость"))
+                .child(div().text_sm().text_color(c.text_primary).child(t("Яркость", "Brightness")))
                 .child(modes),
         )
         .children(alt)
-        .child(widgets::section_label(c, "Цветовая схема"))
+        .child(widgets::section_label(c, t("Цветовая схема", "Color scheme")))
         .child(families)
-        .children(custom_row.map(|r| div().flex().flex_col().gap_2().child(widgets::section_label(c, "Свои темы")).child(r)))
-        .child(widgets::muted(c, format!("Свои темы (TOML/JSON) читаются из {} при запуске.", dir.display())))
+        .children(custom_row.map(|r| div().flex().flex_col().gap_2().child(widgets::section_label(c, t("Свои темы", "Custom themes"))).child(r)))
+        .child(widgets::muted(c, tr!("Свои темы (TOML/JSON) читаются из {} при запуске.", "Custom themes (TOML/JSON) are read from {} at startup.", dir.display())))
 }
 
 /// Плитка темы: слева тёмный вариант, справа светлый.
@@ -377,7 +433,7 @@ fn theme_tile(
 fn behaviour_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
     let cfg = &state.ui_config;
     let severities = widgets::segmented(c).children(
-        [(Severity::Info, "Все"), (Severity::Warning, "Внимание и выше"), (Severity::Critical, "Только критичные")].into_iter().map(
+        [(Severity::Info, t("Все", "All")), (Severity::Warning, t("Внимание и выше", "Warning and above")), (Severity::Critical, t("Только критичные", "Critical only"))].into_iter().map(
             |(sev, label)| {
                 widgets::segment(c, SharedString::from(format!("toast-{sev:?}")), label, cfg.toast_min_severity == sev).on_click(
                     cx.listener(move |this, _, _, cx| {
@@ -391,7 +447,7 @@ fn behaviour_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> 
     let confirm_clear = cfg.confirm_clear_history;
     let tray_available = state.has_tray();
     widgets::card(c)
-        .child(widgets::card_header(c, Icon::Bell, "Уведомления и окно", None))
+        .child(widgets::card_header(c, Icon::Bell, t("Уведомления и окно", "Notifications and window"), None))
         .child(
             div()
                 .flex()
@@ -402,8 +458,8 @@ fn behaviour_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> 
                         .flex()
                         .flex_col()
                         .flex_1()
-                        .child(div().text_sm().text_color(c.text_primary).child("Системные уведомления"))
-                        .child(div().text_xs().text_color(c.text_muted).child("О каких тревогах сообщать всплывающим окном")),
+                        .child(div().text_sm().text_color(c.text_primary).child(t("Системные уведомления", "System notifications")))
+                        .child(div().text_xs().text_color(c.text_muted).child(t("О каких тревогах сообщать всплывающим окном", "Which alerts to show as pop-up notifications"))),
                 )
                 .child(severities),
         )
@@ -412,11 +468,11 @@ fn behaviour_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> 
             widgets::switch_row(
                 c,
                 "tray",
-                "Сворачивать в трей при закрытии",
+                t("Сворачивать в трей при закрытии", "Minimize to tray on close"),
                 Some(if tray_available {
-                    "Окно закрывается, защита и уведомления продолжают работать".into()
+                    t("Окно закрывается, защита и уведомления продолжают работать", "The window closes; protection and notifications keep working").into()
                 } else {
-                    "Значок в трее недоступен: закрытие окна завершит программу".into()
+                    t("Значок в трее недоступен: закрытие окна завершит программу", "The tray icon is unavailable: closing the window exits the program").into()
                 }),
                 tray && tray_available,
             )
@@ -427,11 +483,11 @@ fn behaviour_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> 
             widgets::switch_row(
                 c,
                 "confirm-clear",
-                "Спрашивать перед очисткой истории",
+                t("Спрашивать перед очисткой истории", "Ask before clearing history"),
                 Some(if confirm_clear {
-                    "Перед очисткой событий или проверок появится окно подтверждения".into()
+                    t("Перед очисткой событий или проверок появится окно подтверждения", "A confirmation window appears before events or scans are cleared").into()
                 } else {
-                    "История событий и проверок очищается сразу по нажатию кнопки".into()
+                    t("История событий и проверок очищается сразу по нажатию кнопки", "Event and scan history is cleared as soon as you press the button").into()
                 }),
                 confirm_clear,
             )
@@ -442,16 +498,16 @@ fn behaviour_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> 
 }
 
 fn feeds_card(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
-    let mut card = widgets::card(c).child(widgets::card_header(c, Icon::Key, "Ключи доступа к источникам", None)).child(widgets::muted(
+    let mut card = widgets::card(c).child(widgets::card_header(c, Icon::Key, t("Ключи доступа к источникам", "Source access keys"), None)).child(widgets::muted(
         c,
-        "Некоторые источники (abuse.ch) требуют бесплатный ключ. Ключ хранится в службе в зашифрованном \
-         виде (DPAPI) и не показывается после сохранения. Пустое значение удаляет ключ. Нужны права администратора.",
+        t("Некоторые источники (abuse.ch) требуют бесплатный ключ. Ключ хранится в службе в зашифрованном \
+         виде (DPAPI) и не показывается после сохранения. Пустое значение удаляет ключ. Нужны права администратора.", "Some sources (abuse.ch) require a free key. The key is stored encrypted in the service (DPAPI) and is not shown after saving. An empty value deletes the key. Administrator rights are required."),
     ));
     if state.daemon_config.is_none() {
-        return card.child(widgets::muted(c, "Список источников загружается…"));
+        return card.child(widgets::muted(c, t("Список источников загружается…", "Loading sources…")));
     }
     if view.settings.feed_keys.is_empty() {
-        return card.child(widgets::muted(c, "Источников с ключами нет."));
+        return card.child(widgets::muted(c, t("Источников с ключами нет.", "No sources use keys.")));
     }
     for (i, f) in view.settings.feed_keys.iter().enumerate() {
         let id = f.source_id.clone();
@@ -472,7 +528,7 @@ fn feeds_card(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
                         .gap_2()
                         .child(div().w(gpui::px(280.)).flex_shrink_0().text_sm().text_color(c.text_primary).child(f.name.clone()))
                         .child(div().flex_1().child(f.field.clone()))
-                        .child(widgets::button(c, SharedString::from(format!("feed-key-{i}")), "Сохранить", Tone::Neutral).on_click(
+                        .child(widgets::button(c, SharedString::from(format!("feed-key-{i}")), t("Сохранить", "Save"), Tone::Neutral).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 let Some(field) = this.settings.feed_keys.iter().find(|f| f.source_id == id).map(|f| f.field.clone())
                                 else {
@@ -494,13 +550,13 @@ fn vt_card(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<Main
     let vt = state.status.as_ref().map(|s| s.vt.clone());
     let enabled = vt.as_ref().map(|v| v.enabled);
     let status = match &vt {
-        Some(v) if v.enabled && !v.key_set => "VirusTotal включён, но ключ API не задан.".to_owned(),
-        Some(v) if v.enabled => format!(
-            "VirusTotal включён. Запросов сегодня: {} из {}; в очереди: {}.",
+        Some(v) if v.enabled && !v.key_set => t("VirusTotal включён, но ключ API не задан.", "VirusTotal is on, but no API key is set.").to_owned(),
+        Some(v) if v.enabled => tr!(
+            "VirusTotal включён. Запросов сегодня: {} из {}; в очереди: {}.", "VirusTotal is on. Requests today: {} of {}; queued: {}.",
             v.requests_today, v.daily_limit, v.queued
         ),
-        Some(_) => "VirusTotal выключен (по умолчанию). Без вашего решения никакие данные туда не уходят.".to_owned(),
-        None => "Состояние загружается…".to_owned(),
+        Some(_) => t("VirusTotal выключен (по умолчанию). Без вашего решения никакие данные туда не уходят.", "VirusTotal is off (default). No data goes there without your decision.").to_owned(),
+        None => t("Состояние загружается…", "Loading status…").to_owned(),
     };
     widgets::card(c)
         .child(
@@ -511,7 +567,7 @@ fn vt_card(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<Main
                 .child(widgets::icon_tile(c, Icon::Cloud, Tone::Accent, 32.))
                 .child(div().flex_1().child(widgets::heading(c, "VirusTotal")))
                 .children(enabled.filter(|_| state.daemon_config.is_some()).map(|on| {
-                    let (label, tone) = if on { ("Выключить", Tone::Neutral) } else { ("Включить", Tone::Accent) };
+                    let (label, tone) = if on { (t("Выключить", "Turn off"), Tone::Neutral) } else { (t("Включить", "Turn on"), Tone::Accent) };
                     widgets::button(c, "vt-toggle", label, tone)
                         .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.set_vt_enabled(!on, cx))))
                 })),
@@ -519,16 +575,16 @@ fn vt_card(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<Main
         .child(widgets::muted(c, status))
         .child(widgets::muted(
             c,
-            "Используется только ваш собственный ключ API. Проверка запускается только вашей кнопкой и \
+            t("Используется только ваш собственный ключ API. Проверка запускается только вашей кнопкой и \
              отправляет лишь хеш; файл уходит на анализ только по команде «Отправить файл…» с подтверждением, \
-             без пути и имени. Без сети хеш встаёт в очередь. Включение и ключ — с правами администратора.",
+             без пути и имени. Без сети хеш встаёт в очередь. Включение и ключ — с правами администратора.", "Only your own API key is used. A check starts only when you press the button and sends just the hash; a file is uploaded for analysis only with the \"Upload file…\" command after confirmation, without its path or name. Without network the hash is queued. Turning it on and setting the key require administrator rights."),
         ))
         .child(
             div()
                 .flex()
                 .gap_2()
                 .child(div().flex_1().child(view.settings.vt_key.clone()))
-                .child(widgets::button(c, "vt-save", "Сохранить ключ", Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
+                .child(widgets::button(c, "vt-save", t("Сохранить ключ", "Save key"), Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
                     let key = this.settings.vt_key.update(cx, |f, cx| f.take(cx));
                     this.state.update(cx, |s, cx| s.set_vt_key(key.trim().to_owned(), cx));
                 }))),

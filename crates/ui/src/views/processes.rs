@@ -15,6 +15,8 @@ use crate::icons::{icon, Icon};
 use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sort {
     Risk,
@@ -50,9 +52,9 @@ impl RiskFilter {
     /// `short` — для узкой таблицы рядом с панелью деталей.
     fn label(self, short: bool) -> &'static str {
         match (self, short) {
-            (RiskFilter::All, _) => "Все",
-            (RiskFilter::Only(RiskLevel::Critical), true) => "Крит.",
-            (RiskFilter::Only(RiskLevel::Suspicious), true) => "Подозр.",
+            (RiskFilter::All, _) => t("Все", "All"),
+            (RiskFilter::Only(RiskLevel::Critical), true) => t("Крит.", "Crit."),
+            (RiskFilter::Only(RiskLevel::Suspicious), true) => t("Подозр.", "Susp."),
             (RiskFilter::Only(level), _) => format::risk_label(level),
         }
     }
@@ -284,7 +286,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
                         .gap_3()
                         .child(icon(Icon::Search, 16., c.text_muted))
                         .child(div().flex_1().min_w_0().child(view.process_filter.clone()))
-                        .child(widgets::badge(c, Tone::Neutral, format!("{} из {total}", rows.len()))),
+                        .child(widgets::badge(c, Tone::Neutral, tr!("{} из {total}", "{} of {total}", rows.len()))),
                 )
                 .child(
                     div()
@@ -292,29 +294,29 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
                         .flex_wrap()
                         .items_center()
                         .gap_3()
-                        .when(!compact, |d| d.child(div().text_sm().text_color(c.text_muted).child("Риск")))
+                        .when(!compact, |d| d.child(div().text_sm().text_color(c.text_muted).child(t("Риск", "Risk"))))
                         .child(risk_filter),
                 ),
         )
         .child(
             widgets::table_header(c)
                 .pr(px(widgets::SCROLLBAR_GUTTER))
-                .child(header("Риск", Some(Sort::Risk), Some(risk_w), None))
-                .child(header("Процесс", Some(Sort::Name), None, None))
+                .child(header(t("Риск", "Risk"), Some(Sort::Risk), Some(risk_w), None))
+                .child(header(t("Процесс", "Process"), Some(Sort::Name), None, None))
                 .when(!compact, |d| d.child(header("PID", None, Some(60.), None)))
-                .child(header("ЦП", Some(Sort::Cpu), Some(cpu_w), Some(cpu_head)))
-                .child(header("Память", Some(Sort::Memory), Some(mem_w), Some(mem_head)))
-                .child(header("Сеть", Some(Sort::Network), Some(net_w), Some(net_head))),
+                .child(header(t("ЦП", "CPU"), Some(Sort::Cpu), Some(cpu_w), Some(cpu_head)))
+                .child(header(t("Память", "Memory"), Some(Sort::Memory), Some(mem_w), Some(mem_head)))
+                .child(header(t("Сеть", "Network"), Some(Sort::Network), Some(net_w), Some(net_head))),
         )
         .child(if rows.is_empty() {
             widgets::empty_state(
                 c,
                 if total == 0 {
-                    "Загрузка списка процессов…"
+                    t("Загрузка списка процессов…", "Loading processes…")
                 } else if pv.risk != RiskFilter::All && filter.trim().is_empty() {
-                    "Процессов с таким уровнем риска нет"
+                    t("Процессов с таким уровнем риска нет", "No processes at this risk level")
                 } else {
-                    "Ничего не найдено"
+                    t("Ничего не найдено", "Nothing found")
                 },
             )
         } else {
@@ -391,7 +393,7 @@ fn process_row(
             widgets::badge(c, risk_tone(level), text).into_any_element()
         } else {
             // Оценён, правил не сработало: балл 0 без плашки, чтобы не пестрило.
-            div().pl(px(7.)).text_xs().text_color(c.text_muted).child(if compact { "0" } else { "0 · чисто" }).into_any_element()
+            div().pl(px(7.)).text_xs().text_color(c.text_muted).child(if compact { "0" } else { t("0 · чисто", "0 · clean") }).into_any_element()
         }))
         .child(div().flex_1().min_w_0().truncate().text_color(c.text_primary).font_weight(gpui::FontWeight::MEDIUM).child(r.info.name.clone()))
         .when(!compact, |d| d.child(div().w(px(60.)).flex_shrink_0().text_color(c.text_muted).child(pid.to_string())))
@@ -407,7 +409,7 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, ful
         .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.select_process(None, cx))));
     let Some(d) = &state.details else {
         return panel
-            .child(div().flex().justify_between().child(widgets::muted(c, "Загрузка деталей…")).child(close))
+            .child(div().flex().justify_between().child(widgets::muted(c, t("Загрузка деталей…", "Loading details…"))).child(close))
             .into_any_element();
     };
     let info = &d.info;
@@ -427,7 +429,7 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, ful
         .grid_cols(2)
         .gap_2()
         .children(exe.clone().map(|path| {
-            widgets::button_icon(c, "act-scan", Icon::Scan, "Проверить файл", Tone::Neutral).w_full().on_click(cx.listener(
+            widgets::button_icon(c, "act-scan", Icon::Scan, t("Проверить файл", "Scan file"), Tone::Neutral).w_full().on_click(cx.listener(
                 move |this, _, _, cx| {
                     let path = path.clone();
                     this.state.update(cx, |s, cx| s.scan_file(path, cx))
@@ -435,7 +437,7 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, ful
             ))
         }))
         .children(exe.clone().map(|path| {
-            widgets::button_icon(c, "act-inspect", Icon::Eye, "Инспектор", Tone::Neutral).w_full().on_click(cx.listener(
+            widgets::button_icon(c, "act-inspect", Icon::Eye, t("Инспектор", "Inspector"), Tone::Neutral).w_full().on_click(cx.listener(
                 move |this, _, _, cx| {
                     let path = path.clone();
                     this.state.update(cx, |s, cx| s.inspect_file(path, cx))
@@ -444,13 +446,13 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, ful
         }))
         .children(sha.map(|sha| {
             // Кнопка видна всегда: выключенный VirusTotal объясняет, где его включить.
-            widgets::button_icon(c, "act-vt", Icon::Cloud, "Проверить в VT", Tone::Neutral).w_full().on_click(cx.listener(
+            widgets::button_icon(c, "act-vt", Icon::Cloud, t("Проверить в VT", "Check in VT"), Tone::Neutral).w_full().on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.state.update(cx, |s, cx| {
                         if s.vt_enabled() {
                             s.vt_check(sha, cx)
                         } else {
-                            s.set_notice("VirusTotal выключен: включите его и задайте свой ключ API в «Настройках»", true);
+                            s.set_notice(t("VirusTotal выключен: включите его и задайте свой ключ API в «Настройках»", "VirusTotal is off: turn it on and set your API key in Settings"), true);
                             cx.notify();
                         }
                     })
@@ -466,7 +468,7 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, ful
                         cx.notify();
                     }
                     Some(Err(reason)) => this.state.update(cx, |s, cx| {
-                        s.set_notice(format!("Песочница недоступна: {reason}"), true);
+                        s.set_notice(tr!("Песочница недоступна: {reason}", "Sandbox unavailable: {reason}"), true);
                         cx.notify();
                     }),
                     None => {}
@@ -476,7 +478,7 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, ful
     let net_blocked = exe.as_deref().is_some_and(|p| state.app_blocked(p));
     let net_button = exe.clone().map(|path| {
         if net_blocked {
-            widgets::button_icon(c, "act-net", Icon::Globe, "Разблокировать сеть", Tone::Neutral)
+            widgets::button_icon(c, "act-net", Icon::Globe, t("Разблокировать сеть", "Unblock network"), Tone::Neutral)
                 .w_full()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let path = path.clone();
@@ -484,7 +486,7 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, ful
                 }))
         } else {
             let name = name.clone();
-            widgets::button_icon(c, "act-net", Icon::Ban, "Заблокировать сеть", Tone::Warn).w_full().on_click(cx.listener(
+            widgets::button_icon(c, "act-net", Icon::Ban, t("Заблокировать сеть", "Block network"), Tone::Warn).w_full().on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.confirm = Some(Confirm::BlockApp { path: path.clone(), name: name.clone() });
                     cx.notify();
@@ -496,19 +498,19 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, ful
         .grid()
         .grid_cols(2)
         .gap_2()
-        .child(widgets::button(c, "act-freeze", "Заморозить", Tone::Warn).w_full().on_click(cx.listener(move |this, _, _, cx| {
+        .child(widgets::button(c, "act-freeze", t("Заморозить", "Freeze"), Tone::Warn).w_full().on_click(cx.listener(move |this, _, _, cx| {
             this.state.update(cx, |s, cx| s.process_action(pid, ProcessAction::Freeze, cx))
         })))
-        .child(widgets::button(c, "act-resume", "Возобновить", Tone::Neutral).w_full().on_click(cx.listener(move |this, _, _, cx| {
+        .child(widgets::button(c, "act-resume", t("Возобновить", "Resume"), Tone::Neutral).w_full().on_click(cx.listener(move |this, _, _, cx| {
             this.state.update(cx, |s, cx| s.process_action(pid, ProcessAction::Resume, cx))
         })))
         .children(net_button)
-        .child(widgets::button(c, "act-kill", "Завершить…", Tone::Danger).w_full().on_click(cx.listener(move |this, _, _, cx| {
+        .child(widgets::button(c, "act-kill", t("Завершить…", "End…"), Tone::Danger).w_full().on_click(cx.listener(move |this, _, _, cx| {
             this.confirm = Some(Confirm::Kill { pid, name: name.clone(), alert_id: None });
             cx.notify();
         })))
         .children(exe.map(|path| {
-            widgets::button_icon(c, "act-quarantine", Icon::Lock, "В карантин", Tone::Danger).w_full().on_click(cx.listener(
+            widgets::button_icon(c, "act-quarantine", Icon::Lock, t("В карантин", "Quarantine"), Tone::Danger).w_full().on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.confirm = Some(Confirm::Quarantine { path: path.clone(), alert_id: None });
                     cx.notify();
@@ -519,9 +521,9 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, ful
         .flex()
         .flex_col()
         .gap_2()
-        .child(widgets::section_label(c, "Анализ"))
+        .child(widgets::section_label(c, t("Анализ", "Analysis")))
         .child(analysis)
-        .child(widgets::section_label(c, "Управление процессом"))
+        .child(widgets::section_label(c, t("Управление процессом", "Process control")))
         .child(control);
 
     div()
@@ -553,10 +555,10 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, ful
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(widgets::badge(c, risk_tone(level), format!("Риск {} · {}", d.assessment.total, format::risk_label(level))))
+                .child(widgets::badge(c, risk_tone(level), tr!("Риск {} · {}", "Risk {} · {}", d.assessment.total, format::risk_label(level))))
                 .child(widgets::muted(
                     c,
-                    format!("пороги: {}/{}/{}", scoring.suspicious_threshold, scoring.dangerous_threshold, scoring.critical_threshold),
+                    tr!("пороги: {}/{}/{}", "thresholds: {}/{}/{}", scoring.suspicious_threshold, scoring.dangerous_threshold, scoring.critical_threshold),
                 )),
         )
         .child(widgets::divider(c))
@@ -573,7 +575,7 @@ fn details_panel(c: &ThemeColors, state: &AppState, scoring: &ScoringConfig, ful
 
 fn facts(c: &ThemeColors, d: &ProcessDetails) -> impl IntoElement {
     let i = &d.info;
-    let opt = |v: Option<String>| v.unwrap_or_else(|| "недоступно".into());
+    let opt = |v: Option<String>| v.unwrap_or_else(|| t("недоступно", "unavailable").into());
     const LABEL_W: f32 = 110.;
     div()
         .flex()
@@ -584,13 +586,13 @@ fn facts(c: &ThemeColors, d: &ProcessDetails) -> impl IntoElement {
                 .flex()
                 .flex_col()
                 .child(widgets::field_w(c, "PID", i.pid.to_string(), LABEL_W))
-                .child(widgets::field_w(c, "Родитель", opt(i.parent_pid.map(|p| p.to_string())), LABEL_W))
-                .child(widgets::field_w(c, "Пользователь", opt(i.user.clone()), LABEL_W))
-                .child(widgets::field_w(c, "Подпись", format::signature(&i.signature), LABEL_W))
-                .child(widgets::field_w(c, "Потоки", i.thread_count.to_string(), LABEL_W)),
+                .child(widgets::field_w(c, t("Родитель", "Parent"), opt(i.parent_pid.map(|p| p.to_string())), LABEL_W))
+                .child(widgets::field_w(c, t("Пользователь", "User"), opt(i.user.clone()), LABEL_W))
+                .child(widgets::field_w(c, t("Подпись", "Signature"), format::signature(&i.signature), LABEL_W))
+                .child(widgets::field_w(c, t("Потоки", "Threads"), i.thread_count.to_string(), LABEL_W)),
         )
-        .child(widgets::field_block(c, "Путь", opt(i.exe_path.as_ref().map(|p| p.display().to_string()))))
-        .child(widgets::field_block(c, "Командная строка", opt(i.cmdline.clone())))
+        .child(widgets::field_block(c, t("Путь", "Path"), opt(i.exe_path.as_ref().map(|p| p.display().to_string()))))
+        .child(widgets::field_block(c, t("Командная строка", "Command line"), opt(i.cmdline.clone())))
         .child(widgets::field_block(c, "SHA-256", opt(i.sha256.map(|h| h.to_string()))))
 }
 
@@ -605,7 +607,7 @@ fn scan_summary(c: &ThemeColors, r: &MultiScanReport) -> impl IntoElement {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Проверка сканером"))
+                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(t("Проверка сканером", "Scanner check")))
                 .child(widgets::badge(c, scanner::ratio_tone(r), scanner::ratio_label(r)))
                 .child(widgets::muted(c, format::ago(r.scanned_at, now()))),
         );
@@ -618,9 +620,9 @@ fn scan_summary(c: &ThemeColors, r: &MultiScanReport) -> impl IntoElement {
 }
 
 fn hits(c: &ThemeColors, d: &ProcessDetails) -> impl IntoElement {
-    let mut col = div().flex().flex_col().gap_2().child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Почему такая оценка"));
+    let mut col = div().flex().flex_col().gap_2().child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(t("Почему такая оценка", "Why this score")));
     if d.assessment.hits.is_empty() {
-        return col.child(widgets::muted(c, "Ни одно правило не сработало."));
+        return col.child(widgets::muted(c, t("Ни одно правило не сработало.", "No rules triggered.")));
     }
     for h in &d.assessment.hits {
         col = col.child(
@@ -642,11 +644,11 @@ fn hits(c: &ThemeColors, d: &ProcessDetails) -> impl IntoElement {
                         .child(div().flex_1().min_w_0().child(h.title.clone())),
                 )
                 .children(h.evidence.iter().map(|e| div().pl(px(44.)).text_xs().text_color(c.text_muted).child(e.clone())))
-                .child(div().pl(px(44.)).text_xs().text_color(c.text_muted).child(format!("правило {}", h.rule_id))),
+                .child(div().pl(px(44.)).text_xs().text_color(c.text_muted).child(tr!("правило {}", "rule {}", h.rule_id))),
         );
     }
     if let Some(m) = &d.assessment.miner {
-        col = col.child(widgets::muted(c, format!("Майнер: уверенность {:?}, слоёв с признаками: {}", m.confidence, m.layers.len())));
+        col = col.child(widgets::muted(c, tr!("Майнер: уверенность {:?}, слоёв с признаками: {}", "Miner: confidence {:?}, layers with indicators: {}", m.confidence, m.layers.len())));
     }
     col
 }
@@ -656,7 +658,7 @@ fn connections(c: &ThemeColors, d: &ProcessDetails) -> impl IntoElement {
         .flex()
         .flex_col()
         .gap_1()
-        .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("Соединения ({})", d.connections.len())));
+        .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(tr!("Соединения ({})", "Connections ({})", d.connections.len())));
     for n in d.connections.iter().take(50) {
         let remote = n.remote.map(|r| r.to_string()).unwrap_or_else(|| "—".into());
         col = col.child(

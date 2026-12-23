@@ -21,6 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPED,
 };
 
+use heimdall_core::i18n::t;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     Open,
@@ -116,7 +117,7 @@ fn add_icon(hwnd: HWND, state: &State) {
 }
 
 fn show_menu(hwnd: HWND) -> usize {
-    let (open, quit) = (wide("Открыть Heimdall"), wide("Выход"));
+    let (open, quit) = (wide(t("Открыть Heimdall", "Open Heimdall")), wide(t("Выход", "Exit")));
     // SAFETY: меню создаётся и уничтожается здесь же; строки живы во время TrackPopupMenu.
     unsafe {
         let menu = CreatePopupMenu();

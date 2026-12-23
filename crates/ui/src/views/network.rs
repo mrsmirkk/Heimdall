@@ -16,6 +16,8 @@ use crate::icons::Icon;
 use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Connections,
@@ -27,13 +29,13 @@ pub enum Tab {
 pub fn parse_target(s: &str) -> Result<(IpAddr, Option<u8>), String> {
     let s = s.trim();
     let (ip, prefix) = match s.split_once('/') {
-        Some((ip, p)) => (ip, Some(p.parse::<u8>().map_err(|_| format!("некорректная длина префикса: {p}"))?)),
+        Some((ip, p)) => (ip, Some(p.parse::<u8>().map_err(|_| tr!("некорректная длина префикса: {p}", "invalid prefix length: {p}"))?)),
         None => (s, None),
     };
-    let ip: IpAddr = ip.parse().map_err(|_| format!("некорректный IP-адрес: {ip}"))?;
+    let ip: IpAddr = ip.parse().map_err(|_| tr!("некорректный IP-адрес: {ip}", "invalid IP address: {ip}"))?;
     let max = if ip.is_ipv4() { 32 } else { 128 };
     if prefix.is_some_and(|p| p > max) {
-        return Err(format!("префикс больше /{max}"));
+        return Err(tr!("префикс больше /{max}", "prefix larger than /{max}"));
     }
     Ok((ip, prefix))
 }
@@ -46,14 +48,14 @@ fn blockable(ip: IpAddr) -> bool {
 pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
     let tabs = widgets::segmented(c)
         .child(
-            widgets::segment(c, "tab-conn", format!("Соединения ({})", state.connections.len()), view.network_tab == Tab::Connections)
+            widgets::segment(c, "tab-conn", tr!("Соединения ({})", "Connections ({})", state.connections.len()), view.network_tab == Tab::Connections)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.network_tab = Tab::Connections;
                     cx.notify();
                 })),
         )
         .child(
-            widgets::segment(c, "tab-rules", format!("Правила фаервола ({})", state.rules.len()), view.network_tab == Tab::Rules)
+            widgets::segment(c, "tab-rules", tr!("Правила фаервола ({})", "Firewall rules ({})", state.rules.len()), view.network_tab == Tab::Rules)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.network_tab = Tab::Rules;
                     cx.notify();
@@ -78,10 +80,10 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
 /// показ: правила Heimdall живут в WFP и от этих переключателей не зависят.
 fn firewall_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
     let (tone, summary) = match state.firewall {
-        None => (Tone::Neutral, "Проверяется…".to_string()),
-        Some(None) => (Tone::Neutral, "Состояние недоступно: служба брандмауэра остановлена или его заменяет другой сетевой экран".to_string()),
-        Some(Some(f)) if f.active_off() => (Tone::Warn, "Выключен для части сетей: входящие подключения не фильтруются".to_string()),
-        Some(Some(_)) => (Tone::Safe, "Включён для всех сетей".to_string()),
+        None => (Tone::Neutral, t("Проверяется…", "Checking…").to_string()),
+        Some(None) => (Tone::Neutral, t("Состояние недоступно: служба брандмауэра остановлена или его заменяет другой сетевой экран", "Status unavailable: the firewall service is stopped or replaced by another firewall").to_string()),
+        Some(Some(f)) if f.active_off() => (Tone::Warn, t("Выключен для части сетей: входящие подключения не фильтруются", "Off for some networks: incoming connections are not filtered").to_string()),
+        Some(Some(_)) => (Tone::Safe, t("Включён для всех сетей", "On for all networks").to_string()),
     };
     let profiles = state.firewall.flatten().map(|f| {
         div().flex().flex_wrap().gap_x_6().gap_y_1().children(Profile::ALL.into_iter().map(move |p| {
@@ -94,10 +96,10 @@ fn firewall_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> i
                 .child(widgets::dot(if on { c.status_safe } else { c.status_warn }, 7.))
                 .child(div().text_color(c.text_primary).child(p.title()))
                 .child(div().text_color(c.text_muted).child(match (on, f.is_active(p)) {
-                    (true, true) => "вкл · подключена",
-                    (true, false) => "вкл",
-                    (false, true) => "выкл · подключена",
-                    (false, false) => "выкл",
+                    (true, true) => t("вкл · подключена", "on · connected"),
+                    (true, false) => t("вкл", "on"),
+                    (false, true) => t("выкл · подключена", "off · connected"),
+                    (false, false) => t("выкл", "off"),
                 }))
         }))
     });
@@ -114,12 +116,12 @@ fn firewall_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> i
                     .flex_1()
                     .min_w_0()
                     .gap_1()
-                    .child(widgets::heading(c, "Брандмауэр Windows"))
+                    .child(widgets::heading(c, t("Брандмауэр Windows", "Windows Firewall")))
                     .child(div().text_sm().text_color(c.text_muted).child(summary))
                     .children(profiles.map(|p| p.pt_1())),
             )
             .child(
-                widgets::button_icon(c, "fw-settings", Icon::Settings, "Параметры", Tone::Neutral)
+                widgets::button_icon(c, "fw-settings", Icon::Settings, t("Параметры", "Settings"), Tone::Neutral)
                     .on_click(cx.listener(|_, _, _, cx| cx.open_url(super::overview::FIREWALL_URI))),
             ),
     )
@@ -132,7 +134,7 @@ fn connections(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
     rows.sort_by_key(|n| (n.remote.is_none(), n.pid, n.local.port()));
     let rows = Rc::new(rows);
     if rows.is_empty() {
-        return widgets::card(c).child(widgets::empty_state(c, "Соединений нет или список ещё загружается")).into_any_element();
+        return widgets::card(c).child(widgets::empty_state(c, t("Соединений нет или список ещё загружается", "No connections, or the list is still loading"))).into_any_element();
     }
     // Колонки по ширине страницы: в узком окне сначала прячется локальный
     // адрес, затем состояние, кнопка блокировки становится значком.
@@ -183,7 +185,7 @@ fn connections(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
                             (Some(h), Some(r)) => format!("{h} ({r})"),
                             (None, Some(r)) => r.to_string(),
                             // Прослушиваемый порт: без удалённой стороны показываем свой адрес.
-                            _ if !show_local => format!("слушает {}", n.local),
+                            _ if !show_local => tr!("слушает {}", "listening on {}", n.local),
                             _ => "—".into(),
                         }))
                         .when(show_state, |d| {
@@ -195,11 +197,11 @@ fn connections(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
                             });
                             if icon_block {
                                 widgets::ghost_icon_button(c, ("block", ix), Icon::Ban, 28.)
-                                    .tooltip(super::tip(c, "Блокировать адрес"))
+                                    .tooltip(super::tip(c, t("Блокировать адрес", "Block address")))
                                     .on_click(block)
                                     .into_any_element()
                             } else {
-                                widgets::small_button_icon(c, ("block", ix), Icon::Ban, "Блокировать", Tone::Danger).on_click(block).into_any_element()
+                                widgets::small_button_icon(c, ("block", ix), Icon::Ban, t("Блокировать", "Block"), Tone::Danger).on_click(block).into_any_element()
                             }
                         })))
                 })
@@ -215,11 +217,11 @@ fn connections(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
         .child(
             widgets::table_header(c)
                 .border_t_0()
-                .child(header("Процесс", Some(name_w)))
-                .child(header("Прот.", Some(44.)))
-                .when(show_local, |d| d.child(header("Локальный адрес", Some(190.))))
-                .child(header(if show_local { "Удалённый адрес" } else { "Адрес" }, None))
-                .when(show_state, |d| d.child(header("Состояние", Some(96.))))
+                .child(header(t("Процесс", "Process"), Some(name_w)))
+                .child(header(t("Прот.", "Proto"), Some(44.)))
+                .when(show_local, |d| d.child(header(t("Локальный адрес", "Local address"), Some(190.))))
+                .child(header(if show_local { t("Удалённый адрес", "Remote address") } else { t("Адрес", "Address") }, None))
+                .when(show_state, |d| d.child(header(t("Состояние", "State"), Some(96.))))
                 .child(header("", Some(block_w)))
                 .pr(px(widgets::SCROLLBAR_GUTTER)),
         )
@@ -230,18 +232,18 @@ fn connections(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
 fn rules(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
     let now = now();
     let add = widgets::card(c)
-        .child(widgets::card_header(c, Icon::Ban, "Заблокировать адрес", Some("IP или подсеть: правило WFP на вход и выход".into())))
+        .child(widgets::card_header(c, Icon::Ban, t("Заблокировать адрес", "Block an address"), Some(t("IP или подсеть: правило WFP на вход и выход", "IP or subnet: inbound and outbound WFP rule").into())))
         .child(widgets::muted(
             c,
-            "Входящие и исходящие соединения с адресом будут запрещены на уровне WFP. Правила снимаются, \
-             если служба остановлена (без «вечных» блокировок). Нужны права администратора.",
+            t("Входящие и исходящие соединения с адресом будут запрещены на уровне WFP. Правила снимаются, \
+             если служба остановлена (без «вечных» блокировок). Нужны права администратора.", "Incoming and outgoing connections with the address will be blocked at the WFP level. Rules are removed if the service stops (no permanent blocks). Administrator rights are required."),
         ))
         .child(
             div()
                 .flex()
                 .gap_2()
                 .child(div().flex_1().child(view.block_input.clone()))
-                .child(widgets::button_icon(c, "block-add", Icon::Ban, "Заблокировать", Tone::Accent).on_click(cx.listener(|this, _, _, cx| {
+                .child(widgets::button_icon(c, "block-add", Icon::Ban, t("Заблокировать", "Block"), Tone::Accent).on_click(cx.listener(|this, _, _, cx| {
                     let text = this.block_input.read(cx).text().to_owned();
                     match parse_target(&text) {
                         Ok((ip, prefix)) => {
@@ -256,16 +258,16 @@ fn rules(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainVi
                 }))),
         );
 
-    let mut list = widgets::card(c).child(widgets::card_header(c, Icon::List, "Действующие правила", None));
+    let mut list = widgets::card(c).child(widgets::card_header(c, Icon::List, t("Действующие правила", "Active rules"), None));
     if state.rules.is_empty() {
-        list = list.child(widgets::muted(c, "Правил нет"));
+        list = list.child(widgets::muted(c, t("Правил нет", "No rules")));
     }
     for (i, r) in state.rules.iter().enumerate() {
         let (ip, prefix) = (r.remote, r.prefix);
         let app = r.app.clone();
         let origin = match &r.origin {
-            FirewallRuleOrigin::User => "вручную".to_owned(),
-            FirewallRuleOrigin::Feed { source_id } => format!("фид {source_id}"),
+            FirewallRuleOrigin::User => t("вручную", "manual").to_owned(),
+            FirewallRuleOrigin::Feed { source_id } => tr!("фид {source_id}", "feed {source_id}"),
         };
         let row = div()
             .flex()
@@ -280,19 +282,19 @@ fn rules(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainVi
                     .min_w_0()
                     .truncate()
                     .child(match &app {
-                        Some(p) => format!(
-                            "Программа: {}",
+                        Some(p) => tr!(
+                            "Программа: {}", "Program: {}",
                             p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
                         ),
                         None => format!("{ip}/{prefix}"),
                     })
                     .when_some(app.clone(), |d, p| d.tooltip(super::tip(c, p.display().to_string()))),
             )
-            .child(widgets::badge(c, if r.active { Tone::Safe } else { Tone::Warn }, if r.active { "активно" } else { "не применено" }))
+            .child(widgets::badge(c, if r.active { Tone::Safe } else { Tone::Warn }, if r.active { t("активно", "active") } else { t("не применено", "not applied") }))
             .child(div().flex_1().text_color(c.text_muted).child(format!("{origin} · {}", format::ago(r.created_at, now))));
         let row = if r.origin == FirewallRuleOrigin::User {
             row.child(
-                widgets::button(c, SharedString::from(format!("unblock-{i}")), "Снять", Tone::Neutral)
+                widgets::button(c, SharedString::from(format!("unblock-{i}")), t("Снять", "Remove"), Tone::Neutral)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let app = app.clone();
                         this.state.update(cx, |s, cx| match app {

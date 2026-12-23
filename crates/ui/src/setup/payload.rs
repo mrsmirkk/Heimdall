@@ -16,6 +16,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
+use heimdall_core::i18n::t;
 pub const MAGIC: &[u8; 16] = b"HEIMDALL.PAYLOAD";
 const TRAILER: usize = MAGIC.len() + 8;
 /// Больше заголовков PE не бывает; читаем столько, чтобы найти каталог безопасности.
@@ -97,9 +98,9 @@ impl Bundle {
         let tail: &[u8; TRAILER] = bytes
             .get((end as usize).saturating_sub(TRAILER)..end as usize)
             .and_then(|t| t.try_into().ok())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "установщик повреждён: нет хвоста"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, t("установщик повреждён: нет хвоста", "the installer is corrupted: no trailer")))?;
         let layout = parse(tail, end)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "в файле нет нагрузки установщика"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, t("в файле нет нагрузки установщика", "the file has no installer payload")))?;
         Ok(Self { bytes, layout })
     }
 

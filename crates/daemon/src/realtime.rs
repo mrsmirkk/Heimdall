@@ -15,8 +15,11 @@
 //! Критические процессы системы не замораживаются никогда.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -28,9 +31,12 @@ use heimdall_core::scoring::normalize_path;
 use heimdall_core::{Sha256, Timestamp};
 use tokio::sync::{mpsc, watch};
 
-use crate::scanner::{self, yara, ScanContext, ScanEngine};
+use crate::scanner::{self, yara, ScanContext, ScanEngine, Scanned};
+use crate::scanner::job::Marks;
 use crate::storage::{self, Storage};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 /// Сколько ждать тишины после последнего изменения файла.
 const SETTLE: Duration = Duration::from_millis(1500);
 const FLUSH_EVERY: Duration = Duration::from_millis(250);
@@ -40,13 +46,16 @@ const PROFILES_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Файл занят другим процессом — сколько раз пробовать снова.
 const MAX_RETRIES: u8 = 8;
 const CACHE_LIMIT: usize = 50_000;
+/// Столько запущенных программ держим открытыми, пока до них не дошла очередь.
+const MAX_OPEN: usize = 512;
 /// Опрос списка процессов, если ETW недоступен.
 const POLL_EVERY: Duration = Duration::from_secs(1);
 
 /// Что пришло от источников.
 #[derive(Debug)]
 enum Trigger {
-    Process { pid: u32, image: Option<PathBuf> },
+    /// `file` — программа, открытая в момент запуска.
+    Process { pid: u32, image: Option<PathBuf>, file: Option<File> },
     File(PathBuf),
 }
 
@@ -60,7 +69,8 @@ struct Outcome {
     scanned: bool,
 }
 
-type Key = (String, u64, i64);
+/// Путь, размер, дата и отметка журнала изменений: одной даты мало, её легко вернуть.
+type Key = (String, u64, i64, Option<Vec<u8>>);
 
 #[derive(Clone)]
 struct Cached {
@@ -68,24 +78,47 @@ struct Cached {
     detected: Option<Arc<MultiScanReport>>,
 }
 
-/// Состояние, которое уходит в blocking-пул на время пачки и возвращается обратно.
+/// Проверка файлов с общим кешем. Копии работают параллельно: запуск программ и
+/// новые файлы идут разными очередями, чтобы распаковка большого архива из
+/// «Загрузок» не задерживала проверку запущенной программы.
+#[derive(Clone)]
 struct Worker {
     engine: Arc<ScanEngine>,
     storage: Storage,
-    cache: HashMap<Key, Cached>,
+    cache: Arc<Mutex<HashMap<Key, Cached>>>,
+    marks: Arc<Marks>,
 }
 
-fn file_key(path: &Path) -> Option<(Key, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
+/// Файл в очереди.
+struct Job {
+    path: PathBuf,
+    /// Для запущенной программы.
+    pid: Option<u32>,
+    /// Уже открытый файл: по пути его может не быть.
+    file: Option<File>,
+    tries: u8,
+}
+
+/// Итог пачки: проверенное и занятые файлы, к которым надо вернуться.
+type BatchResult = (Vec<Outcome>, Vec<(PathBuf, u8)>);
+
+fn file_key(path: &Path, file: Option<&File>, marks: &Marks) -> Option<(Key, u64)> {
+    let meta = match file {
+        Some(f) => f.metadata().ok()?,
+        None => crate::streams::readable(path).ok()??,
+    };
     let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as i64;
-    Some(((normalize_path(&path.to_string_lossy()), meta.len(), mtime), meta.len()))
+    let mark = match file {
+        Some(f) => marks.of(path, f),
+        None => File::open(path).ok().and_then(|f| marks.of(path, &f)),
+    };
+    Some(((normalize_path(&path.to_string_lossy()), meta.len(), mtime, mark), meta.len()))
 }
 
 enum Check {
     Done(Outcome),
+    /// Программа чиста, но несёт архив: он ещё не проверен.
+    Later(Outcome),
     /// Файл занят (ещё пишется) — повторить позже.
     Busy,
     /// Нечего проверять: исчез, папка, слишком большой.
@@ -93,33 +126,81 @@ enum Check {
 }
 
 impl Worker {
-    fn check(&mut self, ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, path: &Path, pid: Option<u32>) -> Check {
-        let Some((key, size)) = file_key(path) else { return Check::Skip };
+    fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<Key, Cached>> {
+        self.cache.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn batch(&self, ctx: &ScanContext, batch: Vec<Job>) -> BatchResult {
+        let mut scanners = yara::Scanners::new(ctx.yara_sets(), ctx.yara_timeout());
+        let mut done = Vec::new();
+        let mut retry = Vec::new();
+        for Job { path, pid, file, tries } in batch {
+            if ctx.cancelled() {
+                break;
+            }
+            match self.check(ctx, &mut scanners, &path, pid, file) {
+                Check::Done(o) => done.push(o),
+                Check::Later(o) => {
+                    done.push(o);
+                    retry.push((path, 0));
+                }
+                Check::Busy if tries < MAX_RETRIES => retry.push((path, tries + 1)),
+                Check::Busy | Check::Skip => {}
+            }
+        }
+        (done, retry)
+    }
+
+    fn check(
+        &self,
+        ctx: &ScanContext,
+        scanners: &mut yara::Scanners<'_>,
+        path: &Path,
+        pid: Option<u32>,
+        file: Option<File>,
+    ) -> Check {
+        let Some((key, size)) = file_key(path, file.as_ref(), &self.marks) else { return Check::Skip };
         if size > ctx.max_file_size() {
             return Check::Skip;
         }
-        if let Some(c) = self.cache.get(&key)
-            && c.generation == ctx.generation()
-        {
-            let report = c.detected.clone();
-            return Check::Done(Outcome { path: path.to_path_buf(), pid, report, scanned: false });
+        let cached = self.cache().get(&key).filter(|c| c.generation == ctx.generation()).cloned();
+        if let Some(c) = cached {
+            return Check::Done(Outcome { path: path.to_path_buf(), pid, report: c.detected, scanned: false });
         }
-        let data = match std::fs::read(path) {
+        let data = match file {
+            Some(mut f) => {
+                let mut data = Vec::with_capacity(size as usize);
+                f.read_to_end(&mut data).map(|_| data)
+            }
+            None => std::fs::read(path),
+        };
+        let data = match data {
             Ok(d) => d,
             // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION: файл ещё пишут.
             Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => return Check::Busy,
             Err(_) => return Check::Skip,
         };
-        let report = self.engine.scan_data(ctx, scanners, path, &data);
+        // Распаковка большого установщика задержала бы проверку других запусков:
+        // сначала сама программа, а её содержимое — в очереди файлов. Если файл уже
+        // удалён, другого случая не будет.
+        let Scanned { report, deferred, .. } = self.engine.scan_program(ctx, scanners, None, path, &data, pid.is_none() || !path.exists(), None);
         drop(data);
+        if deferred && !report.results.iter().any(|r| r.detected()) {
+            return Check::Later(Outcome { path: path.to_path_buf(), pid, report: None, scanned: false });
+        }
+        if ctx.cancelled() {
+            return Check::Skip;
+        }
         if let Err(e) = self.storage.blocking(|c| storage::save_scan_result(c, &report, ctx.generation())) {
             tracing::warn!(error = %e, "сохранение результата проверки");
         }
         let detected = report.results.iter().any(|r| r.detected()).then(|| Arc::new(report));
-        if self.cache.len() >= CACHE_LIMIT {
-            self.cache.clear();
+        let mut cache = self.cache();
+        if cache.len() >= CACHE_LIMIT {
+            cache.clear();
         }
-        self.cache.insert(key, Cached { generation: ctx.generation(), detected: detected.clone() });
+        cache.insert(key, Cached { generation: ctx.generation(), detected: detected.clone() });
+        drop(cache);
         Check::Done(Outcome { path: path.to_path_buf(), pid, report: detected, scanned: true })
     }
 }
@@ -226,9 +307,12 @@ impl RealtimeService {
         let mut sources = Sources::default();
         let mut profiles: Vec<PathBuf> = Vec::new();
         let mut profiles_at: Option<Instant> = None;
-        let mut worker = Some(Worker { engine: Arc::clone(&self.engine), storage: self.storage.clone(), cache: HashMap::new() });
+        let worker = Worker { engine: Arc::clone(&self.engine), storage: self.storage.clone(), cache: Arc::default(), marks: Arc::new(Marks::new(false)) };
+        // Проверка новых файлов, которая идёт сейчас (не больше одной).
+        let mut file_job: Option<tokio::task::JoinHandle<BatchResult>> = None;
+        let cancel = Arc::new(AtomicBool::new(false));
         let mut files: HashMap<PathBuf, (Instant, u8)> = HashMap::new();
-        let mut procs: Vec<(u32, PathBuf)> = Vec::new();
+        let mut procs: Vec<Job> = Vec::new();
         let mut counters = (0u64, 0u64, None::<Timestamp>);
 
         let mut reconcile = tokio::time::interval(RECONCILE_EVERY);
@@ -247,11 +331,12 @@ impl RealtimeService {
                     self.publish(&cfg, &sources, counters);
                 }
                 Some(t) = rx.recv() => match t {
-                    Trigger::Process { pid, image } => {
+                    Trigger::Process { pid, image, file } => {
                         if let Some(image) = image.or_else(|| image_of(pid))
                             && !self.is_excluded(&image)
                         {
-                            procs.push((pid, image));
+                            let file = file.filter(|_| procs.len() < MAX_OPEN);
+                            procs.push(Job { path: image, pid: Some(pid), file, tries: 0 });
                         }
                     }
                     Trigger::File(path) => {
@@ -262,62 +347,69 @@ impl RealtimeService {
                 },
                 _ = flush.tick() => {
                     let now = Instant::now();
-                    let mut batch: Vec<(PathBuf, Option<u32>, u8)> = procs.drain(..).map(|(pid, p)| (p, Some(pid), 0)).collect();
-                    files.retain(|path, (at, tries)| {
-                        if now.duration_since(*at) >= SETTLE {
-                            batch.push((path.clone(), None, *tries));
-                            false
-                        } else {
-                            true
+                    if file_job.is_none() {
+                        let mut batch: Vec<Job> = Vec::new();
+                        files.retain(|path, (at, tries)| {
+                            if now.duration_since(*at) >= SETTLE {
+                                batch.push(Job { path: path.clone(), pid: None, file: None, tries: *tries });
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if !batch.is_empty() {
+                            let ctx = self.engine.context().await.with_cancel(Arc::clone(&cancel));
+                            let w = worker.clone();
+                            file_job = Some(tokio::task::spawn_blocking(move || w.batch(&ctx, batch)));
                         }
-                    });
-                    if batch.is_empty() {
+                    }
+                    if procs.is_empty() {
                         continue;
                     }
-                    let Some(w) = worker.take() else { continue };
-                    let ctx = self.engine.context().await;
-                    let res = tokio::task::spawn_blocking(move || {
-                        let mut w = w;
-                        let mut scanners = yara::Scanners::new(ctx.yara_sets(), ctx.yara_timeout());
-                        let mut done = Vec::new();
-                        let mut retry = Vec::new();
-                        for (path, pid, tries) in batch {
-                            match w.check(&ctx, &mut scanners, &path, pid) {
-                                Check::Done(o) => done.push(o),
-                                Check::Busy if tries < MAX_RETRIES => retry.push((path, tries + 1)),
-                                Check::Busy | Check::Skip => {}
+                    let batch = std::mem::take(&mut procs);
+                    let ctx = self.engine.context().await.with_cancel(Arc::clone(&cancel));
+                    let w = worker.clone();
+                    match tokio::task::spawn_blocking(move || w.batch(&ctx, batch)).await {
+                        // Занятый файл запущенной программы досмотрит очередь файлов.
+                        Ok((done, retry)) => {
+                            files.extend(retry.into_iter().map(|(path, tries)| (path, (Instant::now(), tries))));
+                            self.finish(done, &mut counters).await;
+                            self.publish(&self.config.load().realtime, &sources, counters);
+                        }
+                        Err(e) => tracing::error!(error = %e, "проверка запущенных программ упала — пачка пропущена"),
+                    }
+                }
+                res = async { file_job.as_mut().expect("ветка включена только при идущей проверке").await }, if file_job.is_some() => {
+                    file_job = None;
+                    match res {
+                        Ok((done, retry)) => {
+                            for (path, tries) in retry {
+                                files.entry(path).or_insert((Instant::now(), tries));
                             }
+                            self.finish(done, &mut counters).await;
+                            self.publish(&self.config.load().realtime, &sources, counters);
                         }
-                        drop(scanners);
-                        (w, done, retry)
-                    })
-                    .await;
-                    let (w, done, retry) = match res {
-                        Ok(v) => v,
-                        Err(e) => {
-                            tracing::error!(error = %e, "проверка на лету упала — защита на лету остановлена");
-                            break;
-                        }
-                    };
-                    worker = Some(w);
-                    for (path, tries) in retry {
-                        files.insert(path, (Instant::now(), tries));
+                        Err(e) => tracing::error!(error = %e, "проверка новых файлов упала — пачка пропущена"),
                     }
-                    let cfg = self.config.load().realtime.clone();
-                    for o in done {
-                        counters.0 += o.scanned as u64;
-                        if self.respond(&cfg, o).await {
-                            counters.1 += 1;
-                            counters.2 = Some(Timestamp::now());
-                        }
-                    }
-                    self.publish(&cfg, &sources, counters);
                 }
             }
         }
+        // Распаковка архива не должна задерживать остановку службы.
+        cancel.store(true, Ordering::Relaxed);
         sources.stop_processes();
         #[cfg(windows)]
         sources.folders.clear();
+    }
+
+    async fn finish(&self, done: Vec<Outcome>, counters: &mut (u64, u64, Option<Timestamp>)) {
+        let cfg = self.config.load().realtime.clone();
+        for o in done {
+            counters.0 += o.scanned as u64;
+            if self.respond(&cfg, o).await {
+                counters.1 += 1;
+                counters.2 = Some(Timestamp::now());
+            }
+        }
     }
 
     /// Нужен ли файл из папки: исполняемые и опасные расширения из настроек сканера.
@@ -325,9 +417,13 @@ impl RealtimeService {
         if self.is_excluded(path) {
             return false;
         }
+        // Скрытый поток важен с любым именем, кроме пометки браузера.
+        if let Some((_, stream)) = crate::streams::split(path) {
+            return !std::fs::metadata(path).is_ok_and(|m| crate::streams::is_mark(&stream, m.len()));
+        }
         let Some(ext) = path.extension() else { return false };
         let ext = ext.to_string_lossy().to_ascii_lowercase();
-        self.config.load().scanner.quick_scan_extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext))
+        self.config.load().scanner.quick_extensions().contains(&ext)
     }
 
     /// Запускает и останавливает источники по настройкам.
@@ -375,7 +471,7 @@ impl RealtimeService {
                     }
                 }
                 if s.folders.is_empty() {
-                    s.folder_problem = Some("не удалось начать наблюдение ни за одной папкой пользователей".into());
+                    s.folder_problem = Some(t("не удалось начать наблюдение ни за одной папкой пользователей", "could not start watching any user folder").into());
                 }
             }
         }
@@ -398,8 +494,7 @@ impl RealtimeService {
                     let tx = tx.clone();
                     tokio::spawn(async move {
                         while let Some(ev) = erx.recv().await {
-                            let image = ev.device_path.as_deref().and_then(crate::win::etw::dos_path);
-                            if tx.send(Trigger::Process { pid: ev.pid, image }).is_err() {
+                            if tx.send(Trigger::Process { pid: ev.pid, image: ev.image, file: ev.file }).is_err() {
                                 break;
                             }
                         }
@@ -410,7 +505,7 @@ impl RealtimeService {
                 Ok(Err(e)) => {
                     tracing::info!(error = %e, "ETW недоступен (нужны права администратора) — запуск программ отслеживается опросом");
                     s.process_problem =
-                        Some("события ядра недоступны без прав администратора — запуск программ отслеживается опросом".into());
+                        Some(t("события ядра недоступны без прав администратора — запуск программ отслеживается опросом", "kernel events are unavailable without administrator rights; program starts are tracked by polling").into());
                 }
                 Err(e) => tracing::warn!(error = %e, "запуск ETW"),
             }
@@ -425,7 +520,9 @@ impl RealtimeService {
         if self.allowlist.load().contains(&report.sha256) {
             return false;
         }
-        let Some(mut alert) = scanner::alert_for(&o.path, &report) else { return false };
+        let (path, scanned) = (o.path.clone(), Arc::clone(&report));
+        let threat = tokio::task::spawn_blocking(move || scanner::threat(&path, &scanned)).await;
+        let Ok(Some(mut alert)) = threat else { return false };
         let confident = alert.severity == Severity::Critical;
         let mut lines = vec![alert.details.clone()];
         match o.pid {
@@ -435,9 +532,9 @@ impl RealtimeService {
                 alert.dedup_key = DedupKey::path_rule(&o.path, format!("realtime:{}:{pid}", report.sha256));
                 let frozen = cfg.freeze_on_detection && confident && freeze(pid);
                 lines.push(if frozen {
-                    format!("Защита на лету: запуск программы (PID {pid}). Процесс заморожен — завершите его, уберите файл в карантин или возобновите, если это ложная тревога.")
+                    tr!("Защита на лету: запуск программы (PID {pid}). Процесс заморожен — завершите его, уберите файл в карантин или возобновите, если это ложная тревога.", "Real-time protection: program start (PID {pid}). The process is frozen: end it, quarantine the file, or resume it if this is a false alarm.")
                 } else {
-                    format!("Защита на лету: запуск программы (PID {pid}).")
+                    tr!("Защита на лету: запуск программы (PID {pid}).", "Real-time protection: program start (PID {pid}).")
                 });
                 alert.actions = if frozen {
                     vec![AlertAction::Kill, AlertAction::Quarantine, AlertAction::Resume, AlertAction::Allow]
@@ -446,7 +543,7 @@ impl RealtimeService {
                 };
             }
             None => {
-                lines.push("Защита на лету: новый файл в папке пользователя.".into());
+                lines.push(t("Защита на лету: новый файл или содержимое запущенной программы.", "Real-time protection: new file or contents of a started program.").into());
                 alert.actions = vec![AlertAction::Quarantine, AlertAction::OpenDetails, AlertAction::Allow];
             }
         }
@@ -479,7 +576,7 @@ async fn poll_processes(tx: mpsc::UnboundedSender<Trigger>) {
         let now: HashSet<u32> = now.into_iter().collect();
         if let Some(prev) = &known {
             for &pid in now.difference(prev) {
-                if tx.send(Trigger::Process { pid, image: None }).is_err() {
+                if tx.send(Trigger::Process { pid, image: None, file: None }).is_err() {
                     return;
                 }
             }

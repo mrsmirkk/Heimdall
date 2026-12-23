@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::intel::IntelStore;
 use crate::storage::{category_code, Storage};
 
+use heimdall_core::tr;
 pub enum FirewallCommand {
     Block { ip: IpAddr, prefix: Option<u8>, reply: oneshot::Sender<anyhow::Result<()>> },
     Unblock { ip: IpAddr, prefix: Option<u8>, reply: oneshot::Sender<anyhow::Result<bool>> },
@@ -241,7 +242,7 @@ impl FirewallService {
                             // Без WFP (нет прав) правило только сохранено — это не ошибка.
                             if self.fw.is_some() && !self.installed.contains_key(&key) {
                                 self.storage.delete_firewall_rule(key.0, key.1).await?;
-                                anyhow::bail!("Windows не приняла правило для этой программы");
+                                anyhow::bail!("{}", tr!("Windows не приняла правило для этой программы", "Windows rejected the rule for this program"));
                             }
                             Ok(())
                         }.await;

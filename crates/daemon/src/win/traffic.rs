@@ -54,7 +54,7 @@ pub struct TrafficTrace {
 impl TrafficTrace {
     pub fn start() -> io::Result<Self> {
         let counters = Counters::default();
-        let provider = Provider { guid: PROVIDER, keywords: KEYWORDS };
+        let provider = Provider { guid: PROVIDER, keywords: KEYWORDS, flush_ms: None };
         let session = Session::start(SESSION, "etw-traffic", provider, Context { counters: Arc::clone(&counters) }, on_event)?;
         Ok(Self { counters, _session: session })
     }

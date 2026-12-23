@@ -32,7 +32,15 @@ sha2.workspace = true
 goblin.workspace = true
 md-5.workspace = true
 yara-x.workspace = true
+yara-x-parser.workspace = true
+memmap2.workspace = true
 zip.workspace = true
+sevenz-rust2.workspace = true
+rars.workspace = true
+flate2.workspace = true
+lzxd.workspace = true
+lzma-rust2.workspace = true
+memchr.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-service.workspace = true
@@ -41,6 +49,7 @@ windows-sys = { workspace = true, features = [
     "Wdk_System_Threading",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Networking_WinSock",
@@ -56,6 +65,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_Storage_IscsiDisc",
     "Win32_System_Ioctl",
+    "Win32_System_Memory",
     "Win32_System_Power",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Pipes",
@@ -75,3 +85,7 @@ embed-resource = "3"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# Создание архивов для тестов распаковки.
+sevenz-rust2 = { workspace = true, features = ["compress"] }
+rars = { workspace = true, features = ["write"] }
+zip = { workspace = true, features = ["aes-crypto"] }

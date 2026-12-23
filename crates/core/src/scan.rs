@@ -8,6 +8,8 @@ use uuid::Uuid;
 use crate::hash::Sha256;
 use crate::time::Timestamp;
 
+use crate::i18n::t;
+use crate::tr;
 /// Сколько находок держит одна задача проверки (дальше — только счётчик).
 pub const MAX_FINDINGS: usize = 500;
 
@@ -28,11 +30,11 @@ pub enum ScanModule {
 impl ScanModule {
     pub fn title(self) -> &'static str {
         match self {
-            Self::HashDatabase => "Хеш-база",
+            Self::HashDatabase => t("Хеш-база", "Hash database"),
             Self::Yara => "YARA",
-            Self::StaticPe => "Эвристика PE",
+            Self::StaticPe => t("Эвристика PE", "PE heuristics"),
             Self::ClamAv => "ClamAV",
-            Self::FuzzyHash => "Нечёткие хеши",
+            Self::FuzzyHash => t("Нечёткие хеши", "Fuzzy hashes"),
         }
     }
 }
@@ -41,6 +43,8 @@ impl ScanModule {
 pub enum ModuleVerdict {
     Clean,
     Detected { name: String, details: Vec<String> },
+    /// Необычное, но так выглядят и безопасные файлы: в отчёте видно, угрозой не считается.
+    Unusual { name: String, details: Vec<String> },
     /// Модуль недоступен (не установлен ClamAV, база не загружена…) — не входит в знаменатель.
     Unavailable { reason: String },
     Error { message: String },
@@ -62,9 +66,98 @@ pub struct MultiScanReport {
     pub results: Vec<ModuleResult>,
     /// Энтропия Шеннона всего файла (0.0–8.0).
     pub entropy: Option<f64>,
+    /// Что нашлось внутри, если файл — архив. Вердикты в `results` при этом
+    /// относятся к худшему из объектов: самому архиву или файлу внутри него.
+    #[serde(default)]
+    pub archive: Option<ArchiveScan>,
+    /// Файл выпустила Microsoft, и он не изменён (проверено по подписи): правилам и
+    /// эвристике такой файл не показывают.
+    #[serde(default)]
+    pub genuine: bool,
+}
+
+/// Сколько файлов со срабатываниями перечисляет отчёт об архиве.
+pub const MAX_ARCHIVE_HITS: usize = 50;
+
+/// Итог проверки содержимого архива.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveScan {
+    pub checked: u64,
+    /// Зашифрованы паролем — содержимое не прочитать.
+    pub encrypted: u64,
+    /// Не распакованы: слишком большие, повреждены или сжаты неизвестным методом.
+    pub skipped: u64,
+    /// Почему проверка остановлена раньше конца архива.
+    pub stopped: Option<ArchiveStop>,
+    /// Не более [`MAX_ARCHIVE_HITS`]; всего — `hits_total`.
+    pub hits: Vec<ArchiveHit>,
+    pub hits_total: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArchiveStop {
+    /// Распаковано слишком много данных (возможна «zip-бомба»).
+    TotalSize,
+    MemberCount,
+    /// Архивы вложены слишком глубоко.
+    Depth,
+    Time,
+    Damaged,
+}
+
+/// Файл внутри архива, на который сработал хотя бы один модуль.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveHit {
+    /// Путь внутри архива; вложенные архивы — через « › ».
+    pub name: String,
+    pub sha256: Sha256,
+    /// Модуль и имя срабатывания.
+    pub detections: Vec<(ScanModule, String)>,
+}
+
+impl ArchiveStop {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::TotalSize => t("распаковано слишком много данных", "too much data unpacked"),
+            Self::MemberCount => t("слишком много файлов", "too many files"),
+            Self::Depth => t("слишком глубокая вложенность", "nested too deeply"),
+            Self::Time => t("вышло время", "time limit reached"),
+            Self::Damaged => t("архив повреждён или не поддерживается", "the archive is damaged or unsupported"),
+        }
+    }
+}
+
+impl ArchiveScan {
+    /// Проверено всё содержимое.
+    pub fn complete(&self) -> bool {
+        self.encrypted == 0 && self.skipped == 0 && self.stopped.is_none()
+    }
+
+    /// Одна строка для отчётов: сколько проверено и что осталось непроверенным.
+    pub fn summary(&self) -> String {
+        let mut s = tr!("проверено файлов внутри: {}", "files checked inside: {}", self.checked);
+        if self.hits_total > 0 {
+            s.push_str(&tr!(" · со срабатываниями: {}", " · with detections: {}", self.hits_total));
+        }
+        if self.encrypted > 0 {
+            s.push_str(&tr!(" · под паролем, не проверены: {}", " · password-protected, not checked: {}", self.encrypted));
+        }
+        if self.skipped > 0 {
+            s.push_str(&tr!(" · пропущено: {}", " · skipped: {}", self.skipped));
+        }
+        if let Some(stop) = self.stopped {
+            s.push_str(&tr!(" · проверка неполная: {}", " · incomplete: {}", stop.title()));
+        }
+        s
+    }
 }
 
 impl MultiScanReport {
+    /// Файл — архив, и часть его содержимого не проверена.
+    pub fn archive_incomplete(&self) -> bool {
+        self.archive.as_ref().is_some_and(|a| !a.complete())
+    }
+
     /// `(сработало, участвовало)` — недоступные модули не считаются.
     pub fn detection_ratio(&self) -> (usize, usize) {
         let participated = self
@@ -82,6 +175,15 @@ impl MultiScanReport {
 }
 
 impl ModuleResult {
+    /// Модуль что-то нашёл — угрозу или необычное.
+    pub fn matched(&self) -> bool {
+        self.detected() || self.unusual()
+    }
+
+    pub fn unusual(&self) -> bool {
+        matches!(self.verdict, ModuleVerdict::Unusual { .. })
+    }
+
     pub fn detected(&self) -> bool {
         matches!(self.verdict, ModuleVerdict::Detected { .. })
     }
@@ -90,9 +192,12 @@ impl ModuleResult {
 /// Что проверять.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScanTarget {
-    /// Образы запущенных процессов и автозагрузки, «Загрузки», «Рабочий стол», Temp.
-    /// Обычному пользователю — только его профиль, администратору — все профили.
+    /// Запущенные программы и их библиотеки, автозагрузка, папки Windows, профиль и
+    /// общие папки. Обычному пользователю — только его профиль, администратору — все.
     Quick,
+    /// То же и все файлы на всех дисках компьютера. Обычному пользователю — то, что ему
+    /// и так видно.
+    Full,
     /// Файл или папка (рекурсивно). Открывается от имени клиента, а не службы.
     Path(PathBuf),
 }
@@ -133,10 +238,34 @@ pub struct ScanJobStatus {
     /// Не проверены: нет доступа, слишком большие, ошибка чтения.
     pub skipped: u64,
     pub current: Option<PathBuf>,
-    /// Не более [`MAX_FINDINGS`]; всего находок — `findings_total`.
+    /// Угрозы. Не более [`MAX_FINDINGS`]; всего — `findings_total`.
     pub findings: Vec<ScanFinding>,
     pub findings_total: u64,
+    /// Архивы, содержимое которых проверено не полностью (пароль, лимит, повреждение),
+    /// с пояснением. Не более [`MAX_UNCHECKED_ARCHIVES`]; всего — `unchecked_total`.
+    #[serde(default)]
+    pub unchecked_archives: Vec<(PathBuf, String)>,
+    #[serde(default)]
+    pub unchecked_total: u64,
+    /// Срабатывания, не дотянувшие до угрозы (упаковщик, правило на файле Windows), с
+    /// пояснением. Не более [`MAX_SCAN_NOTES`]; всего — `notes_total`.
+    #[serde(default)]
+    pub notes: Vec<(PathBuf, String)>,
+    #[serde(default)]
+    pub notes_total: u64,
+    /// Проверено файлов внутри архивов и установщиков (в `scanned` не входят).
+    #[serde(default)]
+    pub inside: u64,
+    /// Из `scanned`: не изменились с прошлой проверки на тех же правилах.
+    #[serde(default)]
+    pub unchanged: u64,
+    /// Из `scanned`: нетронутые файлы с подписью Microsoft.
+    #[serde(default)]
+    pub genuine: u64,
 }
+
+pub const MAX_UNCHECKED_ARCHIVES: usize = 20;
+pub const MAX_SCAN_NOTES: usize = 20;
 
 /// Готовность модуля сканера (экран «Сканер»).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,12 +298,25 @@ pub fn shannon_entropy(data: &[u8]) -> f64 {
             let p = c as f64 / len;
             -p * p.log2()
         })
-        .sum()
+        .sum::<f64>()
+        // У файла из одинаковых байт получается «минус ноль».
+        .abs()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_summary_names_what_was_not_checked() {
+        let mut a = ArchiveScan { checked: 3, ..Default::default() };
+        assert!(a.complete());
+        assert_eq!(a.summary(), "проверено файлов внутри: 3");
+        a.encrypted = 2;
+        a.stopped = Some(ArchiveStop::Time);
+        assert!(!a.complete());
+        assert_eq!(a.summary(), "проверено файлов внутри: 3 · под паролем, не проверены: 2 · проверка неполная: вышло время");
+    }
 
     #[test]
     fn entropy_bounds() {

@@ -26,6 +26,8 @@ use crate::ipc::ClientIdentity;
 use crate::secrets::{self, Secrets};
 use crate::storage::{utc_day, Storage, VtQueueItem};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 const API: &str = "https://www.virustotal.com/api/v3";
 const FOUND_TTL_MS: i64 = 7 * 86_400_000;
 const NOT_FOUND_TTL_MS: i64 = 86_400_000;
@@ -39,15 +41,15 @@ const CRITICAL_ENGINES: u32 = 5;
 
 #[derive(Debug, thiserror::Error)]
 enum VtError {
-    #[error("нет связи с VirusTotal")]
+    #[error("{}", heimdall_core::i18n::t("нет связи с VirusTotal", "cannot reach VirusTotal"))]
     Offline,
-    #[error("VirusTotal ограничил частоту запросов")]
+    #[error("{}", heimdall_core::i18n::t("VirusTotal ограничил частоту запросов", "VirusTotal rate-limited the requests"))]
     RateLimited,
-    #[error("VirusTotal отклонил ключ API")]
+    #[error("{}", heimdall_core::i18n::t("VirusTotal отклонил ключ API", "VirusTotal rejected the API key"))]
     BadKey,
-    #[error("VirusTotal ответил HTTP {0}")]
+    #[error("{p}{0}", p = heimdall_core::i18n::t("VirusTotal ответил HTTP ", "VirusTotal responded with HTTP "))]
     Http(StatusCode),
-    #[error("непонятный ответ VirusTotal: {0}")]
+    #[error("{p}{0}", p = heimdall_core::i18n::t("непонятный ответ VirusTotal: ", "unexpected VirusTotal response: "))]
     Parse(String),
 }
 
@@ -140,7 +142,7 @@ impl VtService {
     /// файл читается от его имени, уходит только содержимое.
     pub async fn submit(&self, client: &ClientIdentity, path: PathBuf, confirmed: bool) -> Result<ResponseBody, IpcError> {
         if !confirmed {
-            return Err(IpcError::BadRequest("отправка файла в VirusTotal требует явного подтверждения".into()));
+            return Err(IpcError::BadRequest(t("отправка файла в VirusTotal требует явного подтверждения", "uploading a file to VirusTotal requires explicit confirmation").into()));
         }
         self.ensure_enabled()?;
         crate::scanner::check_path(&path)?;
@@ -152,8 +154,8 @@ impl VtService {
                 .await
                 .map_err(|e| IpcError::Internal(e.to_string()))?
                 .map_err(|e| match e {
-                    IpcError::BadRequest(m) if m.starts_with("файл больше") => {
-                        IpcError::BadRequest(format!("VirusTotal принимает файлы до {} МБ", MAX_UPLOAD >> 20))
+                    IpcError::BadRequest(m) if m.starts_with(t("файл больше", "file is larger")) => {
+                        IpcError::BadRequest(tr!("VirusTotal принимает файлы до {} МБ", "VirusTotal accepts files up to {} MB", MAX_UPLOAD >> 20))
                     }
                     e => e,
                 })?
@@ -161,8 +163,8 @@ impl VtService {
         let sha256 = Sha256(sha2::Sha256::digest(&data).into());
         if let Err(limit) = self.acquire().await.map_err(internal)? {
             return Err(IpcError::BadRequest(match limit {
-                Limit::Minute => "лимит запросов VirusTotal в минуту исчерпан, повторите через минуту".into(),
-                Limit::Day => "суточный лимит запросов VirusTotal исчерпан".into(),
+                Limit::Minute => t("лимит запросов VirusTotal в минуту исчерпан, повторите через минуту", "the VirusTotal per-minute request limit is reached; try again in a minute").into(),
+                Limit::Day => t("суточный лимит запросов VirusTotal исчерпан", "the VirusTotal daily request limit is reached").into(),
             }));
         }
         // Имя не отправляем: в нём бывают персональные данные. Только расширение.
@@ -219,7 +221,7 @@ impl VtService {
                     let _ = self.alerts.send(queued_result_alert(&item, &v)).await;
                 }
                 // Отправленный файл ещё не проанализирован — подождём.
-                Ok(_) => self.storage.vt_queue_attempt(item.sha256, now, Some("анализ ещё идёт".into())).await?,
+                Ok(_) => self.storage.vt_queue_attempt(item.sha256, now, Some(t("анализ ещё идёт", "analysis is still running").into())).await?,
                 Err(e @ (VtError::Offline | VtError::RateLimited | VtError::BadKey)) => {
                     self.storage.vt_queue_attempt(item.sha256, now, Some(e.to_string())).await?;
                     break;
@@ -244,7 +246,7 @@ impl VtService {
         if self.config.load().virustotal.enabled {
             Ok(())
         } else {
-            Err(IpcError::BadRequest("VirusTotal выключен: включите его в настройках".into()))
+            Err(IpcError::BadRequest(t("VirusTotal выключен: включите его в настройках", "VirusTotal is off: turn it on in Settings").into()))
         }
     }
 
@@ -253,7 +255,7 @@ impl VtService {
             .get(secrets::VT_API_KEY.into())
             .await
             .map_err(internal)?
-            .ok_or_else(|| IpcError::BadRequest("не задан ключ API VirusTotal (Настройки)".into()))
+            .ok_or_else(|| IpcError::BadRequest(t("не задан ключ API VirusTotal (Настройки)", "no VirusTotal API key set (Settings)").into()))
     }
 
     /// Занимает место в лимитах. Внешний `Result` — ошибка БД, внутренний — лимит.
@@ -307,7 +309,7 @@ fn status_error(status: StatusCode) -> Result<(), VtError> {
 
 fn parse_file_report(sha256: Sha256, body: &serde_json::Value, now: Timestamp) -> Result<Option<VtVerdict>, VtError> {
     let attrs = &body["data"]["attributes"];
-    let stats = attrs.get("last_analysis_stats").ok_or_else(|| VtError::Parse("нет last_analysis_stats".into()))?;
+    let stats = attrs.get("last_analysis_stats").ok_or_else(|| VtError::Parse(t("нет last_analysis_stats", "no last_analysis_stats").into()))?;
     let count = |k: &str| stats.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
     let Some(date) = attrs.get("last_analysis_date").and_then(serde_json::Value::as_i64) else {
         return Ok(None);
@@ -351,17 +353,17 @@ fn queued_result_alert(item: &VtQueueItem, v: &VtVerdict) -> SecurityAlert {
         .unwrap_or_else(|| format!("{}…", &v.sha256.to_string()[..12]));
     let total = v.malicious + v.suspicious + v.undetected + v.harmless;
     let (severity, title) = if !v.found {
-        (Severity::Info, format!("VirusTotal не знает файл {name}"))
+        (Severity::Info, tr!("VirusTotal не знает файл {name}", "VirusTotal does not know the file {name}"))
     } else if v.malicious > 0 {
         let sev = if v.malicious >= CRITICAL_ENGINES { Severity::Critical } else { Severity::Warning };
-        (sev, format!("VirusTotal: {name} — вредоносный по мнению {} из {total}", v.malicious))
+        (sev, tr!("VirusTotal: {name} — вредоносный по мнению {} из {total}", "VirusTotal: {name} is malicious according to {} of {total}", v.malicious))
     } else {
-        (Severity::Info, format!("VirusTotal: {name} — угроз не найдено (0 из {total})"))
+        (Severity::Info, tr!("VirusTotal: {name} — угроз не найдено (0 из {total})", "VirusTotal: {name}: no threats found (0 of {total})"))
     };
     let mut a = SecurityAlert::new(severity, AlertKind::VirusTotalVerdict, title, DedupKey::Custom(format!("vt:{}", v.sha256)), Timestamp::now());
     a.sha256 = Some(v.sha256);
-    a.details = format!(
-        "вредоносный: {}, подозрительный: {}, чисто: {}, безвредный: {}",
+    a.details = tr!(
+        "вредоносный: {}, подозрительный: {}, чисто: {}, безвредный: {}", "malicious: {}, suspicious: {}, clean: {}, harmless: {}",
         v.malicious, v.suspicious, v.undetected, v.harmless
     );
     if let Some(p) = &item.path {

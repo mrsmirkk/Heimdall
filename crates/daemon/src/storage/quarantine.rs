@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::Storage;
 
+use heimdall_core::i18n::t;
 /// Запись карантина вместе с тем, что клиенту не отдаётся.
 #[derive(Debug, Clone)]
 pub struct QuarantineRow {
@@ -28,7 +29,7 @@ fn uuid(bytes: Vec<u8>) -> rusqlite::Result<Uuid> {
 fn row(r: &Row<'_>) -> rusqlite::Result<QuarantineRow> {
     let sha: Vec<u8> = r.get(2)?;
     let sha256 = Sha256(sha.try_into().map_err(|_| {
-        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Blob, "sha256: не 32 байта".into())
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Blob, t("sha256: не 32 байта", "sha256: not 32 bytes").into())
     })?);
     Ok(QuarantineRow {
         entry: QuarantineEntry {

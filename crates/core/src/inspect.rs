@@ -12,6 +12,7 @@ use crate::hash::Sha256;
 use crate::process::SignatureStatus;
 use crate::time::Timestamp;
 
+use crate::i18n::t;
 /// Сколько имён экспорта и функций импорта одной DLL хранить в отчёте.
 pub const MAX_NAMES: usize = 300;
 
@@ -131,12 +132,12 @@ pub enum StringKind {
 impl StringKind {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Url => "Адреса (URL)",
-            Self::Ip => "IP-адреса",
-            Self::Registry => "Ключи реестра",
-            Self::Command => "Команды",
-            Self::Path => "Пути к файлам",
-            Self::Other => "Прочие строки",
+            Self::Url => t("Адреса (URL)", "Addresses (URL)"),
+            Self::Ip => t("IP-адреса", "IP addresses"),
+            Self::Registry => t("Ключи реестра", "Registry keys"),
+            Self::Command => t("Команды", "Commands"),
+            Self::Path => t("Пути к файлам", "File paths"),
+            Self::Other => t("Прочие строки", "Other strings"),
         }
     }
 }

@@ -12,6 +12,7 @@ use crate::network::NetworkEvent;
 use crate::process::ProcessInfo;
 use crate::time::Timestamp;
 
+use crate::i18n::t;
 /// Снимок процессов. Реализация может держать состояние между вызовами
 /// (кеш путей, предыдущие счётчики CPU для расчёта процентов).
 pub trait ProcessSource: Send {
@@ -75,6 +76,6 @@ pub trait Firewall: Send {
     ) -> io::Result<Vec<FirewallHandle>>;
     /// Блокирует всю сеть программы (входящие и исходящие соединения).
     fn block_app(&mut self, _app: &std::path::Path) -> io::Result<FirewallHandle> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "блокировка программ не поддерживается"))
+        Err(io::Error::new(io::ErrorKind::Unsupported, t("блокировка программ не поддерживается", "blocking programs is not supported")))
     }
 }

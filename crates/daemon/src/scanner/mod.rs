@@ -10,14 +10,21 @@
 //!   профиль, администратору — все профили;
 //! * содержимое файлов никуда не отправляется (ClamAV — только loopback).
 //!
-//! Проверка идёт в одном потоке с фоновым приоритетом (CPU и диск), чтобы не мешать работе.
+//! Проверка занимает половину ядер с пониженным приоритетом: см. [`job`].
 
+pub mod archive;
 pub mod clamd;
 pub mod inspect;
+pub(crate) mod job;
+pub mod memory;
 pub mod pe;
+mod idle;
+mod pool;
 pub mod yara;
+mod yara_split;
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,29 +35,52 @@ use heimdall_core::alert::{AlertAction, AlertKind, DedupKey, SecurityAlert, Seve
 use heimdall_core::config::DaemonConfig;
 use heimdall_core::ipc::{DaemonEvent, IpcError};
 use heimdall_core::scan::{
-    shannon_entropy, ModuleResult, ModuleState, ModuleVerdict, MultiScanReport, ScanFinding, ScanJobState,
-    ScanJobStatus, ScanModule, ScanTarget, ScannerModuleInfo, MAX_FINDINGS,
+    shannon_entropy, ArchiveHit, ArchiveScan, ArchiveStop, ModuleResult, ModuleState, ModuleVerdict, MultiScanReport, ScanJobState,
+    ScanJobStatus, ScanModule, ScanTarget, ScannerModuleInfo, MAX_ARCHIVE_HITS,
 };
-use heimdall_core::scoring::normalize_path;
 use heimdall_core::inspect::FileInspection;
-use heimdall_core::{BaselineDiff, Md5, SignatureStatus, Sha256, Timestamp};
+use heimdall_core::{AutorunEntry, AutorunLocation, BaselineDiff, Md5, SignatureStatus, Sha256, Timestamp};
 use sha2::Digest;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::ipc::{ClientIdentity, ClientToken};
 use crate::monitor::MonitorView;
 use crate::storage::{self, Storage};
+use crate::streams;
+use job::{Plan, Runner};
+use memory::{Contents, FileRecord};
+use pool::{Archive, Pool};
+#[cfg(windows)]
+use crate::win::trust::Microsoft;
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 /// Наборы YARA выгружаются из памяти, если проверок не было столько времени.
 const YARA_IDLE_UNLOAD: Duration = Duration::from_secs(10 * 60);
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
 /// Сколько помнить результат проверки clamd: подключение к закрытому порту
 /// на Windows ждёт таймаута, и без кеша каждая проверка файла теряла бы на этом время.
 const CLAMD_PROBE_TTL: Duration = Duration::from_secs(60);
+/// Сколько времени тратить на содержимое одного архива.
+const ARCHIVE_TIME: Duration = Duration::from_secs(60);
+/// То же в проверке по запросу: её видно и можно остановить.
+const ARCHIVE_TIME_JOB: Duration = Duration::from_secs(60 * 60);
+const ARCHIVE_MEMBERS: u64 = 20_000;
+const ARCHIVE_MEMBERS_JOB: u64 = 5_000_000;
+/// Проверка по запросу распаковывает больше, если и сам архив большой. Во сколько раз
+/// содержимое может превышать архив, пока это не похоже на «zip-бомбу».
+const ARCHIVE_RATIO: u64 = 50;
+/// Память словаря распаковщика: 256 МиБ — обычная настройка 7-Zip для больших архивов.
+const ARCHIVE_DICTIONARY: u64 = 256 * 1024 * 1024;
+const ARCHIVE_DICTIONARY_JOB: u64 = 1024 * 1024 * 1024;
+/// Файл до этого размера читается целиком, даже если лимит в настройках меньше;
+/// больший — по частям.
+const WHOLE_FILE_JOB: u64 = 1024 * 1024 * 1024;
+/// Такими частями читается файл, который не помещается в память.
+const HUGE_PART: usize = 256 * 1024 * 1024;
+/// MD5 не считали: сверять его было не с чем.
+const NO_MD5: Md5 = Md5([0; 16]);
 /// Предел списка файлов одной задачи (защита памяти при проверке целого диска).
-const MAX_FILES: usize = 2_000_000;
-/// Глубина обхода папок пользователя при быстрой проверке.
-const QUICK_DEPTH: usize = 3;
+const MAX_FILES: usize = 20_000_000;
 
 // ───────────── Движок ─────────────
 
@@ -60,21 +90,85 @@ struct YaraCache {
     last_used: Instant,
 }
 
+/// Там, где подписи Microsoft проверить нечем, на слово не верим.
+#[cfg(not(windows))]
+#[derive(Default)]
+pub struct Microsoft;
+
+#[cfg(not(windows))]
+impl Microsoft {
+    fn with_catalogs(_threads: usize) -> Self {
+        Self
+    }
+
+    fn made(&self, _data: &[u8], _sha256: &[u8; 32]) -> bool {
+        false
+    }
+}
+
 /// Базы, загруженные на время одной проверки.
 pub struct ScanContext {
     yara: Arc<Vec<yara::LoadedRuleset>>,
     yara_state: ModuleState,
     hash_entries: u64,
+    /// В базе есть MD5; иначе вместо него всюду `NO_MD5`.
+    needs_md5: bool,
     /// `Ok((адрес, версия))` или причина недоступности.
     clamd: Result<(String, String), String>,
     max_file_size: u64,
     yara_timeout: Duration,
     generation: i64,
+    /// Сколько распаковывать из одного архива; `None` — внутрь не заходить.
+    archive_max_unpacked: Option<u64>,
+    archive_time: Duration,
+    archive_members: u64,
+    archive_ratio: u64,
+    archive_dictionary: u64,
+    microsoft: Arc<Microsoft>,
+    /// Прерывает распаковку: отмена проверки или остановка службы.
+    cancel: Arc<AtomicBool>,
+    /// Наборы правил, на которых держатся вердикты.
+    rules: Vec<(String, i64)>,
+    hash_generation: i64,
+    /// Проверенное раньше; только у проверок по запросу.
+    memory: Option<memory::Memory>,
+}
+
+/// Проверенный файл.
+pub struct Scanned {
+    pub report: MultiScanReport,
+    /// Внутри есть архив, а разбирать его сейчас не просили.
+    pub deferred: bool,
+    /// Файл и его содержимое не изменились с прошлой проверки.
+    pub unchanged: bool,
 }
 
 impl ScanContext {
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
     pub fn max_file_size(&self) -> u64 {
         self.max_file_size
+    }
+
+    /// Сколько распаковывать из архива такого размера.
+    fn max_unpacked(&self, limit: u64, archive: u64) -> u64 {
+        limit.max(archive.saturating_mul(self.archive_ratio))
+    }
+
+    fn md5(&self, data: &[u8]) -> Md5 {
+        if self.needs_md5 { Md5(md5::Md5::digest(data).into()) } else { NO_MD5 }
+    }
+
+    /// Файл запомнен, когда хешей MD5 в базе ещё не было.
+    fn lacks_md5(&self, md5: &Md5) -> bool {
+        self.needs_md5 && *md5 == NO_MD5
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
     }
 
     /// Поколение баз: меняется с обновлением хеш-базы или наборов YARA.
@@ -91,6 +185,52 @@ impl ScanContext {
     }
 }
 
+/// Проверяет файлы, которые находит обходчик архива, или отдаёт их другим потокам.
+struct Inspector<'e, 's, 'r> {
+    engine: &'e ScanEngine,
+    ctx: &'e ScanContext,
+    scanners: &'s mut yara::Scanners<'r>,
+    pool: Option<&'e Pool>,
+    archive: Arc<Archive>,
+}
+
+impl archive::Visitor for Inspector<'_, '_, '_> {
+    fn file(&mut self, name: &str, data: &archive::Bytes<'_>) {
+        let given = self.pool.is_some_and(|p| p.offer(name, data.len(), || data.to_shared(), &self.archive));
+        if !given {
+            self.engine.scan_member(self.ctx, self.scanners, name, data, &self.archive);
+        }
+    }
+
+    fn huge(&mut self, name: &str, data: &mut dyn Read) -> std::io::Result<bool> {
+        self.engine.scan_huge_member(self.ctx, self.scanners, name, data, &self.archive)
+    }
+
+    /// Подпись программы покрывает и всё, что в неё вложено.
+    fn trusted(&self, data: &[u8]) -> bool {
+        data.starts_with(b"MZ") && self.ctx.microsoft.made(data, &[0; 32])
+    }
+}
+
+/// Файл, проверенный по частям.
+struct Parts {
+    sha256: Sha256,
+    md5: Md5,
+    size: u64,
+    results: Vec<ModuleResult>,
+    /// Архивы, начало которых видно в первой части.
+    containers: Vec<(archive::Kind, std::ops::Range<usize>)>,
+}
+
+/// Что нашлось внутри архива.
+struct Inside {
+    scan: ArchiveScan,
+    /// Имя и вердикты худшего файла.
+    worst: Option<(String, Vec<ModuleResult>)>,
+    /// Хеши всех файлов; `None`, если какой-то модуль с файлом не справился.
+    members: Option<Vec<u8>>,
+}
+
 type ClamdProbe = Result<(String, String), String>;
 
 pub struct ScanEngine {
@@ -98,19 +238,20 @@ pub struct ScanEngine {
     config: Arc<ArcSwap<DaemonConfig>>,
     yara: Mutex<Option<YaraCache>>,
     clamd: Mutex<Option<(Instant, Option<String>, ClamdProbe)>>,
+    microsoft: Arc<Microsoft>,
 }
 
 fn rule_word(n: u64) -> &'static str {
-    match (n % 10, n % 100) {
-        (1, r) if r != 11 => "правило",
-        (2..=4, r) if !(12..=14).contains(&r) => "правила",
-        _ => "правил",
-    }
+    heimdall_core::i18n::plural_form(n, t("правило", "rule"), t("правила", "rules"), t("правил", "rules"))
+}
+
+fn hash_word(n: u64) -> &'static str {
+    heimdall_core::i18n::plural_form(n, t("хеш", "hash"), t("хеша", "hashes"), t("хешей", "hashes"))
 }
 
 impl ScanEngine {
     pub fn new(storage: Storage, config: Arc<ArcSwap<DaemonConfig>>) -> Self {
-        Self { storage, config, yara: Mutex::new(None), clamd: Mutex::new(None) }
+        Self { storage, config, yara: Mutex::new(None), clamd: Mutex::new(None), microsoft: Arc::default() }
     }
 
     /// Доступность clamd с кешем на [`CLAMD_PROBE_TTL`] (адрес из настроек мог смениться).
@@ -124,7 +265,7 @@ impl ScanEngine {
             return probe.clone();
         }
         let a = addr.clone();
-        let probe = tokio::task::spawn_blocking(move || probe_clamd(a)).await.unwrap_or(Err("ошибка проверки".into()));
+        let probe = tokio::task::spawn_blocking(move || probe_clamd(a)).await.unwrap_or(Err(t("ошибка проверки", "scan error").into()));
         *lock(&self.clamd) = Some((Instant::now(), addr, probe.clone()));
         probe
     }
@@ -140,7 +281,7 @@ impl ScanEngine {
             ScannerModuleInfo { module: ScanModule::Yara, state: yara_state_from_rows(&rows) },
             ScannerModuleInfo {
                 module: ScanModule::StaticPe,
-                state: ModuleState::Ready { detail: "упаковщики, внедрение кода, аномалии заголовков".into() },
+                state: ModuleState::Ready { detail: t("упаковщики, внедрение кода, аномалии заголовков", "packers, code injection, header anomalies").into() },
             },
             ScannerModuleInfo {
                 module: ScanModule::ClamAv,
@@ -154,10 +295,15 @@ impl ScanEngine {
 
     /// Загружает базы для проверки (наборы YARA — из кеша, если не менялись).
     pub async fn context(&self) -> ScanContext {
-        let hash_entries = self.storage.call(|c| Ok(storage::known_hash_count(c)?)).await.unwrap_or(0);
+        let (hash_entries, hash_generation, needs_md5) = self
+            .storage
+            .call(|c| Ok((storage::known_hash_count(c)?, storage::known_hash_generation(c)?, storage::has_md5_hashes(c)?)))
+            .await
+            .unwrap_or_default();
         let rows = self.storage.yara_rulesets().await.unwrap_or_default();
         let key: Vec<(String, i64)> = rows.iter().map(|r| (r.source_id.clone(), r.applied_at.0)).collect();
-        let generation = key.iter().map(|(_, t)| *t).max().unwrap_or(0) ^ hash_entries as i64;
+        let generation = key.iter().map(|(_, t)| *t).max().unwrap_or(0) ^ hash_generation;
+        let rules = key.clone();
 
         let cached = {
             let mut guard = self.yara.lock().unwrap_or_else(|p| p.into_inner());
@@ -210,11 +356,40 @@ impl ScanEngine {
             yara: sets,
             yara_state,
             hash_entries,
+            needs_md5,
             clamd,
             max_file_size: cfg.scanner.max_file_size_mib.saturating_mul(1024 * 1024),
             yara_timeout: Duration::from_secs(cfg.scanner.yara_timeout_secs.max(1)),
             generation,
+            archive_max_unpacked: cfg.scanner.scan_archives.then(|| cfg.scanner.archive_max_unpacked_mib.saturating_mul(1024 * 1024)),
+            archive_time: ARCHIVE_TIME,
+            archive_members: ARCHIVE_MEMBERS,
+            archive_ratio: 0,
+            archive_dictionary: ARCHIVE_DICTIONARY,
+            microsoft: Arc::clone(&self.microsoft),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rules,
+            hash_generation,
+            memory: None,
         }
+    }
+
+    /// То же для проверки по запросу: вместе с памятью о проверенном раньше.
+    async fn job_context(&self, cancel: Arc<AtomicBool>) -> ScanContext {
+        let mut ctx = self.context().await;
+        let epoch = memory::epoch(&ctx.rules);
+        let storage = self.storage.clone();
+        ctx.memory = tokio::task::spawn_blocking(move || memory::Memory::open(epoch, storage)).await.ok();
+        ctx.cancel = cancel;
+        ctx.archive_time = ARCHIVE_TIME_JOB;
+        ctx.archive_members = ARCHIVE_MEMBERS_JOB;
+        ctx.archive_ratio = ARCHIVE_RATIO;
+        ctx.archive_dictionary = ARCHIVE_DICTIONARY_JOB;
+        ctx.max_file_size = ctx.max_file_size.max(WHOLE_FILE_JOB);
+        if let Ok(all) = tokio::task::spawn_blocking(|| Microsoft::with_catalogs(job::thread_count())).await {
+            ctx.microsoft = Arc::new(all);
+        }
+        ctx
     }
 
     /// Освобождает память наборов YARA после простоя.
@@ -226,81 +401,524 @@ impl ScanEngine {
         }
     }
 
-    /// Мульти-скан данных файла (blocking).
+    /// Мульти-скан данных файла вместе с содержимым архива (blocking).
     pub fn scan_data(&self, ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, path: &Path, data: &[u8]) -> MultiScanReport {
-        let sha256 = Sha256(sha2::Sha256::digest(data).into());
-        let md5 = Md5(md5::Md5::digest(data).into());
-        let mut results = Vec::with_capacity(4);
+        self.scan_program(ctx, scanners, None, path, data, true, None).report
+    }
 
-        let hash_verdict = if ctx.hash_entries == 0 {
-            ModuleVerdict::Unavailable { reason: "база хешей пуста (нужен ключ abuse.ch)".into() }
+    /// То же, но содержимое архива внутри файла можно отложить (`contents = false`), а при
+    /// `pool` — разделить с другими потоками.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_program(
+        &self,
+        ctx: &ScanContext,
+        scanners: &mut yara::Scanners<'_>,
+        pool: Option<&Pool>,
+        path: &Path,
+        data: &[u8],
+        contents: bool,
+        mark: Option<Vec<u8>>,
+    ) -> Scanned {
+        let sha256 = Sha256(sha2::Sha256::digest(data).into());
+        // Поток NTFS оценивается вместе с файлом-хозяином — его не запоминаем. Без проверки
+        // архивов неизвестно, есть ли архив внутри, — тоже.
+        let memory = ctx.memory.as_ref().filter(|_| streams::split(path).is_none() && ctx.archive_max_unpacked.is_some());
+        let known = memory.and_then(|m| m.file(path)).filter(|f| f.sha256 == sha256);
+        let md5 = ctx.md5(data);
+        let genuine = known.as_ref().map_or_else(|| ctx.microsoft.made(data, &sha256.0), |f| f.genuine);
+        // Подпись программы покрывает и всё, что в неё вложено.
+        let look_inside = ctx.archive_max_unpacked.is_some() && !genuine;
+        let containers = if look_inside { archive::containers(data) } else { Vec::new() };
+        let mut results = vec![self.hash_module(ctx, &sha256, &md5)];
+        match &known {
+            Some(f) => results.extend(known_modules(ctx, &f.hits, genuine)),
+            None => results.extend(rule_modules(ctx, scanners, path, data, genuine)),
+        }
+        if let Some(m) = memory
+            && (genuine || rules_finished(&results))
+            && known.as_ref().is_none_or(|f| f.mark != mark || ctx.lacks_md5(&f.md5))
+        {
+            let hits = results[1..].iter().filter(|r| r.matched()).cloned().collect();
+            m.remember_file(path, FileRecord { sha256, md5, mark, container: !containers.is_empty(), hits, genuine });
+        }
+        mark_hidden_program(&mut results, path, data);
+        // Архивы ClamAV разбирает сам — файлы изнутри ему отдельно не передаём.
+        results.push(clam_module(ctx, data));
+
+        let mut unchanged = known.is_some();
+        let archive = match ctx.archive_max_unpacked {
+            Some(max_total) if contents && !containers.is_empty() => {
+                let max_total = ctx.max_unpacked(max_total, data.len() as u64);
+                if let Some(outcome) = self.known_archive(ctx, &sha256, max_total) {
+                    Some(outcome)
+                } else {
+                    unchanged = false;
+                    Some(self.unpack(ctx, scanners, pool, &containers, (data, None), (&sha256, max_total), &mut results))
+                }
+            }
+            _ => None,
+        };
+
+        let report = MultiScanReport {
+            sha256,
+            size: data.len() as u64,
+            scanned_at: Timestamp::now(),
+            results,
+            entropy: known.is_none().then(|| shannon_entropy(data)),
+            archive,
+            genuine,
+        };
+        Scanned { report, deferred: !contents && !containers.is_empty(), unchanged }
+    }
+
+    /// Итог прошлой проверки того же архива, если он ещё верен: правила те же (иначе
+    /// памяти нет), а в новой базе хешей нет ни одного файла изнутри.
+    fn known_archive(&self, ctx: &ScanContext, sha256: &Sha256, max_total: u64) -> Option<ArchiveScan> {
+        let memory = ctx.memory.as_ref()?;
+        let known = memory.archive(sha256, ctx.max_file_size, max_total)?;
+        if known.hash_generation != ctx.hash_generation {
+            if ctx.needs_md5 && known.hashes().any(|(_, md5)| md5 == NO_MD5) {
+                return None;
+            }
+            let bad = self.storage.blocking(|c| {
+                known.hashes().find_map(|(sha, md5)| storage::known_hash_any(c, &sha, &md5).map(|h| h.map(|_| ())).transpose())
+            });
+            if bad.is_some() {
+                return None;
+            }
+            let fresh = Contents { hash_generation: ctx.hash_generation, ..(*known).clone() };
+            memory.remember_archive(sha256, ctx.max_file_size, max_total, fresh);
+        }
+        Some(known.outcome.clone())
+    }
+
+    /// Проверяет содержимое архива, переносит худшее в его вердикт и запоминает итог.
+    #[allow(clippy::too_many_arguments)]
+    fn unpack(
+        &self,
+        ctx: &ScanContext,
+        scanners: &mut yara::Scanners<'_>,
+        pool: Option<&Pool>,
+        containers: &[(archive::Kind, std::ops::Range<usize>)],
+        data: (&[u8], Option<std::fs::File>),
+        (sha256, max_total): (&Sha256, u64),
+        results: &mut [ModuleResult],
+    ) -> ArchiveScan {
+        let Inside { scan, worst, members } = self.scan_archive(ctx, scanners, pool, containers, data, max_total);
+        if let Some((name, inner)) = worst
+            && rank(&inner) > rank(results)
+        {
+            adopt(results, &name, inner);
+        }
+        if let Some(m) = &ctx.memory
+            && let Some(members) = members
+            && Contents::repeatable(&scan)
+            && !ctx.cancelled()
+        {
+            let contents = Contents { outcome: scan.clone(), members, hash_generation: ctx.hash_generation };
+            m.remember_archive(sha256, ctx.max_file_size, max_total, contents);
+        }
+        scan
+    }
+
+    /// Проверяет файлы внутри архива.
+    fn scan_archive(
+        &self,
+        ctx: &ScanContext,
+        scanners: &mut yara::Scanners<'_>,
+        pool: Option<&Pool>,
+        containers: &[(archive::Kind, std::ops::Range<usize>)],
+        (data, source): (&[u8], Option<std::fs::File>),
+        max_total: u64,
+    ) -> Inside {
+        let archive = Arc::new(Archive::default());
+        let limits = archive::Limits {
+            max_member: ctx.max_file_size,
+            max_total,
+            max_members: ctx.archive_members,
+            max_held: ctx.max_file_size.max(512 * 1024 * 1024),
+            max_dictionary: ctx.archive_dictionary,
+            deadline: Instant::now() + ctx.archive_time,
+            cancel: Arc::clone(&ctx.cancel),
+        };
+        let mut inspector = Inspector { engine: self, ctx, scanners: &mut *scanners, pool, archive: Arc::clone(&archive) };
+        let mut walker = archive::Walker::new(limits, &mut inspector);
+        walker.source = source.filter(|_| matches!(containers, [(archive::Kind::Rar, _)]));
+        // Ошибка в распаковщике на чужих данных не должна останавливать защиту.
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| walker.run(containers, data)));
+        let mut scan = std::mem::take(&mut walker.scan);
+        if run.is_err() {
+            tracing::error!(?containers, "распаковщик упал на архиве — содержимое проверено не полностью");
+            scan.stopped = Some(ArchiveStop::Damaged);
+            scanners.reset();
+        }
+        // Пока остальные потоки доделывают этот архив, помогаем им.
+        while let Some(pool) = pool.filter(|_| !archive.finished()) {
+            match pool.take() {
+                Some(member) => self.scan_shared(ctx, scanners, pool, &member),
+                None => _ = pool.wait(),
+            }
+        }
+        let found = std::mem::take(&mut *lock(&archive.found));
+        scan.hits = found.hits;
+        scan.hits.sort_by(|a, b| a.name.cmp(&b.name));
+        scan.hits_total = found.hits_total;
+        Inside { scan, worst: found.worst, members: (!found.failed).then_some(found.hashes) }
+    }
+
+    /// Файл из общей очереди: паника на нём не должна остановить ни поток, ни архив.
+    fn scan_shared(&self, ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, pool: &Pool, member: &pool::Member) {
+        let one = std::panic::AssertUnwindSafe(|| {
+            if !ctx.cancelled() {
+                self.scan_member(ctx, scanners, &member.name, &member.data, &member.archive);
+            }
+        });
+        if std::panic::catch_unwind(one).is_err() {
+            tracing::error!(name = member.name, "сканер упал на файле из архива");
+            lock(&member.archive.found).failed = true;
+            scanners.reset();
+        }
+        pool.done(&member.archive);
+    }
+
+    /// Проверяет один файл из архива и записывает найденное.
+    fn scan_member(&self, ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, name: &str, data: &[u8], archive: &Archive) {
+        let sha256 = Sha256(sha2::Sha256::digest(data).into());
+        // Правилам YARA нужны имя и расширение самого файла, а не путь внутри архива.
+        let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        // Одни и те же библиотеки лежат во многих установщиках.
+        let known = ctx.memory.as_ref().is_some_and(|m| m.is_clean_member(leaf, &sha256));
+        let md5 = ctx.md5(data);
+        let mut results = vec![self.hash_module(ctx, &sha256, &md5)];
+        let genuine = !known && ctx.microsoft.made(data, &sha256.0);
+        if known {
+            results.extend(known_modules(ctx, &[], false));
         } else {
-            match self.storage.blocking(|c| storage::known_hash_any(c, &sha256, &md5)) {
+            results.extend(rule_modules(ctx, scanners, Path::new(leaf), data, genuine));
+        }
+        self.record(ctx, (name, leaf), (sha256, md5), results, (known, genuine), archive);
+    }
+
+    /// То же для файла, который не помещается в память. `true` — внутри него тоже архив.
+    fn scan_huge_member(
+        &self,
+        ctx: &ScanContext,
+        scanners: &mut yara::Scanners<'_>,
+        name: &str,
+        data: &mut dyn Read,
+        archive: &Archive,
+    ) -> std::io::Result<bool> {
+        let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        let Parts { sha256, md5, results, containers, .. } = self.scan_parts(ctx, scanners, Path::new(leaf), data)?;
+        if !ctx.cancelled() {
+            self.record(ctx, (name, leaf), (sha256, md5), results, (false, false), archive);
+        }
+        Ok(!containers.is_empty())
+    }
+
+    /// Записывает вердикты файла из архива.
+    fn record(
+        &self,
+        ctx: &ScanContext,
+        (name, leaf): (&str, &str),
+        (sha256, md5): (Sha256, Md5),
+        results: Vec<ModuleResult>,
+        (known, genuine): (bool, bool),
+        archive: &Archive,
+    ) {
+        let mut failed = false;
+        if !known && let Some(m) = &ctx.memory {
+            if genuine || (rules_finished(&results) && !results[1..].iter().any(|r| r.matched())) {
+                m.remember_member(leaf, &sha256);
+            } else {
+                // Необычное тоже не запоминаем: иначе в следующий раз о нём бы не сказали.
+                failed = results.iter().any(|r| r.unusual() || matches!(r.verdict, ModuleVerdict::Error { .. }));
+            }
+        }
+        let detections: Vec<(ScanModule, String)> = results
+            .iter()
+            .filter_map(|r| match &r.verdict {
+                ModuleVerdict::Detected { name, .. } => Some((r.module, name.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut found = lock(&archive.found);
+        found.failed |= failed;
+        if ctx.memory.is_some() {
+            found.hashes.extend(memory::member_hashes(&sha256, &md5));
+        }
+        if !results.iter().any(|r| r.matched()) {
+            return;
+        }
+        if !detections.is_empty() {
+            found.hits_total += 1;
+            if found.hits.len() < MAX_ARCHIVE_HITS {
+                found.hits.push(ArchiveHit { name: name.to_owned(), sha256, detections });
+            }
+        }
+        if found.worst.as_ref().is_none_or(|(_, w)| rank(&results) > rank(w)) {
+            found.worst = Some((name.to_owned(), results));
+        }
+    }
+
+    /// Хеши считаются по всем данным, а правила смотрят их частями внахлёст.
+    fn scan_parts(&self, ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, path: &Path, data: &mut dyn Read) -> std::io::Result<Parts> {
+        const OVERLAP: usize = 1024 * 1024;
+        let (mut sha256, mut md5) = (sha2::Sha256::new(), md5::Md5::new());
+        let (mut part, mut size) = (Vec::with_capacity(HUGE_PART), 0u64);
+        let mut containers = Vec::new();
+        let mut program = false;
+        let mut yara: Option<ModuleResult> = None;
+        loop {
+            let kept = part.len();
+            (&mut *data).take((HUGE_PART - kept) as u64).read_to_end(&mut part)?;
+            let new = &part[kept..];
+            if ctx.cancelled() || (new.is_empty() && size > 0) {
+                break;
+            }
+            sha256.update(new);
+            if ctx.needs_md5 {
+                md5.update(new);
+            }
+            if size == 0 {
+                containers = archive::containers(&part);
+                program = part.starts_with(b"MZ");
+            }
+            size += new.len() as u64;
+            let [mut found, _] = rule_modules(ctx, scanners, path, &part, false);
+            if !program {
+                found.verdict = coincidence(found.verdict);
+            }
+            let weight = |r: &ModuleResult| match r.verdict {
+                ModuleVerdict::Detected { .. } => 3,
+                ModuleVerdict::Error { .. } => 2,
+                ModuleVerdict::Unusual { .. } => 1,
+                _ => 0,
+            };
+            if yara.as_ref().is_none_or(|y| weight(&found) > weight(y)) {
+                yara = Some(found);
+            }
+            part.drain(..part.len() - OVERLAP.min(part.len()));
+        }
+        let (sha256, md5) = (Sha256(sha256.finalize().into()), if ctx.needs_md5 { Md5(md5.finalize().into()) } else { NO_MD5 });
+        let mut results = vec![self.hash_module(ctx, &sha256, &md5)];
+        results.extend(yara);
+        results.push(ModuleResult { module: ScanModule::StaticPe, verdict: ModuleVerdict::Unavailable { reason: too_big() }, db_version: None });
+        Ok(Parts { sha256, md5, size, results, containers })
+    }
+
+    /// Файл слишком велик, чтобы держать его в памяти: хеши считаются по всему файлу, а
+    /// правила смотрят его частями внахлёст. Архив такого размера распаковывается прямо с
+    /// диска; если так нельзя (флешка, сеть, файл открыт на запись), это видно в отчёте.
+    fn scan_huge(
+        &self,
+        ctx: &ScanContext,
+        scanners: &mut yara::Scanners<'_>,
+        pool: Option<&Pool>,
+        path: &Path,
+        file: &mut std::fs::File,
+        mark: Option<Vec<u8>>,
+    ) -> std::io::Result<Scanned> {
+        let Parts { sha256, md5, size, mut results, containers } = self.scan_parts(ctx, scanners, path, file)?;
+        if let Some(m) = &ctx.memory
+            && !ctx.cancelled()
+            && rules_finished(&results)
+        {
+            let hits = results[1..].iter().filter(|r| r.matched()).cloned().collect();
+            m.remember_file(path, FileRecord { sha256, md5, mark, container: !containers.is_empty(), hits, genuine: false });
+        }
+        let archive = ctx.archive_max_unpacked.filter(|_| !containers.is_empty() && !ctx.cancelled()).map(|max_total| {
+            let max_total = ctx.max_unpacked(max_total, size);
+            if let Some(outcome) = self.known_archive(ctx, &sha256, max_total) {
+                return outcome;
+            }
+            let Some((map, locked)) = map_file(file).filter(|(m, _)| m.len() as u64 == size) else {
+                return ArchiveScan { stopped: Some(ArchiveStop::TotalSize), ..Default::default() };
+            };
+            // По первой части границы архивов внутри программы видны не полностью.
+            self.unpack(ctx, scanners, pool, &archive::containers(&map), (&map, Some(locked)), (&sha256, max_total), &mut results)
+        });
+        results.push(ModuleResult { module: ScanModule::ClamAv, verdict: ModuleVerdict::Unavailable { reason: too_big() }, db_version: None });
+        let report = MultiScanReport { sha256, size, scanned_at: Timestamp::now(), results, entropy: None, archive, genuine: false };
+        Ok(Scanned { report, deferred: false, unchanged: false })
+    }
+
+    /// Файл не менялся с прошлой проверки (отметка журнала прежняя) — отчёт без чтения.
+    /// `None` — читать всё-таки надо.
+    fn recheck(&self, ctx: &ScanContext, path: &Path, mark: &[u8], size: u64, contents: bool) -> Option<Scanned> {
+        // ClamAV проверяет сами данные, а его базы живут своей жизнью.
+        if ctx.clamd.is_ok() || streams::split(path).is_some() {
+            return None;
+        }
+        let known = ctx.memory.as_ref()?.file(path).filter(|f| f.mark.as_deref() == Some(mark) && !ctx.lacks_md5(&f.md5))?;
+        let archive = match ctx.archive_max_unpacked {
+            Some(max_total) if contents && known.container => {
+                Some(self.known_archive(ctx, &known.sha256, ctx.max_unpacked(max_total, size))?)
+            }
+            _ => None,
+        };
+        let mut results = vec![self.hash_module(ctx, &known.sha256, &known.md5)];
+        results.extend(known_modules(ctx, &known.hits, known.genuine));
+        results.push(clam_module(ctx, &[]));
+        let report = MultiScanReport { sha256: known.sha256, size, scanned_at: Timestamp::now(), results, entropy: None, archive, genuine: known.genuine };
+        Some(Scanned { report, deferred: false, unchanged: true })
+    }
+
+    fn hash_module(&self, ctx: &ScanContext, sha256: &Sha256, md5: &Md5) -> ModuleResult {
+        let verdict = if ctx.hash_entries == 0 {
+            ModuleVerdict::Unavailable { reason: t("база хешей пуста (нужен ключ abuse.ch)", "the hash database is empty (an abuse.ch key is required)").into() }
+        } else {
+            match self.storage.blocking(|c| storage::known_hash_any(c, sha256, md5)) {
                 Ok(Some(family)) => ModuleVerdict::Detected { name: family, details: vec![format!("SHA-256 {sha256}")] },
                 Ok(None) => ModuleVerdict::Clean,
                 Err(e) => ModuleVerdict::Error { message: e.to_string() },
             }
         };
-        results.push(ModuleResult {
+        ModuleResult {
             module: ScanModule::HashDatabase,
-            verdict: hash_verdict,
-            db_version: (ctx.hash_entries > 0).then(|| format!("{} хешей", ctx.hash_entries)),
-        });
+            verdict,
+            db_version: (ctx.hash_entries > 0).then(|| format!("{} {}", ctx.hash_entries, hash_word(ctx.hash_entries))),
+        }
+    }
+}
 
-        let yara_verdict = match &ctx.yara_state {
-            ModuleState::Unavailable { reason } => ModuleVerdict::Unavailable { reason: reason.clone() },
-            ModuleState::Ready { .. } => scanners.scan(&yara::FileVars { path, data }),
-        };
-        results.push(ModuleResult {
-            module: ScanModule::Yara,
-            verdict: yara_verdict,
-            db_version: match &ctx.yara_state {
-                ModuleState::Ready { detail } => Some(detail.clone()),
-                ModuleState::Unavailable { .. } => None,
-            },
-        });
+/// YARA и эвристика PE. Их ответ зависит только от данных, имени и правил, поэтому его
+/// можно запомнить.
+fn rule_modules(ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, path: &Path, data: &[u8], genuine: bool) -> [ModuleResult; 2] {
+    if genuine {
+        return not_needed();
+    }
+    let (mut verdict, db_version) = match &ctx.yara_state {
+        ModuleState::Unavailable { reason } => (ModuleVerdict::Unavailable { reason: reason.clone() }, None),
+        ModuleState::Ready { detail } => (scanners.scan(&yara::FileVars { path, data }), Some(detail.clone())),
+    };
+    if archive::is_disk(data) {
+        verdict = coincidence(verdict);
+    }
+    [
+        ModuleResult { module: ScanModule::Yara, verdict, db_version },
+        ModuleResult { module: ScanModule::StaticPe, verdict: pe::scan(data), db_version: None },
+    ]
+}
 
-        results.push(ModuleResult { module: ScanModule::StaticPe, verdict: pe::scan(data), db_version: None });
+/// Правила написаны для одного файла. В образе диска и в огромном файле данных лежит
+/// много чужого, и слова из разных мест сходятся случайно: это видно, но не угроза.
+fn coincidence(verdict: ModuleVerdict) -> ModuleVerdict {
+    let ModuleVerdict::Detected { name, mut details } = verdict else { return verdict };
+    details.insert(0, t("Совпали слова из разных мест большого файла или образа диска", "Words from different places of a large file or disk image matched").into());
+    ModuleVerdict::Unusual { name, details }
+}
 
-        let (clam_verdict, clam_version) = match &ctx.clamd {
-            Ok((addr, version)) => (
-                clamd::scan(addr, data).unwrap_or_else(|e| ModuleVerdict::Error { message: e.to_string() }),
-                Some(version.clone()),
-            ),
-            Err(reason) => (ModuleVerdict::Unavailable { reason: reason.clone() }, None),
-        };
-        results.push(ModuleResult { module: ScanModule::ClamAv, verdict: clam_verdict, db_version: clam_version });
+/// Нетронутому файлу Microsoft правила не нужны: на нём они ошибаются, а не находят.
+fn not_needed() -> [ModuleResult; 2] {
+    [ScanModule::Yara, ScanModule::StaticPe].map(|module| ModuleResult {
+        module,
+        verdict: ModuleVerdict::Unavailable { reason: t("не нужно: файл подписан Microsoft и не изменён", "not needed: the file is signed by Microsoft and unmodified").into() },
+        db_version: None,
+    })
+}
 
-        MultiScanReport {
-            sha256,
-            size: data.len() as u64,
-            scanned_at: Timestamp::now(),
-            results,
-            entropy: Some(shannon_entropy(data)),
+fn too_big() -> String {
+    t("файл слишком велик для этого модуля", "the file is too large for this module").into()
+}
+
+/// То же по памяти: сработавшее из `hits`, остальное чисто.
+fn known_modules(ctx: &ScanContext, hits: &[ModuleResult], genuine: bool) -> [ModuleResult; 2] {
+    if genuine {
+        return not_needed();
+    }
+    let db_version = match &ctx.yara_state {
+        ModuleState::Ready { detail } => Some(detail.clone()),
+        ModuleState::Unavailable { .. } => None,
+    };
+    [(ScanModule::Yara, db_version), (ScanModule::StaticPe, None)].map(|(module, db_version)| {
+        let hit = hits.iter().find(|r| r.module == module);
+        ModuleResult { module, verdict: hit.map_or(ModuleVerdict::Clean, |r| r.verdict.clone()), db_version }
+    })
+}
+
+/// Правила отработали до конца: ответ можно запомнить.
+fn rules_finished(results: &[ModuleResult]) -> bool {
+    results.iter().all(|r| match r.module {
+        ScanModule::Yara => r.matched() || r.verdict == ModuleVerdict::Clean,
+        // У файла, который не программа, эвристике нечего смотреть.
+        ScanModule::StaticPe => !matches!(r.verdict, ModuleVerdict::Error { .. }),
+        _ => true,
+    })
+}
+
+/// Программа в скрытом потоке NTFS подозрительна сама по себе: обычные программы так
+/// не хранят.
+fn mark_hidden_program(results: &mut [ModuleResult], path: &Path, data: &[u8]) {
+    let Some((host, _)) = streams::split(path).filter(|_| data.starts_with(b"MZ")) else { return };
+    let Some(pe) = results.iter_mut().find(|r| r.module == ScanModule::StaticPe) else { return };
+    let mut details = match &mut pe.verdict {
+        ModuleVerdict::Detected { details, .. } | ModuleVerdict::Unusual { details, .. } => std::mem::take(details),
+        _ => Vec::new(),
+    };
+    details.insert(0, tr!("Спрятана в потоке NTFS, прицепленном к {}", "Hidden in an NTFS stream attached to {}", host.display()));
+    pe.verdict = ModuleVerdict::Detected { name: t("Программа в скрытом потоке", "Program in a hidden stream").into(), details };
+}
+
+fn clam_module(ctx: &ScanContext, data: &[u8]) -> ModuleResult {
+    let (verdict, db_version) = match &ctx.clamd {
+        Ok((addr, version)) => (
+            clamd::scan(addr, data).unwrap_or_else(|e| ModuleVerdict::Error { message: e.to_string() }),
+            Some(version.clone()),
+        ),
+        Err(reason) => (ModuleVerdict::Unavailable { reason: reason.clone() }, None),
+    };
+    ModuleResult { module: ScanModule::ClamAv, verdict, db_version }
+}
+
+/// Насколько плох набор вердиктов: точное совпадение, число модулей, затем необычное.
+fn rank(results: &[ModuleResult]) -> (bool, usize, usize) {
+    let hit = |m: ScanModule| results.iter().any(|r| r.module == m && r.detected());
+    (
+        hit(ScanModule::HashDatabase) || hit(ScanModule::ClamAv),
+        results.iter().filter(|r| r.detected()).count(),
+        results.iter().filter(|r| r.unusual()).count(),
+    )
+}
+
+/// Переносит в отчёт об архиве срабатывания одного файла изнутри. Складывать
+/// срабатывания разных файлов нельзя: два слабых признака у двух файлов не равны
+/// двум модулям, сработавшим на один.
+fn adopt(results: &mut [ModuleResult], member: &str, inner: Vec<ModuleResult>) {
+    for r in inner {
+        if !r.matched() {
+            continue;
+        }
+        if let Some(own) = results.iter_mut().find(|x| x.module == r.module && !(x.detected() && r.unusual())) {
+            own.verdict = r.verdict;
+            if let ModuleVerdict::Detected { details, .. } | ModuleVerdict::Unusual { details, .. } = &mut own.verdict {
+                details.insert(0, tr!("В архиве: {member}", "In the archive: {member}"));
+            }
+            own.db_version = r.db_version;
         }
     }
 }
 
 fn hash_state(entries: u64) -> ModuleState {
     if entries == 0 {
-        ModuleState::Unavailable { reason: "база хешей пуста: задайте ключ abuse.ch в настройках".into() }
+        ModuleState::Unavailable { reason: t("база хешей пуста: задайте ключ abuse.ch в настройках", "the hash database is empty: set an abuse.ch key in Settings").into() }
     } else {
-        ModuleState::Ready { detail: format!("{entries} хешей") }
+        ModuleState::Ready { detail: format!("{entries} {}", hash_word(entries)) }
     }
 }
 
 fn yara_state_from_rows(rows: &[storage::YaraRulesetRow]) -> ModuleState {
     if rows.is_empty() {
-        return ModuleState::Unavailable { reason: "наборы правил ещё не загружены (обновите базы)".into() };
+        return ModuleState::Unavailable { reason: t("наборы правил ещё не загружены (обновите базы)", "rule sets are not loaded yet (update the databases)").into() };
     }
     let rules: u64 = rows.iter().map(|r| r.rule_count).sum();
-    ModuleState::Ready { detail: format!("{rules} {} из {} наборов", rule_word(rules), rows.len()) }
+    ModuleState::Ready { detail: tr!("{rules} {} из {} наборов", "{rules} {} from {} sets", rule_word(rules), rows.len()) }
 }
 
 fn probe_clamd(addr: Option<String>) -> Result<(String, String), String> {
-    let addr = addr.ok_or_else(|| "отключён в настройках".to_owned())?;
+    let addr = addr.ok_or_else(|| t("отключён в настройках", "disabled in Settings").to_owned())?;
     clamd::version(&addr).map(|v| (addr, v)).map_err(|e| match e {
-        clamd::ClamdError::NotRunning => "clamd не запущен (ClamAV не установлен или служба остановлена)".into(),
+        clamd::ClamdError::NotRunning => t("clamd не запущен (ClamAV не установлен или служба остановлена)", "clamd is not running (ClamAV is not installed or the service is stopped)").into(),
         other => other.to_string(),
     })
 }
@@ -309,38 +927,60 @@ fn probe_clamd(addr: Option<String>) -> Result<(String, String), String> {
 
 fn module_title(m: ScanModule) -> &'static str {
     match m {
-        ScanModule::HashDatabase => "Хеш-база",
+        ScanModule::HashDatabase => t("Хеш-база", "Hash database"),
         ScanModule::Yara => "YARA",
-        ScanModule::StaticPe => "Эвристика PE",
+        ScanModule::StaticPe => t("Эвристика PE", "PE heuristics"),
         ScanModule::ClamAv => "ClamAV",
-        ScanModule::FuzzyHash => "Нечёткие хеши",
+        ScanModule::FuzzyHash => t("Нечёткие хеши", "Fuzzy hashes"),
     }
 }
 
 /// Тревога по результату проверки. Одна эвристика PE тревогу не поднимает:
 /// она остаётся в отчёте, но слишком часто срабатывает на легитимные упаковщики.
+/// Исключение — программа в скрытом потоке NTFS.
 pub fn alert_for(path: &Path, report: &MultiScanReport) -> Option<SecurityAlert> {
     let detected: Vec<&ModuleResult> = report.results.iter().filter(|r| r.detected()).collect();
     let by = |m: ScanModule| detected.iter().any(|r| r.module == m);
     let strong = by(ScanModule::HashDatabase) || by(ScanModule::ClamAv);
-    if !strong && !by(ScanModule::Yara) {
+    let hidden = by(ScanModule::StaticPe) && streams::split(path).is_some();
+    if !strong && !hidden && !by(ScanModule::Yara) {
         return None;
     }
     let (d, p) = report.detection_ratio();
-    let severity = if strong || d >= 2 { Severity::Critical } else { Severity::Warning };
-    let kind = if strong { AlertKind::KnownMalwareHash } else { AlertKind::YaraMatch };
+    // Правило на вирус и упаковка вместе — уже не случайность.
+    let packed = report.results.iter().any(|r| r.module == ScanModule::StaticPe && r.unusual());
+    let severity = if strong || d >= 2 || packed { Severity::Critical } else { Severity::Warning };
+    let kind = match (strong, by(ScanModule::Yara)) {
+        (true, _) => AlertKind::KnownMalwareHash,
+        (false, true) => AlertKind::YaraMatch,
+        (false, false) => AlertKind::Other,
+    };
     let name = path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
     let mut a = SecurityAlert::new(
         severity,
         kind,
-        format!("Обнаружена угроза: {name} ({d}/{p})"),
+        if hidden && d == 1 {
+            tr!("Программа в скрытом потоке файла: {name}", "Program in a hidden file stream: {name}")
+        } else {
+            tr!("Обнаружена угроза: {name} ({d}/{p})", "Threat detected: {name} ({d}/{p})")
+        },
         DedupKey::path_rule(path, format!("scan:{}", report.sha256)),
         report.scanned_at,
     );
-    let mut lines = vec![format!("Файл: {}", path.display())];
+    let mut lines = vec![tr!("Файл: {}", "File: {}", path.display())];
     for r in &detected {
         if let ModuleVerdict::Detected { name, .. } = &r.verdict {
             lines.push(format!("{}: {name}", module_title(r.module)));
+        }
+    }
+    if let Some(archive) = report.archive.as_ref().filter(|a| a.hits_total > 0) {
+        const SHOWN: usize = 5;
+        for h in archive.hits.iter().take(SHOWN) {
+            lines.push(tr!("В архиве: {}", "In the archive: {}", h.name));
+        }
+        let more = archive.hits_total.saturating_sub(SHOWN as u64);
+        if more > 0 {
+            lines.push(tr!("и ещё {more}", "and {more} more"));
         }
     }
     a.details = lines.join("\n");
@@ -351,13 +991,31 @@ pub fn alert_for(path: &Path, report: &MultiScanReport) -> Option<SecurityAlert>
     Some(a)
 }
 
-// ───────────── Задачи проверки ─────────────
+/// Подписи, которыми Microsoft подписывает части Windows. Драйверы других
+/// производителей («Hardware Compatibility Publisher») сюда намеренно не входят.
+const WINDOWS_SIGNERS: [&str; 3] = ["Microsoft Windows", "Microsoft Corporation", "Microsoft Windows Publisher"];
 
-/// Откуда брать файлы.
-enum Plan {
-    Path { root: PathBuf, token: Arc<ClientToken> },
-    Quick { images: Vec<PathBuf>, profiles: Vec<PathBuf>, extensions: HashSet<String> },
+/// Часть Windows: лежит в её папке и подписана самой Microsoft.
+fn is_windows_file(path: &Path) -> bool {
+    let Some(windows) = std::env::var_os("SystemRoot") else { return false };
+    let normal = |p: &Path| heimdall_core::scoring::normalize_path(&p.to_string_lossy());
+    normal(path).starts_with(&format!("{}\\", normal(Path::new(&windows))))
+        && matches!(signature_of(path), SignatureStatus::Valid { signer } if WINDOWS_SIGNERS.contains(&signer.as_str()))
 }
+
+/// Тревога с поправкой на ложные срабатывания: в средствах защиты самой Windows лежат
+/// образцы вирусов, и правила YARA их находят. Точных совпадений (хеш, ClamAV) и
+/// спрятанных программ поправка не касается. Проверяет подпись — вызывать вне async.
+pub fn threat(path: &Path, report: &MultiScanReport) -> Option<SecurityAlert> {
+    let alert = alert_for(path, report)?;
+    if alert.kind == AlertKind::YaraMatch && streams::split(path).is_none() && is_windows_file(path) {
+        tracing::info!(path = %path.display(), rules = ?alert.details, "правило YARA сработало на файл Windows — тревоги нет");
+        return None;
+    }
+    Some(alert)
+}
+
+// ───────────── Задачи проверки ─────────────
 
 pub struct ScanService {
     engine: Arc<ScanEngine>,
@@ -370,6 +1028,8 @@ pub struct ScanService {
     baseline: Arc<ArcSwap<Vec<BaselineDiff>>>,
     allowlist: Arc<ArcSwap<HashSet<Sha256>>>,
     config: Arc<ArcSwap<DaemonConfig>>,
+    /// Проверка во время простоя.
+    ahead: tokio::sync::Mutex<Option<idle::Running>>,
 }
 
 pub struct ScanDeps {
@@ -399,6 +1059,7 @@ impl ScanService {
             baseline: d.baseline,
             allowlist: d.allowlist,
             config: d.config,
+            ahead: Default::default(),
         }
     }
 
@@ -448,15 +1109,69 @@ impl ScanService {
     /// Фоновая уборка: выгрузка YARA после простоя.
     pub async fn run(self: Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
+        let (mut idle, mut meter) = (idle::Idle::default(), idle::Meter::default());
         loop {
             tokio::select! {
-                _ = tick.tick() => self.engine.release_idle(),
+                _ = tick.tick() => {
+                    self.engine.release_idle();
+                    self.scan_ahead(&mut idle, meter.others()).await;
+                }
                 _ = shutdown.changed() => {
                     self.cancel.store(true, Ordering::Relaxed);
+                    if let Some(r) = self.ahead.lock().await.as_ref() {
+                        r.cancel.store(true, Ordering::Relaxed);
+                    }
                     break;
                 }
             }
         }
+    }
+
+    async fn scan_ahead(&self, idle: &mut idle::Idle, busy: f64) {
+        let mut ahead = self.ahead.lock().await;
+        if ahead.as_ref().is_some_and(|r| r.task.is_finished())
+            && let Some(r) = ahead.take()
+            && r.task.await.unwrap_or(false)
+        {
+            idle.finished(r.version);
+        }
+        let rows = self.storage.yara_rulesets().await.unwrap_or_default();
+        let hashes = self.storage.call(|c| Ok(storage::known_hash_generation(c)?)).await.unwrap_or_default();
+        let version = (rows.into_iter().map(|r| (r.source_id, r.applied_at.0)).collect(), hashes);
+        let user_scan = lock(&self.job).as_ref().is_some_and(|j| j.state.is_active());
+        let allowed = self.config.load().scanner.idle_scan && idle::on_mains() && !user_scan;
+        match idle.step(allowed, busy, ahead.is_some(), &version) {
+            idle::Step::Wait => {}
+            idle::Step::Stop => {
+                if let Some(r) = ahead.as_ref() {
+                    r.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            idle::Step::Start => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let plan = self.quick_plan(None, Vec::new()).await;
+                let ctx = self.engine.job_context(Arc::clone(&cancel)).await;
+                let job = Arc::new(Mutex::new(Some(new_job(ScanTarget::Quick))));
+                let runner = self.runner(job).quiet();
+                tracing::info!("проверка во время простоя запущена");
+                let task = tokio::task::spawn_blocking(move || {
+                    runner.run(&plan, &ctx);
+                    !ctx.cancelled()
+                });
+                *ahead = Some(idle::Running { cancel, task, version });
+            }
+        }
+    }
+
+    fn runner(&self, job: Arc<Mutex<Option<ScanJobStatus>>>) -> Runner {
+        Runner::new(
+            Arc::clone(&self.engine),
+            self.storage.clone(),
+            job,
+            self.events.clone(),
+            self.alerts.clone(),
+            Arc::clone(&self.allowlist),
+        )
     }
 
     /// Проверка одного файла с немедленным отчётом.
@@ -515,9 +1230,11 @@ impl ScanService {
         if let Err(e) = self.storage.call(move |c| storage::save_scan_result(c, &r, generation)).await {
             tracing::warn!(error = %e, "сохранение результата проверки");
         }
-        if !self.allowlist.load().contains(&report.sha256)
-            && let Some(alert) = alert_for(path, report)
-        {
+        if self.allowlist.load().contains(&report.sha256) {
+            return;
+        }
+        let (p, r) = (path.to_path_buf(), report.clone());
+        if let Ok(Some(alert)) = tokio::task::spawn_blocking(move || threat(&p, &r)).await {
             let _ = self.alerts.send(alert).await;
         }
     }
@@ -530,27 +1247,16 @@ impl ScanService {
                     client.token.clone().ok_or(IpcError::PermissionDenied { required: heimdall_core::ipc::Privilege::User })?;
                 Plan::Path { root: root.clone(), token }
             }
-            ScanTarget::Quick => self.quick_plan(client).await,
+            ScanTarget::Quick => self.quick_plan(Some(client), Vec::new()).await,
+            ScanTarget::Full => self.quick_plan(Some(client), fixed_drives()).await,
         };
 
         let status = {
             let mut guard = lock(&self.job);
             if guard.as_ref().is_some_and(|j| j.state.is_active()) {
-                return Err(IpcError::BadRequest("проверка уже идёт".into()));
+                return Err(IpcError::BadRequest(t("проверка уже идёт", "a scan is already running").into()));
             }
-            let status = ScanJobStatus {
-                id: uuid::Uuid::new_v4(),
-                target,
-                state: ScanJobState::Collecting,
-                started_at: Timestamp::now(),
-                finished_at: None,
-                scanned: 0,
-                total: None,
-                skipped: 0,
-                current: None,
-                findings: Vec::new(),
-                findings_total: 0,
-            };
+            let status = new_job(target);
             *guard = Some(status.clone());
             status
         };
@@ -558,21 +1264,20 @@ impl ScanService {
         tracing::info!(target = ?status.target, account = ?client.account, "проверка запущена");
         let _ = self.events.send(DaemonEvent::ScanProgress(Box::new(status.clone())));
 
-        let ctx = self.engine.context().await;
-        let runner = Runner {
-            engine: Arc::clone(&self.engine),
-            storage: self.storage.clone(),
-            job: Arc::clone(&self.job),
-            cancel: Arc::clone(&self.cancel),
-            events: self.events.clone(),
-            alerts: self.alerts.clone(),
-            allowlist: Arc::clone(&self.allowlist),
-            last_emit: Instant::now(),
-        };
+        let ahead = self.ahead.lock().await.take();
+        let runner = self.runner(Arc::clone(&self.job));
         let (job, storage) = (Arc::clone(&self.job), self.storage.clone());
+        let (engine, cancel) = (Arc::clone(&self.engine), Arc::clone(&self.cancel));
         tokio::spawn(async move {
-            if tokio::task::spawn_blocking(move || runner.run(plan, ctx)).await.is_err() {
-                return;
+            // Она уступает и записывает то, что успела: это уже не понадобится проверять.
+            idle::stop(ahead).await;
+            let ctx = engine.job_context(cancel).await;
+            if let Err(e) = tokio::task::spawn_blocking(move || runner.run(&plan, &ctx)).await {
+                tracing::error!(error = %e, "проверка прервана ошибкой");
+                if let Some(j) = lock(&job).as_mut() {
+                    j.state = ScanJobState::Failed { message: t("внутренняя ошибка сканера", "internal scanner error").into() };
+                    j.finished_at = Some(Timestamp::now());
+                }
             }
             let done = lock(&job).clone().filter(|j| !j.state.is_active());
             if let Some(done) = done
@@ -584,10 +1289,11 @@ impl ScanService {
         Ok(status)
     }
 
-    async fn quick_plan(&self, client: &ClientIdentity) -> Plan {
+    /// Без клиента — для самой службы.
+    async fn quick_plan(&self, client: Option<&ClientIdentity>, drives: Vec<PathBuf>) -> Plan {
         let mut images: Vec<PathBuf> = self.monitor.load().rows.iter().filter_map(|r| r.info.exe_path.clone()).collect();
         if let Ok(Some(base)) = self.storage.active_baseline().await {
-            images.extend(base.entries.iter().filter_map(|e| e.image_path.as_ref().map(PathBuf::from)));
+            images.extend(base.entries.iter().flat_map(autorun_files));
         }
         for d in self.baseline.load().iter() {
             let e = match d {
@@ -595,13 +1301,57 @@ impl ScanService {
                 BaselineDiff::Modified { after, .. } => after,
                 BaselineDiff::Removed { .. } => continue,
             };
-            images.extend(e.image_path.as_ref().map(PathBuf::from));
+            images.extend(autorun_files(e));
         }
-        let is_admin = client.privilege >= heimdall_core::ipc::Privilege::Admin;
-        let profiles = user_profiles(if is_admin { None } else { client.sid.as_deref().or(Some("")) });
-        let extensions = self.config.load().scanner.quick_scan_extensions.iter().map(|e| e.to_ascii_lowercase()).collect();
-        Plan::Quick { images, profiles, extensions }
+        let limited = client.filter(|c| c.privilege < heimdall_core::ipc::Privilege::Admin);
+        let profiles = user_profiles(limited.map(|c| c.sid.as_deref().unwrap_or_default()));
+        let extensions = self.config.load().scanner.quick_extensions();
+        // Общие папки обычный пользователь проверяет со своими правами: чужих имён
+        // файлов в отчёте быть не должно.
+        let shared_as = limited.and_then(|c| c.token.clone());
+        Plan::Quick { images, profiles, extensions, shared_as, drives }
     }
+}
+
+fn new_job(target: ScanTarget) -> ScanJobStatus {
+    ScanJobStatus {
+        id: uuid::Uuid::new_v4(),
+        target,
+        state: ScanJobState::Collecting,
+        started_at: Timestamp::now(),
+        finished_at: None,
+        scanned: 0,
+        total: None,
+        skipped: 0,
+        current: None,
+        findings: Vec::new(),
+        findings_total: 0,
+        unchecked_archives: Vec::new(),
+        unchecked_total: 0,
+        notes: Vec::new(),
+        notes_total: 0,
+        inside: 0,
+        unchanged: 0,
+        genuine: 0,
+    }
+}
+
+/// Файлы записи автозагрузки: программа и, если это ярлык, он сам.
+fn autorun_files(e: &AutorunEntry) -> impl Iterator<Item = PathBuf> {
+    let own = match &e.location {
+        AutorunLocation::StartupFolder { path } => Some(Path::new(path).join(&e.name)),
+        _ => None,
+    };
+    let image = e.image_path.as_ref().map(PathBuf::from).filter(|i| own.as_ref() != Some(i));
+    own.into_iter().chain(image)
+}
+
+#[cfg(windows)]
+use crate::win::fixed_drives;
+
+#[cfg(not(windows))]
+fn fixed_drives() -> Vec<PathBuf> {
+    vec![PathBuf::from("/")]
 }
 
 /// Профили для быстрой проверки: `None` — все, `Some(sid)` — только этот.
@@ -631,12 +1381,12 @@ fn signature_of(_: &Path) -> SignatureStatus {
 
 pub(crate) fn check_path(path: &Path) -> Result<(), IpcError> {
     if !path.is_absolute() {
-        return Err(IpcError::BadRequest("нужен полный путь".into()));
+        return Err(IpcError::BadRequest(t("нужен полный путь", "a full path is required").into()));
     }
     // \\?\GLOBALROOT, \\.\PhysicalDrive и подобное — не файлы для проверки.
     let s = path.to_string_lossy();
     if s.starts_with(r"\\.\") || s.starts_with(r"\\?\GLOBALROOT") {
-        return Err(IpcError::BadRequest("путь к устройству не поддерживается".into()));
+        return Err(IpcError::BadRequest(t("путь к устройству не поддерживается", "device paths are not supported").into()));
     }
     Ok(())
 }
@@ -646,215 +1396,37 @@ pub(crate) fn read_as(token: &ClientToken, path: &Path, max: u64) -> Result<Vec<
     let res = token.run_as(|| read_limited(path, max)).map_err(|e| IpcError::Internal(e.to_string()))?;
     res.map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => {
-            IpcError::AccessDenied(format!("у вашей учётной записи нет прав на чтение {}", path.display()))
+            IpcError::AccessDenied(tr!("у вашей учётной записи нет прав на чтение {}", "your account has no permission to read {}", path.display()))
         }
         std::io::ErrorKind::NotFound => IpcError::NotFound,
-        std::io::ErrorKind::FileTooLarge => IpcError::BadRequest(format!("файл больше {} МБ", max / 1024 / 1024)),
+        std::io::ErrorKind::FileTooLarge => IpcError::BadRequest(tr!("файл больше {} МБ", "the file is larger than {} MB", max / 1024 / 1024)),
         _ => IpcError::BadRequest(e.to_string()),
     })
 }
 
 fn read_limited(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "не файл"));
-    }
+    let (mut file, size) = open_limited(path, max)?;
+    let mut data = Vec::with_capacity(size as usize);
+    file.read_to_end(&mut data)?;
+    Ok(data)
+}
+
+#[cfg(windows)]
+use crate::win::map_file;
+
+#[cfg(not(windows))]
+fn map_file(_: &std::fs::File) -> Option<(memmap2::Mmap, std::fs::File)> {
+    None
+}
+
+fn open_limited(path: &Path, max: u64) -> std::io::Result<(std::fs::File, u64)> {
+    let Some(meta) = streams::readable(path)? else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, t("не файл", "not a file")));
+    };
     if meta.len() > max {
         return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
     }
-    std::fs::read(path)
-}
-
-/// Точка повторной обработки (симлинк, junction): не идём внутрь, чтобы не
-/// зациклиться и не выйти за пределы выбранной папки.
-fn is_reparse(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-}
-
-/// Обход папки без перехода по ссылкам. `filter` — по пути файла.
-fn walk(root: &Path, max_depth: usize, cancel: &AtomicBool, out: &mut Vec<PathBuf>, filter: &dyn Fn(&Path) -> bool) -> u64 {
-    let mut skipped = 0u64;
-    let Ok(meta) = std::fs::symlink_metadata(root) else { return 1 };
-    if meta.is_file() {
-        if filter(root) {
-            out.push(root.to_path_buf());
-        }
-        return 0;
-    }
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) || out.len() >= MAX_FILES {
-            break;
-        }
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            skipped += 1;
-            continue;
-        };
-        for entry in rd.flatten() {
-            let Ok(meta) = entry.metadata() else {
-                skipped += 1;
-                continue;
-            };
-            if is_reparse(&meta) {
-                continue;
-            }
-            let path = entry.path();
-            if meta.is_dir() {
-                if depth < max_depth {
-                    stack.push((path, depth + 1));
-                }
-            } else if meta.is_file() && filter(&path) {
-                out.push(path);
-            }
-        }
-    }
-    skipped
-}
-
-struct Runner {
-    engine: Arc<ScanEngine>,
-    storage: Storage,
-    job: Arc<Mutex<Option<ScanJobStatus>>>,
-    cancel: Arc<AtomicBool>,
-    events: broadcast::Sender<DaemonEvent>,
-    alerts: mpsc::Sender<SecurityAlert>,
-    allowlist: Arc<ArcSwap<HashSet<Sha256>>>,
-    last_emit: Instant,
-}
-
-impl Runner {
-    fn update(&mut self, force: bool, f: impl FnOnce(&mut ScanJobStatus)) {
-        let snapshot = {
-            let mut guard = lock(&self.job);
-            let Some(job) = guard.as_mut() else { return };
-            f(job);
-            job.clone()
-        };
-        if force || self.last_emit.elapsed() >= PROGRESS_INTERVAL {
-            self.last_emit = Instant::now();
-            let _ = self.events.send(DaemonEvent::ScanProgress(Box::new(snapshot)));
-        }
-    }
-
-    fn collect(&self, plan: &Plan) -> (Vec<PathBuf>, Option<Arc<ClientToken>>, u64) {
-        match plan {
-            Plan::Path { root, token } => {
-                let mut files = Vec::new();
-                let skipped = token
-                    .run_as(|| walk(root, usize::MAX, &self.cancel, &mut files, &|_| true))
-                    .unwrap_or(1);
-                (files, Some(Arc::clone(token)), skipped)
-            }
-            Plan::Quick { images, profiles, extensions } => {
-                let mut files: Vec<PathBuf> = images.clone();
-                let mut skipped = 0;
-                let wanted = |p: &Path| {
-                    p.extension().is_some_and(|e| extensions.contains(&e.to_string_lossy().to_ascii_lowercase()))
-                };
-                for profile in profiles {
-                    for sub in [r"Downloads", r"Desktop", r"AppData\Local\Temp", r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"] {
-                        skipped += walk(&profile.join(sub), QUICK_DEPTH, &self.cancel, &mut files, &wanted);
-                    }
-                }
-                let mut seen = HashSet::new();
-                files.retain(|p| seen.insert(normalize_path(&p.to_string_lossy())));
-                (files, None, skipped)
-            }
-        }
-    }
-
-    fn run(mut self, plan: Plan, ctx: ScanContext) {
-        let _background = BackgroundMode::enter();
-        let (files, token, skipped) = self.collect(&plan);
-        let total = files.len() as u64;
-        self.update(true, |j| {
-            j.state = ScanJobState::Running;
-            j.total = Some(total);
-            j.skipped += skipped;
-        });
-
-        let mut scanners = yara::Scanners::new(&ctx.yara, ctx.yara_timeout);
-        let mut cancelled = false;
-        for path in files {
-            if self.cancel.load(Ordering::Relaxed) {
-                cancelled = true;
-                break;
-            }
-            self.update(false, |j| j.current = Some(path.clone()));
-            let data = match &token {
-                Some(t) => t.run_as(|| read_limited(&path, ctx.max_file_size)).unwrap_or_else(Err),
-                None => read_limited(&path, ctx.max_file_size),
-            };
-            let Ok(data) = data else {
-                self.update(false, |j| j.skipped += 1);
-                continue;
-            };
-            let report = self.engine.scan_data(&ctx, &mut scanners, &path, &data);
-            drop(data);
-            if let Err(e) = self.storage.blocking(|c| storage::save_scan_result(c, &report, ctx.generation)) {
-                tracing::warn!(error = %e, "сохранение результата проверки");
-            }
-            let hit = report.results.iter().any(|r| r.detected()) && !self.allowlist.load().contains(&report.sha256);
-            if hit && let Some(alert) = alert_for(&path, &report) {
-                let _ = self.alerts.blocking_send(alert);
-            }
-            self.update(hit, |j| {
-                j.scanned += 1;
-                if hit {
-                    j.findings_total += 1;
-                    if j.findings.len() < MAX_FINDINGS {
-                        j.findings.push(ScanFinding { path: path.clone(), report });
-                    }
-                }
-            });
-        }
-
-        drop(scanners);
-        let state = if cancelled { ScanJobState::Cancelled } else { ScanJobState::Completed };
-        let mut summary = (0, 0, 0);
-        self.update(true, |j| {
-            j.state = state;
-            j.current = None;
-            j.finished_at = Some(Timestamp::now());
-            summary = (j.scanned, j.skipped, j.findings_total);
-        });
-        tracing::info!(scanned = summary.0, skipped = summary.1, findings = summary.2, cancelled, "проверка завершена");
-    }
-}
-
-/// Фоновый режим потока: пониженный приоритет CPU и ввода-вывода (Windows).
-struct BackgroundMode;
-
-impl BackgroundMode {
-    fn enter() -> Self {
-        #[cfg(windows)]
-        // SAFETY: псевдохэндл текущего потока.
-        unsafe {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
-            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-        }
-        Self
-    }
-}
-
-impl Drop for BackgroundMode {
-    fn drop(&mut self) {
-        // Поток вернётся в пул tokio — приоритет обязательно восстанавливаем.
-        #[cfg(windows)]
-        // SAFETY: см. выше.
-        unsafe {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END};
-            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
-        }
-    }
+    Ok((std::fs::File::open(path)?, meta.len()))
 }
 
 #[cfg(test)]
@@ -871,6 +1443,8 @@ mod tests {
                 .map(|(m, v)| ModuleResult { module: *m, verdict: v.clone(), db_version: None })
                 .collect(),
             entropy: None,
+            archive: None,
+            genuine: false,
         }
     }
 
@@ -881,8 +1455,11 @@ mod tests {
     #[test]
     fn alert_severity_follows_modules() {
         let path = Path::new(r"C:\Users\u\Downloads\x.exe");
-        let pe_only = report(&[(ScanModule::StaticPe, hit("Эвристика PE")), (ScanModule::Yara, ModuleVerdict::Clean)]);
-        assert!(alert_for(path, &pe_only).is_none(), "одна эвристика тревогу не поднимает");
+        let unusual = || ModuleVerdict::Unusual { name: "Эвристика PE".into(), details: vec![] };
+        let hints = report(&[(ScanModule::StaticPe, unusual()), (ScanModule::Yara, unusual())]);
+        assert!(alert_for(path, &hints).is_none(), "необычное тревогу не поднимает");
+        let packed = report(&[(ScanModule::StaticPe, unusual()), (ScanModule::Yara, hit("sb: Rule"))]);
+        assert_eq!(alert_for(path, &packed).unwrap().severity, Severity::Critical);
 
         let yara = report(&[(ScanModule::Yara, hit("sb: Rule")), (ScanModule::HashDatabase, ModuleVerdict::Clean)]);
         let a = alert_for(path, &yara).unwrap();
@@ -896,23 +1473,155 @@ mod tests {
     }
 
     #[test]
-    fn walk_skips_reparse_points_and_respects_depth() {
-        let dir = std::env::temp_dir().join(format!("heimdall-walk-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join(r"a\b\c")).unwrap();
-        for f in ["top.exe", r"a\one.exe", r"a\b\two.txt", r"a\b\c\deep.exe"] {
-            std::fs::write(dir.join(f), b"x").unwrap();
+    #[cfg(windows)]
+    fn program_in_a_hidden_stream_raises_an_alert() {
+        let clean = || vec![ModuleResult { module: ScanModule::StaticPe, verdict: ModuleVerdict::Clean, db_version: None }];
+        let path = Path::new(r"C:\Users\u\Downloads\a.txt:evil.exe");
+        let mut r = report(&[]);
+        r.results = clean();
+        mark_hidden_program(&mut r.results, path, b"MZ...");
+        let a = alert_for(path, &r).unwrap();
+        assert_eq!((a.severity, a.kind), (Severity::Warning, AlertKind::Other));
+        assert!(a.title.ends_with("a.txt:evil.exe"), "{}", a.title);
+        // Данные в потоке и обычная программа тревоги не поднимают.
+        for (path, data) in [(path, b"text".as_slice()), (Path::new(r"C:\Users\u\a.exe"), b"MZ...")] {
+            r.results = clean();
+            mark_hidden_program(&mut r.results, path, data);
+            assert!(alert_for(path, &r).is_none());
         }
-        let cancel = AtomicBool::new(false);
-        let mut out = Vec::new();
-        walk(&dir, 1, &cancel, &mut out, &|p| p.extension().is_some_and(|e| e == "exe"));
-        let mut names: Vec<_> = out.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-        names.sort();
-        assert_eq!(names, ["one.exe", "top.exe"]);
+    }
 
-        out.clear();
-        walk(&dir.join("top.exe"), 0, &cancel, &mut out, &|_| true);
-        assert_eq!(out.len(), 1, "одиночный файл");
-        std::fs::remove_dir_all(&dir).unwrap();
+    /// Архив уже проверен и не изменился, но файл из него попал в новую базу хешей.
+    #[tokio::test]
+    async fn new_hash_is_found_inside_a_remembered_archive() {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("a/tool.exe", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"payload").unwrap();
+        let data = zip.finish().unwrap().into_inner();
+        let storage = Storage::open_in_memory().unwrap();
+        let mut config = DaemonConfig::default();
+        config.scanner.clamd_address = None;
+        let engine = Arc::new(ScanEngine::new(storage.clone(), Arc::new(ArcSwap::from_pointee(config))));
+        let add = |hash: Vec<u8>, algo: i64| {
+            storage.call(move |c| {
+                Ok(c.execute("INSERT INTO known_hashes VALUES (?1, ?2, 'mb', 'AgentTesla', 0, 0)", rusqlite::params![hash, algo])?)
+            })
+        };
+        let scan = async || {
+            let ctx = engine.job_context(Arc::default()).await;
+            let (engine, data) = (Arc::clone(&engine), data.clone());
+            tokio::task::spawn_blocking(move || {
+                let known = engine.known_archive(&ctx, &Sha256(sha2::Sha256::digest(&data).into()), ctx.max_unpacked(ctx.archive_max_unpacked.unwrap(), data.len() as u64));
+                let mut scanners = yara::Scanners::new(&ctx.yara, ctx.yara_timeout);
+                let s = engine.scan_program(&ctx, &mut scanners, None, Path::new(r"C:\x.zip"), &data, true, None);
+                ctx.memory.as_ref().unwrap().finish();
+                (known.is_some(), s.report.archive.unwrap())
+            })
+            .await
+            .unwrap()
+        };
+        let first = scan().await;
+        assert_eq!((first.0, first.1.checked, first.1.hits_total), (false, 1, 0));
+        assert_eq!(scan().await, (true, first.1.clone()), "второй раз не распаковывается");
+        add(vec![9; 32], 0).await.unwrap();
+        assert_eq!(scan().await, (true, first.1.clone()), "в базе появился посторонний хеш");
+        add(md5::Md5::digest(b"payload").to_vec(), 1).await.unwrap();
+        let (known, found) = scan().await;
+        assert_eq!((known, found.hits_total), (false, 1));
+        assert_eq!(found.hits[0].name, "a/tool.exe");
+        assert!(!scan().await.0, "архив с находкой не запоминается");
+    }
+
+    /// Файл сверх обычного предела: архив распаковывается с диска, а открытый на запись —
+    /// нет, и это видно.
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn huge_archive_is_unpacked_from_the_disk() {
+        let path = std::env::temp_dir().join(format!("heimdall-huge-{}.zip", std::process::id()));
+        std::fs::write(&path, archive::tests::zip_of(&[("a/tool.exe", b"payload"), ("b.txt", b"text")])).unwrap();
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .call(|c| {
+                let hash = sha2::Sha256::digest(b"payload").to_vec();
+                Ok(c.execute("INSERT INTO known_hashes VALUES (?1, 0, 'mb', 'AgentTesla', 0, 0)", [hash])?)
+            })
+            .await
+            .unwrap();
+        let mut config = DaemonConfig::default();
+        config.scanner.clamd_address = None;
+        let engine = Arc::new(ScanEngine::new(storage, Arc::new(ArcSwap::from_pointee(config))));
+        let ctx = engine.job_context(Arc::default()).await;
+        let file = path.clone();
+        let (locked, open) = tokio::task::spawn_blocking(move || {
+            let mut scanners = yara::Scanners::new(&ctx.yara, ctx.yara_timeout);
+            let mut scan = || engine.scan_huge(&ctx, &mut scanners, None, &file, &mut std::fs::File::open(&file).unwrap(), None).unwrap().report;
+            let writer = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            let locked = scan();
+            drop(writer);
+            (locked, scan())
+        })
+        .await
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(locked.archive.unwrap().stopped, Some(ArchiveStop::TotalSize));
+        let inside = open.archive.unwrap();
+        assert_eq!((inside.checked, inside.hits_total, inside.stopped), (2, 1, None));
+        assert!(open.results.iter().any(|r| r.module == ScanModule::HashDatabase && r.detected()));
+    }
+
+    #[test]
+    fn words_met_in_a_disk_image_are_not_a_threat() {
+        let path = Path::new(r"D:\WSL\ext4.vhdx");
+        assert!(archive::is_disk(b"vhdxfile...") && !archive::is_disk(b"MZ..."));
+        let verdict = coincidence(hit("elastic: Windows_Trojan_Kronos"));
+        assert!(alert_for(path, &report(&[(ScanModule::Yara, verdict.clone())])).is_none());
+        assert!(matches!(verdict, ModuleVerdict::Unusual { details, .. } if details.len() == 1));
+        assert_eq!(coincidence(ModuleVerdict::Clean), ModuleVerdict::Clean);
+        let known = report(&[(ScanModule::HashDatabase, hit("AgentTesla")), (ScanModule::Yara, ModuleVerdict::Clean)]);
+        assert!(alert_for(path, &known).is_some(), "совпадение хеша — по-прежнему тревога");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn yara_hit_on_a_windows_file_is_not_a_threat() {
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let yara = report(&[(ScanModule::Yara, hit("sb: Rule"))]);
+        let known = report(&[(ScanModule::HashDatabase, hit("AgentTesla"))]);
+        let notepad = windows.join(r"System32\notepad.exe");
+        assert!(threat(&notepad, &yara).is_none());
+        assert!(threat(&notepad, &known).is_some(), "точное совпадение важнее подписи");
+        // Чужой файл в папке Windows и копия вне её — на общих основаниях.
+        assert!(threat(&windows.join("Temp").join("x.exe"), &yara).is_some());
+        assert!(threat(Path::new(r"C:\Users\u\notepad.exe"), &yara).is_some());
+    }
+
+    /// Находки разных файлов архива не складываются, а худшая попадает в вердикт.
+    #[test]
+    fn archive_verdict_is_its_worst_file() {
+        let clean = |m| ModuleResult { module: m, verdict: ModuleVerdict::Clean, db_version: None };
+        let bad = |m, n: &str| ModuleResult { module: m, verdict: hit(n), db_version: Some("v1".into()) };
+        let (hash, yara, pe) = (ScanModule::HashDatabase, ScanModule::Yara, ScanModule::StaticPe);
+        assert!(rank(&[bad(hash, "x")]) > rank(&[bad(yara, "a"), bad(pe, "b")]));
+        let odd = ModuleResult { module: pe, verdict: ModuleVerdict::Unusual { name: "b".into(), details: vec![] }, db_version: None };
+        assert!(rank(&[bad(yara, "a")]) > rank(std::slice::from_ref(&odd)) && rank(&[odd]) > rank(&[clean(pe)]));
+
+        let mut outer = vec![clean(hash), clean(yara), clean(pe)];
+        adopt(&mut outer, "in/evil.exe", vec![bad(hash, "AgentTesla"), clean(yara), clean(pe)]);
+        let ModuleVerdict::Detected { name, details } = &outer[0].verdict else { panic!() };
+        assert_eq!((name.as_str(), details[0].as_str()), ("AgentTesla", "В архиве: in/evil.exe"));
+
+        let mut r = report(&[]);
+        r.results = outer;
+        r.archive = Some(ArchiveScan {
+            checked: 9,
+            hits_total: 7,
+            hits: (0..7).map(|i| ArchiveHit { name: format!("{i}.exe"), sha256: Sha256([0; 32]), detections: vec![] }).collect(),
+            ..Default::default()
+        });
+        let a = alert_for(Path::new(r"C:\x.zip"), &r).unwrap();
+        assert_eq!(a.severity, Severity::Critical);
+        assert!(a.details.contains("В архиве: 4.exe\nи ещё 2") && !a.details.contains("5.exe"), "{}", a.details);
     }
 
     #[test]

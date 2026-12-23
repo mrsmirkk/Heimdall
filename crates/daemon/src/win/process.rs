@@ -15,7 +15,8 @@ use heimdall_core::{ProcessInfo, SignatureStatus, Timestamp};
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
 use windows_sys::Win32::Foundation::{FILETIME, HANDLE, UNICODE_STRING};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW, MODULEENTRY32W, PROCESSENTRY32W,
+    TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
@@ -88,6 +89,26 @@ fn toolhelp() -> io::Result<Vec<Entry>> {
         }
         Ok(out)
     }
+}
+
+/// Библиотеки, загруженные в запущенные программы, без повторов. Процессы, к которым
+/// нет доступа (защищённые), пропускаются.
+pub fn loaded_modules() -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    for e in toolhelp().unwrap_or_default().iter().filter(|e| e.pid > 4) {
+        // SAFETY: снимок сразу оборачивается в OwnedHandle; структура инициализирована dwSize.
+        unsafe {
+            let Some(snap) = owned(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, e.pid)) else { continue };
+            let mut me: MODULEENTRY32W = std::mem::zeroed();
+            me.dwSize = size_of::<MODULEENTRY32W>() as u32;
+            let mut more = Module32FirstW(snap.as_raw_handle(), &mut me);
+            while more != 0 {
+                seen.insert(from_wide(&me.szExePath));
+                more = Module32NextW(snap.as_raw_handle(), &mut me);
+            }
+        }
+    }
+    seen.into_iter().map(PathBuf::from).filter(|p| p.is_absolute()).collect()
 }
 
 fn image_path(h: HANDLE) -> Option<PathBuf> {
@@ -332,6 +353,12 @@ mod tests {
         // Обычному процессу SeLockMemoryPrivilege не выдаётся и не включается.
         assert!(!large_pages_enabled(std::process::id()));
         assert!(!large_pages_enabled(u32::MAX - 3));
+    }
+
+    #[test]
+    fn loaded_modules_include_system_libraries() {
+        let modules = loaded_modules();
+        assert!(modules.iter().any(|m| m.to_string_lossy().to_lowercase().ends_with("ntdll.dll")), "{}", modules.len());
     }
 
     #[test]

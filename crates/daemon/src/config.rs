@@ -5,6 +5,8 @@ use std::path::Path;
 use anyhow::Context;
 use heimdall_core::config::{DaemonConfig, FeedSource};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 /// Читает конфиг; если файла нет — создаёт с настройками по умолчанию.
 /// Битый конфиг — ошибка запуска: молча работать на дефолтах опаснее
 /// (пользователь мог отключить источник или правило осознанно).
@@ -12,7 +14,7 @@ pub fn load_or_create(path: &Path) -> anyhow::Result<DaemonConfig> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
             let mut cfg: DaemonConfig =
-                toml::from_str(&text).with_context(|| format!("разбор {}", path.display()))?;
+                toml::from_str(&text).with_context(|| tr!("разбор {}", "parsing {}", path.display()))?;
             merge_builtin_sources(&mut cfg);
             Ok(cfg)
         }
@@ -22,7 +24,7 @@ pub fn load_or_create(path: &Path) -> anyhow::Result<DaemonConfig> {
             tracing::info!(path = %path.display(), "создан конфиг по умолчанию");
             Ok(cfg)
         }
-        Err(e) => Err(e).with_context(|| format!("чтение {}", path.display())),
+        Err(e) => Err(e).with_context(|| tr!("чтение {}", "reading {}", path.display())),
     }
 }
 
@@ -48,26 +50,26 @@ fn check_custom_sources(cfg: &mut DaemonConfig) -> Result<(), String> {
     let mut seen = std::collections::HashSet::new();
     for s in &mut cfg.feeds.sources {
         if !seen.insert(s.id.clone()) {
-            return Err(format!("источник «{}» указан дважды", s.id));
+            return Err(tr!("источник «{}» указан дважды", "source \"{}\" is listed twice", s.id));
         }
         if builtin.contains(&s.id) {
             continue;
         }
         s.builtin = false;
         if s.id.is_empty() || s.id.len() > 64 || !s.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-            return Err(format!("недопустимый идентификатор источника «{}»", s.id));
+            return Err(tr!("недопустимый идентификатор источника «{}»", "invalid source id \"{}\"", s.id));
         }
         let name = s.name.trim();
         if name.is_empty() || name.chars().count() > 80 {
-            return Err("название источника — от 1 до 80 символов".into());
+            return Err(t("название источника — от 1 до 80 символов", "source name must be 1 to 80 characters").into());
         }
         s.name = name.to_string();
-        let url = reqwest::Url::parse(s.url.trim()).map_err(|_| format!("«{}»: неверный адрес", s.name))?;
+        let url = reqwest::Url::parse(s.url.trim()).map_err(|_| tr!("«{}»: неверный адрес", "\"{}\": invalid address", s.name))?;
         if url.scheme() != "https" || url.host_str().is_none() {
-            return Err(format!("«{}»: нужен адрес https://", s.name));
+            return Err(tr!("«{}»: нужен адрес https://", "\"{}\": an https:// address is required", s.name));
         }
         if !url.username().is_empty() || url.password().is_some() {
-            return Err(format!("«{}»: логин и пароль в адресе не допускаются — используйте ключ доступа", s.name));
+            return Err(tr!("«{}»: логин и пароль в адресе не допускаются — используйте ключ доступа", "\"{}\": a login and password in the address are not allowed; use an access key", s.name));
         }
         s.url = url.to_string();
         s.max_bytes = s.max_bytes.clamp(1024, CUSTOM_MAX_BYTES);

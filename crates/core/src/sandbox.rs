@@ -48,11 +48,11 @@ pub struct SandboxReport {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
-    #[error("песочница недоступна: {0}")]
+    #[error("{p}{0}", p = crate::i18n::t("песочница недоступна: ", "sandbox unavailable: "))]
     Unavailable(String),
-    #[error("ошибка подготовки окружения: {0}")]
+    #[error("{p}{0}", p = crate::i18n::t("ошибка подготовки окружения: ", "environment setup failed: "))]
     Setup(String),
-    #[error("ошибка запуска: {0}")]
+    #[error("{p}{0}", p = crate::i18n::t("ошибка запуска: ", "launch failed: "))]
     Launch(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),

@@ -14,6 +14,8 @@ use crate::format;
 use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
     let now = now();
     // Узкая страница: кнопки вердикта под текстом, плитки в две колонки.
@@ -51,7 +53,7 @@ fn run(act: Act, this: &mut MainView, cx: &mut Context<MainView>) {
     match act {
         Act::Open(screen) => this.state.update(cx, |s, cx| s.navigate(screen, cx)),
         Act::EnableRealtime => this.state.update(cx, |s, cx| {
-            s.update_daemon_config("Защита на лету включена", cx, |d| d.realtime.enabled = true)
+            s.update_daemon_config(t("Защита на лету включена", "Real-time protection is on"), cx, |d| d.realtime.enabled = true)
         }),
         Act::QuickScan => this.state.update(cx, |s, cx| {
             if !s.scan_running() {
@@ -70,76 +72,76 @@ fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now
     let firewall_off = matches!(state.firewall, Some(Some(f)) if f.active_off());
     type Verdict = (Tone, Icon, &'static str, String, Option<(Icon, &'static str, Act)>);
     let (tone, ic, title, text, primary): Verdict = match &state.status {
-        None => (Tone::Neutral, Icon::Shield, "Получение состояния…", "Ждём ответа службы".into(), None),
+        None => (Tone::Neutral, Icon::Shield, t("Получение состояния…", "Getting status…"), t("Ждём ответа службы", "Waiting for the service").into(), None),
         Some(st) if !st.realtime.enabled => (
             Tone::Danger,
             Icon::ShieldOff,
-            "Защита на лету выключена",
-            "Запускаемые программы и новые файлы не проверяются автоматически".into(),
-            state.daemon_config.is_some().then_some((Icon::ShieldCheck, "Включить защиту", Act::EnableRealtime)),
+            t("Защита на лету выключена", "Real-time protection is off"),
+            t("Запускаемые программы и новые файлы не проверяются автоматически", "Programs being started and new files are not scanned automatically").into(),
+            state.daemon_config.is_some().then_some((Icon::ShieldCheck, t("Включить защиту", "Turn on protection"), Act::EnableRealtime)),
         ),
         Some(st) if !st.protection_active => (
             Tone::Danger,
             Icon::ShieldOff,
-            "Защита на лету не работает",
-            st.realtime.problems.first().cloned().unwrap_or_else(|| "Источники событий не запустились — проверьте службу Heimdall".into()),
+            t("Защита на лету не работает", "Real-time protection is not working"),
+            st.realtime.problems.first().cloned().unwrap_or_else(|| t("Источники событий не запустились — проверьте службу Heimdall", "Event sources did not start: check the Heimdall service").into()),
             None,
         ),
         Some(_) if critical > 0 => (
             Tone::Danger,
             Icon::ShieldAlert,
-            "Обнаружены угрозы",
-            format!("{} — требуется ваше решение", plural(critical, "критическое событие", "критических события", "критических событий")),
-            Some((Icon::Bell, "Открыть события", Act::Open(Screen::Events))),
+            t("Обнаружены угрозы", "Threats detected"),
+            tr!("{} — требуется ваше решение", "{}: your decision is needed", plural(critical, t("критическое событие", "critical event"), t("критических события", "critical events"), t("критических событий", "critical events"))),
+            Some((Icon::Bell, t("Открыть события", "Open events"), Act::Open(Screen::Events))),
         ),
         Some(_) if warnings > 0 => (
             Tone::Warn,
             Icon::ShieldAlert,
-            "Требуется внимание",
-            plural(warnings, "новое предупреждение", "новых предупреждения", "новых предупреждений"),
-            Some((Icon::Bell, "Открыть события", Act::Open(Screen::Events))),
+            t("Требуется внимание", "Attention needed"),
+            plural(warnings, t("новое предупреждение", "new warning"), t("новых предупреждения", "new warnings"), t("новых предупреждений", "new warnings")),
+            Some((Icon::Bell, t("Открыть события", "Open events"), Act::Open(Screen::Events))),
         ),
         Some(_) if firewall_off => (
             Tone::Warn,
             Icon::ShieldAlert,
-            "Брандмауэр Windows выключен",
-            "Входящие подключения к компьютеру из сети не фильтруются".into(),
-            Some((Icon::Globe, "Параметры брандмауэра", Act::FirewallSettings)),
+            t("Брандмауэр Windows выключен", "Windows Firewall is off"),
+            t("Входящие подключения к компьютеру из сети не фильтруются", "Incoming network connections to this computer are not filtered").into(),
+            Some((Icon::Globe, t("Параметры брандмауэра", "Firewall settings"), Act::FirewallSettings)),
         ),
         Some(_) if feed_error => (
             Tone::Warn,
             Icon::ShieldAlert,
-            "Базы угроз не обновлены",
-            "Защита работает, но часть источников недоступна — подробности в разделе «Защита от угроз»".into(),
-            Some((Icon::Refresh, "Повторить обновление", Act::UpdateFeeds)),
+            t("Базы угроз не обновлены", "Threat databases are not up to date"),
+            t("Защита работает, но часть источников недоступна — подробности в разделе «Защита от угроз»", "Protection works, but some sources are unavailable; see Threat protection for details").into(),
+            Some((Icon::Refresh, t("Повторить обновление", "Retry update"), Act::UpdateFeeds)),
         ),
         Some(st) if st.baseline_changes > 0 => (
             Tone::Warn,
             Icon::ShieldAlert,
-            "Автозагрузка изменилась",
-            format!(
-                "{} с последнего эталона — посмотрите, всё ли вам знакомо",
-                plural(st.baseline_changes as usize, "новое изменение", "новых изменения", "новых изменений")
+            t("Автозагрузка изменилась", "Autorun changed"),
+            tr!(
+                "{} с последнего эталона — посмотрите, всё ли вам знакомо", "{} since the last baseline: check that you recognize them",
+                plural(st.baseline_changes as usize, t("новое изменение", "new change"), t("новых изменения", "new changes"), t("новых изменений", "new changes"))
             ),
-            Some((Icon::Autorun, "Открыть автозагрузку", Act::Open(Screen::Autorun))),
+            Some((Icon::Autorun, t("Открыть автозагрузку", "Open autorun"), Act::Open(Screen::Autorun))),
         ),
         Some(_) => (
             Tone::Safe,
             Icon::ShieldCheck,
-            "Компьютер защищён",
-            "Защита на лету и мониторинг работают, действий не требуется".into(),
+            t("Компьютер защищён", "Your computer is protected"),
+            t("Защита на лету и мониторинг работают, действий не требуется", "Real-time protection and monitoring are running; no action needed").into(),
             None,
         ),
     };
     let color = tone.color(c);
     let meta = state.status.as_ref().map(|st| {
         let rt = if st.realtime.active() {
-            format!("Защита на лету: проверено файлов {} · ", format::count(st.realtime.files_scanned))
+            tr!("Защита на лету: проверено файлов {} · ", "Real-time protection: files scanned {} · ", format::count(st.realtime.files_scanned))
         } else {
             String::new()
         };
-        format!(
-            "{rt}Служба {} · работает {}",
+        tr!(
+            "{rt}Служба {} · работает {}", "{rt}Service {} · up {}",
             st.daemon_version,
             now.duration_since(st.started_at).map(format::duration).unwrap_or_default()
         )
@@ -201,13 +203,13 @@ fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now
                         c,
                         "hero-scan",
                         Icon::Scan,
-                        if scanning { "Идёт проверка…" } else { "Быстрая проверка" },
+                        if scanning { t("Идёт проверка…", "Scanning…") } else { t("Быстрая проверка", "Quick scan") },
                         if has_primary { Tone::Neutral } else { Tone::Accent },
                     )
                     .on_click(cx.listener(|this, _, _, cx| run(Act::QuickScan, this, cx))),
                 )
                 .child(
-                    widgets::button_icon(c, "hero-feeds", Icon::Refresh, "Обновить базы", Tone::Neutral)
+                    widgets::button_icon(c, "hero-feeds", Icon::Refresh, t("Обновить базы", "Update databases"), Tone::Neutral)
                         .on_click(cx.listener(|this, _, _, cx| run(Act::UpdateFeeds, this, cx))),
                 ),
         )
@@ -215,7 +217,7 @@ fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now
 
 /// Мониторинг в реальном времени: живой график загрузки и текущие цифры.
 fn monitor_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, cx: &Context<MainView>) -> impl IntoElement {
-    let (tone, status) = if st.protection_active { (Tone::Safe, "Включён") } else { (Tone::Danger, "Выключен") };
+    let (tone, status) = if st.protection_active { (Tone::Safe, t("Включён", "On")) } else { (Tone::Danger, t("Выключен", "Off")) };
     let last = state.load.back().copied();
     let values: Vec<f32> = state.load.iter().map(|s| s.cpu).collect();
     let warming_up = values.len() < 8;
@@ -259,7 +261,7 @@ fn monitor_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, cx: &Conte
                         .flex_col()
                         .flex_1()
                         .gap(px(2.))
-                        .child(div().text_base().font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child("Мониторинг"))
+                        .child(div().text_base().font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child(t("Мониторинг", "Monitoring")))
                         .child(
                             div()
                                 .flex()
@@ -271,9 +273,9 @@ fn monitor_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, cx: &Conte
                                 .child(status),
                         ),
                 )
-                .child(stat("Загрузка ЦП", last.map(|l| format!("{:.0}%", l.cpu)).unwrap_or_else(|| "—".into())))
-                .child(stat("Процессы", last.map(|l| format::count(u64::from(l.processes))).unwrap_or_else(|| "—".into())))
-                .child(stat("Соединения", last.map(|l| format::count(u64::from(l.connections))).unwrap_or_else(|| "—".into()))),
+                .child(stat(t("Загрузка ЦП", "CPU usage"), last.map(|l| format!("{:.0}%", l.cpu)).unwrap_or_else(|| "—".into())))
+                .child(stat(t("Процессы", "Processes"), last.map(|l| format::count(u64::from(l.processes))).unwrap_or_else(|| "—".into())))
+                .child(stat(t("Соединения", "Connections"), last.map(|l| format::count(u64::from(l.connections))).unwrap_or_else(|| "—".into()))),
         )
         .child(
             div()
@@ -302,7 +304,7 @@ fn monitor_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, cx: &Conte
                                     .border_color(c.border_subtle)
                                     .text_xs()
                                     .text_color(c.text_muted)
-                                    .child("Сбор данных…"),
+                                    .child(t("Сбор данных…", "Collecting data…")),
                             ),
                     )
                 })
@@ -322,9 +324,9 @@ fn monitor_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, cx: &Conte
                 .justify_between()
                 .text_xs()
                 .text_color(c.text_muted)
-                .child(format!("{} мин назад", LOAD_HISTORY * 2 / 60))
-                .child("Загрузка процессора всеми процессами")
-                .child("сейчас"),
+                .child(tr!("{} мин назад", "{} min ago", LOAD_HISTORY * 2 / 60))
+                .child(t("Загрузка процессора всеми процессами", "CPU usage by all processes"))
+                .child(t("сейчас", "now")),
         )
 }
 
@@ -348,61 +350,61 @@ struct Area {
 fn tiles(c: &ThemeColors, state: &AppState, st: &DaemonStatus, now: Timestamp, cols: u16, cx: &Context<MainView>) -> impl IntoElement {
     let rt = &st.realtime;
     let realtime = if !rt.enabled {
-        (Tone::Danger, "Выключена: новые файлы не проверяются".to_string(), Some(("Включить", Act::EnableRealtime)))
+        (Tone::Danger, t("Выключена: новые файлы не проверяются", "Off: new files are not scanned").to_string(), Some((t("Включить", "Turn on"), Act::EnableRealtime)))
     } else if !st.protection_active {
-        (Tone::Danger, "Не работает — подробности в разделе защиты".to_string(), None)
+        (Tone::Danger, t("Не работает — подробности в разделе защиты", "Not working; see the protection section").to_string(), None)
     } else {
-        let threats = if rt.threats > 0 { format!(", угроз: {}", rt.threats) } else { String::new() };
-        (Tone::Safe, format!("Работает · проверено файлов {}{threats}", format::count(rt.files_scanned)), None)
+        let threats = if rt.threats > 0 { tr!(", угроз: {}", ", threats: {}", rt.threats) } else { String::new() };
+        (Tone::Safe, tr!("Работает · проверено файлов {}{threats}", "Running · files scanned {}{threats}", format::count(rt.files_scanned)), None)
     };
 
     let scan = match &state.scan_job {
-        Some(j) if j.state.is_active() => (Tone::Info, format!("Идёт проверка: {} файлов", format::count(j.scanned)), None),
+        Some(j) if j.state.is_active() => (Tone::Info, tr!("Идёт проверка: {} файлов", "Scanning: {} files", format::count(j.scanned)), None),
         Some(j) if j.findings_total > 0 => (
             Tone::Danger,
-            format!("Найдено угроз: {} · {}", j.findings_total, scan_when(j, now)),
-            Some(("Посмотреть", Act::Open(Screen::Scanner))),
+            tr!("Найдено угроз: {} · {}", "Threats found: {} · {}", j.findings_total, scan_when(j, now)),
+            Some((t("Посмотреть", "View"), Act::Open(Screen::Scanner))),
         ),
-        Some(j) if j.state == ScanJobState::Completed => (Tone::Safe, format!("Угроз нет · {}", scan_when(j, now)), None),
-        Some(j) => (Tone::Warn, format!("Последняя проверка прервана · {}", scan_when(j, now)), Some(("Проверить", Act::QuickScan))),
-        None => (Tone::Neutral, "Проверка ещё не запускалась".to_string(), Some(("Проверить", Act::QuickScan))),
+        Some(j) if j.state == ScanJobState::Completed => (Tone::Safe, tr!("Угроз нет · {}", "No threats · {}", scan_when(j, now)), None),
+        Some(j) => (Tone::Warn, tr!("Последняя проверка прервана · {}", "The last scan was interrupted · {}", scan_when(j, now)), Some((t("Проверить", "Scan"), Act::QuickScan))),
+        None => (Tone::Neutral, t("Проверка ещё не запускалась", "No scan has run yet").to_string(), Some((t("Проверить", "Scan"), Act::QuickScan))),
     };
 
     let firewall = match state.firewall {
-        None => (Tone::Neutral, "Проверяется…".to_string(), None),
-        Some(None) => (Tone::Neutral, "Состояние недоступно".to_string(), None),
+        None => (Tone::Neutral, t("Проверяется…", "Checking…").to_string(), None),
+        Some(None) => (Tone::Neutral, t("Состояние недоступно", "Status unavailable").to_string(), None),
         Some(Some(f)) if f.active_off() => {
             // Выключенный профиль, подключённый — в первую очередь.
             let off = Profile::ALL.into_iter().filter(|p| !f.enabled(*p)).max_by_key(|p| f.is_active(*p)).unwrap_or(f.primary());
-            (Tone::Warn, format!("Выключен: {}", off.title().to_lowercase()), Some(("Параметры", Act::FirewallSettings)))
+            (Tone::Warn, tr!("Выключен: {}", "Off: {}", off.title().to_lowercase()), Some((t("Параметры", "Settings"), Act::FirewallSettings)))
         }
-        Some(Some(f)) => (Tone::Safe, format!("Включён · {}", f.primary().title().to_lowercase()), None),
+        Some(Some(f)) => (Tone::Safe, tr!("Включён · {}", "On · {}", f.primary().title().to_lowercase()), None),
     };
 
     let autorun = if st.baseline_changes > 0 {
         (
             Tone::Warn,
-            format!("{} с эталона", plural(st.baseline_changes as usize, "изменение", "изменения", "изменений")),
-            Some(("Просмотреть", Act::Open(Screen::Autorun))),
+            tr!("{} с эталона", "{} since baseline", plural(st.baseline_changes as usize, t("изменение", "change"), t("изменения", "changes"), t("изменений", "changes"))),
+            Some((t("Просмотреть", "Review"), Act::Open(Screen::Autorun))),
         )
     } else {
-        (Tone::Safe, "Без изменений".to_string(), None)
+        (Tone::Safe, t("Без изменений", "No changes").to_string(), None)
     };
 
     let errors = st.feeds.iter().filter(|f| f.last_error.is_some()).count();
     let latest = st.feeds.iter().filter_map(|f| f.last_success).max();
     let feeds = if errors > 0 {
-        (Tone::Warn, format!("Не обновились: {} из {}", errors, st.feeds.len()), Some(("Повторить", Act::UpdateFeeds)))
+        (Tone::Warn, tr!("Не обновились: {} из {}", "Not updated: {} of {}", errors, st.feeds.len()), Some((t("Повторить", "Retry"), Act::UpdateFeeds)))
     } else if let Some(t) = latest {
-        (Tone::Safe, format!("Актуальны · обновлены {}", coarse_ago(t, now).to_lowercase()), None)
+        (Tone::Safe, tr!("Актуальны · обновлены {}", "Up to date · updated {}", coarse_ago(t, now).to_lowercase()), None)
     } else {
-        (Tone::Neutral, "Ещё не загружались".to_string(), Some(("Обновить", Act::UpdateFeeds)))
+        (Tone::Neutral, t("Ещё не загружались", "Not loaded yet").to_string(), Some((t("Обновить", "Update"), Act::UpdateFeeds)))
     };
 
     let quarantine = if st.quarantine_items > 0 {
-        (Tone::Neutral, plural(st.quarantine_items as usize, "файл изолирован", "файла изолированы", "файлов изолировано"), None)
+        (Tone::Neutral, plural(st.quarantine_items as usize, t("файл изолирован", "file isolated"), t("файла изолированы", "files isolated"), t("файлов изолировано", "files isolated")), None)
     } else {
-        (Tone::Safe, "Пусто".to_string(), None)
+        (Tone::Safe, t("Пусто", "Empty").to_string(), None)
     };
 
     let area = |screen, icon, title, (tone, status, action): (Tone, String, Option<(&'static str, Act)>)| Area {
@@ -414,12 +416,12 @@ fn tiles(c: &ThemeColors, state: &AppState, st: &DaemonStatus, now: Timestamp, c
         action,
     };
     let areas = [
-        area(Screen::Protection, Icon::Shield, "Защита на лету", realtime),
-        area(Screen::Protection, Icon::Scan, "Проверка", scan),
-        area(Screen::Network, Icon::Globe, "Брандмауэр Windows", firewall),
-        area(Screen::Autorun, Icon::Autorun, "Автозагрузка", autorun),
-        area(Screen::Protection, Icon::Database, "Базы угроз", feeds),
-        area(Screen::Quarantine, Icon::Archive, "Карантин", quarantine),
+        area(Screen::Protection, Icon::Shield, t("Защита на лету", "Real-time protection"), realtime),
+        area(Screen::Protection, Icon::Scan, t("Проверка", "Scan"), scan),
+        area(Screen::Network, Icon::Globe, t("Брандмауэр Windows", "Windows Firewall"), firewall),
+        area(Screen::Autorun, Icon::Autorun, t("Автозагрузка", "Autorun"), autorun),
+        area(Screen::Protection, Icon::Database, t("Базы угроз", "Threat databases"), feeds),
+        area(Screen::Quarantine, Icon::Archive, t("Карантин", "Quarantine"), quarantine),
     ];
 
     div().grid().grid_cols(cols).gap_4().children(areas.into_iter().map(|a| tile(c, a, cx)))
@@ -482,19 +484,15 @@ fn tile(c: &ThemeColors, a: Area, cx: &Context<MainView>) -> impl IntoElement {
 fn coarse_ago(t: Timestamp, now: Timestamp) -> String {
     let min = now.0.saturating_sub(t.0).max(0) / 60_000;
     match min {
-        0 => "Только что".into(),
-        1..=59 => format!("{min} мин назад"),
-        60..=1439 => format!("{} ч назад", min / 60),
-        _ => format!("{} дн назад", min / 1440),
+        0 => heimdall_core::i18n::t("Только что", "Just now").into(),
+        1..=59 => tr!("{min} мин назад", "{min} min ago"),
+        60..=1439 => tr!("{} ч назад", "{} h ago", min / 60),
+        _ => tr!("{} дн назад", "{} d ago", min / 1440),
     }
 }
 
 /// «1 файл», «3 файла», «7 файлов».
 pub(crate) fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
-    let word = match (n % 10, n % 100) {
-        (1, r) if r != 11 => one,
-        (2..=4, r) if !(12..=14).contains(&r) => few,
-        _ => many,
-    };
+    let word = heimdall_core::i18n::plural_form(n as u64, one, few, many);
     format!("{n} {word}")
 }

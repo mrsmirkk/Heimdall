@@ -10,9 +10,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HashParseError {
-    #[error("ожидалось {expected} hex-символов, получено {got}")]
+    #[error("{p}{expected}, {g}{got}", p = crate::i18n::t("ожидалось hex-символов: ", "expected hex characters: "), g = crate::i18n::t("получено ", "got "))]
     Length { expected: usize, got: usize },
-    #[error("недопустимый hex-символ {0:?}")]
+    #[error("{p}{0:?}", p = crate::i18n::t("недопустимый hex-символ ", "invalid hex character "))]
     InvalidChar(char),
 }
 

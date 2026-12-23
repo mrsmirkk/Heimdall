@@ -40,13 +40,23 @@ goblin = { version = "0.10", default-features = false, features = ["std", "pe32"
 md-5 = "0.11"
 # Чистый Rust, без libyara и C-тулчейна. Только модули, которые встречаются
 # в публичных наборах правил (без vt/crx/test-модулей).
+# Разбор условий правил: какие из них на каком файле заведомо не сработают.
+yara-x-parser = "1.25"
 yara-x = { version = "1.25", default-features = false, features = [
     "constant-folding", "exact-atoms", "fast-regexp",
     "console-module", "cuckoo-module", "dotnet-module", "elf-module", "hash-module",
     "lnk-module", "macho-module", "math-module", "pe-module", "string-module", "time-module",
 ] }
-# Только распаковка deflate (архивы репозиториев YARA и полные выгрузки фидов).
-zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Базы (архивы репозиториев YARA, выгрузки фидов) и проверка файлов внутри архивов.
+# Все распаковщики — на Rust: архивы разбирает служба с правами SYSTEM.
+memmap2 = "0.9"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "bzip2", "lzma"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+lzxd = "0.2.7"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std"] }
+memchr = "2.8"
+rars = { version = "0.13.5", default-features = false, features = ["encryption"] }
 
 # UI
 gpui = "0.3"

@@ -30,6 +30,8 @@ use crate::secrets::{self, Secrets};
 use crate::storage::{self, FeedPayload, Storage};
 use parse::{ParsedFeed, ValidationError};
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 /// Как часто планировщик проверяет, не пора ли обновить какой-то источник.
 const SCHEDULER_TICK: Duration = Duration::from_secs(60);
 /// Повтор при отсутствии сети.
@@ -57,15 +59,15 @@ pub enum UpdateOutcome {
 
 #[derive(Debug, thiserror::Error)]
 pub enum FeedError {
-    #[error("нет сети")]
+    #[error("{}", heimdall_core::i18n::t("нет сети", "no network"))]
     Offline(#[source] reqwest::Error),
     #[error("HTTP {0}")]
     Http(StatusCode),
-    #[error("ответ больше лимита {limit} байт")]
+    #[error("{p}{limit}", p = heimdall_core::i18n::t("ответ больше лимита, байт: ", "response exceeds the limit, bytes: "))]
     TooLarge { limit: u64 },
-    #[error("валидация: {0}")]
+    #[error("{p}{0}", p = heimdall_core::i18n::t("валидация: ", "validation: "))]
     Validation(#[from] ValidationError),
-    #[error("сеть: {0}")]
+    #[error("{p}{0}", p = heimdall_core::i18n::t("сеть: ", "network: "))]
     Network(#[source] reqwest::Error),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
@@ -109,7 +111,7 @@ impl FeedUpdater {
             .timeout(REQUEST_TIMEOUT)
             .https_only(true)
             .build()
-            .context("HTTP-клиент")?;
+            .context(t("HTTP-клиент", "HTTP client"))?;
         Ok(Self { http, storage, intel, config, secrets, tmp_dir, yara_dir })
     }
 
@@ -120,6 +122,9 @@ impl FeedUpdater {
         }
         // Остатки прерванных загрузок (демон был остановлен посреди скачивания).
         cleanup_partial(&self.tmp_dir).await;
+        if let Err(e) = self.renew_old_rules().await {
+            tracing::error!(error = %e, "проверка собранных наборов YARA");
+        }
 
         let mut tick = tokio::time::interval(SCHEDULER_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -142,6 +147,18 @@ impl FeedUpdater {
             }
         }
         tracing::debug!("feed_updater остановлен");
+    }
+
+    /// Наборы YARA, собранные прежней версией, работают, но медленнее. Сервер ответил бы
+    /// «не изменилось», и они остались бы до выхода новых правил.
+    async fn renew_old_rules(&self) -> anyhow::Result<()> {
+        for set in self.storage.yara_rulesets().await? {
+            if crate::scanner::yara::outdated(Path::new(&set.compiled_path)) {
+                tracing::info!(source = %set.source_id, "набор YARA собран прежней версией — скачиваем заново");
+                self.storage.forget_feed_version(set.source_id).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn update_due(&self, force: bool, only: Option<String>) {
@@ -228,7 +245,7 @@ impl FeedUpdater {
             None => None,
             Some(_) => match self.secrets.get(secrets::feed_key(&source.id)).await? {
                 Some(k) => Some(k),
-                None => return Ok(UpdateOutcome::Skipped("не задан ключ доступа (SetFeedAuthKey)")),
+                None => return Ok(UpdateOutcome::Skipped(t("не задан ключ доступа (SetFeedAuthKey)", "no access key set (SetFeedAuthKey)"))),
             },
         };
 
@@ -237,7 +254,7 @@ impl FeedUpdater {
                 self.http.get(source.url.replace(FeedAuth::PLACEHOLDER, &url_path_escape(k.expose())))
             }
             (Some(FeedAuth::Header { name }), Some(k)) => {
-                let mut v = reqwest::header::HeaderValue::from_str(k.expose()).context("ключ содержит недопустимые символы")?;
+                let mut v = reqwest::header::HeaderValue::from_str(k.expose()).context(t("ключ содержит недопустимые символы", "the key contains invalid characters"))?;
                 v.set_sensitive(true);
                 self.http.get(&source.url).header(name.as_str(), v)
             }
@@ -278,14 +295,14 @@ impl FeedUpdater {
             .sources
             .iter()
             .find(|s| s.id == source_id)
-            .ok_or_else(|| anyhow::anyhow!("источник {source_id} не найден"))?;
-        tokio::fs::create_dir_all(&self.tmp_dir).await.context("каталог временных файлов")?;
+            .ok_or_else(|| anyhow::anyhow!("{}", tr!("источник {source_id} не найден", "source {source_id} not found")))?;
+        tokio::fs::create_dir_all(&self.tmp_dir).await.context(t("каталог временных файлов", "temporary files folder"))?;
         let tmp = self.tmp_dir.join(format!("{}.{}.part", source.id, uuid::Uuid::new_v4()));
         let _guard = TempFile(tmp.clone());
         let (dst, limit) = (tmp.clone(), source.max_bytes);
         tokio::task::spawn_blocking(move || copy_limited(file, &dst, limit))
             .await
-            .map_err(|e| anyhow::anyhow!("копирование прервано: {e}"))??;
+            .map_err(|e| anyhow::anyhow!("{}", tr!("копирование прервано: {e}", "copy interrupted: {e}")))??;
         let interval = Duration::from_secs(match source.schedule {
             FeedSchedule::Light => config.feeds.light_interval_secs,
             FeedSchedule::Heavy => config.feeds.heavy_interval_secs,
@@ -328,7 +345,7 @@ impl FeedUpdater {
             }
         })
         .await
-        .map_err(|e| anyhow::anyhow!("валидация прервана: {e}"))??;
+        .map_err(|e| anyhow::anyhow!("{}", tr!("валидация прервана: {e}", "validation interrupted: {e}")))??;
         if stats.rejected > 0 {
             tracing::debug!(source = %source.id, rejected = stats.rejected, samples = ?stats.sample_errors, "отброшены строки фида");
         }
@@ -351,13 +368,13 @@ impl FeedUpdater {
         let limit = source.max_bytes.saturating_mul(UNPACK_RATIO);
         let started = std::time::Instant::now();
         let (compiled, content_sha256) = tokio::task::spawn_blocking(move || -> Result<_, FeedError> {
-            let bytes = std::fs::read(&path).context("чтение архива")?;
+            let bytes = std::fs::read(&path).context(t("чтение архива", "reading the archive"))?;
             let sha = heimdall_core::Sha256(<sha2::Sha256 as sha2::Digest>::digest(&bytes).into());
             let compiled = crate::scanner::yara::compile_any(bytes, subdir.as_deref(), limit)?;
             Ok((compiled, sha))
         })
         .await
-        .map_err(|e| anyhow::anyhow!("компиляция прервана: {e}"))??;
+        .map_err(|e| anyhow::anyhow!("{}", tr!("компиляция прервана: {e}", "compilation interrupted: {e}")))??;
         tracing::info!(
             source = %source.id,
             rules = compiled.rule_count,
@@ -370,12 +387,12 @@ impl FeedUpdater {
             tracing::debug!(source = %source.id, samples = ?compiled.sample_errors, "файлы YARA пропущены");
         }
 
-        tokio::fs::create_dir_all(&self.yara_dir).await.context("каталог наборов YARA")?;
+        tokio::fs::create_dir_all(&self.yara_dir).await.context(t("каталог наборов YARA", "YARA rule set folder"))?;
         let target = self.yara_dir.join(format!("{}.yarc", source.id));
         let part = self.yara_dir.join(format!("{}.yarc.part", source.id));
-        tokio::fs::write(&part, &compiled.serialized).await.context("запись набора YARA")?;
+        tokio::fs::write(&part, &compiled.serialized).await.context(t("запись набора YARA", "writing the YARA rule set"))?;
         // Подмена одним rename: сканер не увидит наполовину записанный файл.
-        tokio::fs::rename(&part, &target).await.context("подмена набора YARA")?;
+        tokio::fs::rename(&part, &target).await.context(t("подмена набора YARA", "replacing the YARA rule set"))?;
 
         let now = Timestamp::now();
         let row = storage::YaraRulesetRow {
@@ -436,12 +453,12 @@ impl FeedUpdater {
 /// Копирует открытый файл во временный, не больше `limit` байт.
 fn copy_limited(file: std::fs::File, dst: &Path, limit: u64) -> Result<(), FeedError> {
     use std::io::Read;
-    if file.metadata().context("размер файла")?.len() > limit {
+    if file.metadata().context(t("размер файла", "file size"))?.len() > limit {
         return Err(FeedError::TooLarge { limit });
     }
-    let mut out = std::fs::File::create(dst).context("создание временного файла")?;
+    let mut out = std::fs::File::create(dst).context(t("создание временного файла", "creating a temporary file"))?;
     // +1 байт: файл мог вырасти после проверки размера.
-    let copied = std::io::copy(&mut file.take(limit + 1), &mut out).context("копирование файла")?;
+    let copied = std::io::copy(&mut file.take(limit + 1), &mut out).context(t("копирование файла", "copying the file"))?;
     if copied > limit {
         return Err(FeedError::TooLarge { limit });
     }
@@ -465,16 +482,16 @@ async fn download_to(mut resp: reqwest::Response, path: &Path, limit: u64) -> Re
     if resp.content_length().is_some_and(|len| len > limit) {
         return Err(FeedError::TooLarge { limit });
     }
-    let mut file = tokio::fs::File::create(path).await.context("создание временного файла")?;
+    let mut file = tokio::fs::File::create(path).await.context(t("создание временного файла", "creating a temporary file"))?;
     let mut written: u64 = 0;
     while let Some(chunk) = resp.chunk().await? {
         written += chunk.len() as u64;
         if written > limit {
             return Err(FeedError::TooLarge { limit });
         }
-        file.write_all(&chunk).await.context("запись временного файла")?;
+        file.write_all(&chunk).await.context(t("запись временного файла", "writing a temporary file"))?;
     }
-    file.flush().await.context("сброс временного файла")?;
+    file.flush().await.context(t("сброс временного файла", "flushing a temporary file"))?;
     Ok(())
 }
 
@@ -540,7 +557,16 @@ mod tests {
         // Одиночный файл YARA для источника-репозитория.
         let rule = "rule Imported { strings: $a = \"HEIMDALL\" condition: $a }";
         assert_eq!(u.import("yara-signature-base", file_with(&dir, "r.yar", rule)).await.unwrap(), 1);
-        assert!(dir.join("yara").join("yara-signature-base.yarc").exists());
+        let set = dir.join("yara").join("yara-signature-base.yarc");
+        assert!(set.exists());
+
+        // Свежий набор остаётся до срока, набор прежней версии скачивается заново.
+        let next = async || u.storage.feed_state("yara-signature-base".into()).await.unwrap().next_check_at;
+        u.renew_old_rules().await.unwrap();
+        assert!(next().await > Timestamp::now());
+        std::fs::write(&set, b"YARA-X old single set").unwrap();
+        u.renew_old_rules().await.unwrap();
+        assert_eq!(next().await, Timestamp(0));
 
         assert!(u.import("no-such-source", file_with(&dir, "x.txt", ips)).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);

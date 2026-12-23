@@ -60,6 +60,7 @@ pub async fn run(mut shutdown: watch::Receiver<bool>, service: bool) -> anyhow::
     paths.ensure()?;
     tracing::info!(root = %paths.root.display(), version = env!("CARGO_PKG_VERSION"), "Heimdall daemon запускается");
 
+    crate::language::init(&paths);
     let cfg = config::load_or_create(&paths.config_file)?;
     let dedup_window = Duration::from_secs(cfg.alerts.dedup_window_secs);
     let config = Arc::new(ArcSwap::from_pointee(cfg));

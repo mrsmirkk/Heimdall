@@ -18,6 +18,8 @@ use crate::scan::{ModuleVerdict, MultiScanReport};
 use crate::scoring::RiskAssessment;
 use crate::time::Timestamp;
 
+use crate::i18n::t;
+use crate::tr;
 /// Версия формата JSON-отчёта (поле `format_version`).
 pub const REPORT_FORMAT_VERSION: u32 = 1;
 
@@ -84,28 +86,28 @@ impl FileReport {
         );
         let _ = writeln!(
             h,
-            "<p class=\"muted\">Отчёт {} · {} · формат {}</p>",
+            "{}", tr!("<p class=\"muted\">Отчёт {} · {} · формат {}</p>", "<p class=\"muted\">Report {} · {} · format {}</p>",
             esc(&self.generator),
             self.generated_at.to_utc_string(),
             self.format_version
-        );
+        ));
 
-        section(&mut h, "Файл");
-        let mut rows = vec![("Путь", self.path.display().to_string()), ("SHA-256", self.sha256.to_string())];
+        section(&mut h, t("Файл", "File"));
+        let mut rows = vec![(t("Путь", "Path"), self.path.display().to_string()), ("SHA-256", self.sha256.to_string())];
         if let Some(i) = &self.inspection {
-            rows.push(("Размер", format!("{} байт", i.size)));
-            rows.push(("Энтропия", format!("{:.2}", i.entropy)));
-            rows.push(("Подпись", i.signature.to_string()));
+            rows.push((t("Размер", "Size"), tr!("{} байт", "{} bytes", i.size)));
+            rows.push((t("Энтропия", "Entropy"), format!("{:.2}", i.entropy)));
+            rows.push((t("Подпись", "Signature"), i.signature.to_string()));
         }
         table(&mut h, &rows);
 
         if let Some(scan) = &self.scan {
             let (d, m) = scan.detection_ratio();
-            section(&mut h, &format!("Проверка сканером: сработало {d} из {m}"));
+            section(&mut h, &tr!("Проверка сканером: сработало {d} из {m}", "Scanner check: {d} of {m} engines triggered"));
             let _ = write!(h, "<p class=\"muted\">{}</p>\n<table>", scan.scanned_at.to_utc_string());
             for r in &scan.results {
                 let (class, text) = match &r.verdict {
-                    ModuleVerdict::Clean => ("ok", "чисто".to_owned()),
+                    ModuleVerdict::Clean => ("ok", t("чисто", "clean").to_owned()),
                     ModuleVerdict::Detected { name, details } => {
                         let mut t = name.clone();
                         for d in details {
@@ -114,8 +116,11 @@ impl FileReport {
                         }
                         ("bad", t)
                     }
-                    ModuleVerdict::Unavailable { reason } => ("muted", format!("не участвует: {reason}")),
-                    ModuleVerdict::Error { message } => ("warn", format!("ошибка: {message}")),
+                    ModuleVerdict::Unusual { name, details } => {
+                        ("muted", tr!("необычное, не угроза: {}", "unusual, not a threat: {}", [std::slice::from_ref(name), details].concat().join("\n")))
+                    }
+                    ModuleVerdict::Unavailable { reason } => ("muted", tr!("не участвует: {reason}", "not used: {reason}")),
+                    ModuleVerdict::Error { message } => ("warn", tr!("ошибка: {message}", "error: {message}")),
                 };
                 let _ = write!(
                     h,
@@ -124,44 +129,52 @@ impl FileReport {
                     esc(&text).replace('\n', "<br>")
                 );
             }
+            if let Some(a) = &scan.archive {
+                let mut text = a.summary();
+                for hit in &a.hits {
+                    let _ = write!(text, "\n{}: {}", hit.name, hit_text(hit));
+                }
+                let class = if a.hits.is_empty() { if a.complete() { "ok" } else { "warn" } } else { "bad" };
+                let _ = write!(h, "<tr><th>{}</th><td class=\"{class}\">{}</td></tr>", t("Содержимое", "Contents"), esc(&text).replace('\n', "<br>"));
+            }
             h.push_str("</table>\n");
         }
 
         if let Some(v) = &self.virustotal {
             section(&mut h, "VirusTotal");
-            let mut rows = vec![("Получено", v.fetched_at.to_utc_string())];
+            let mut rows = vec![(t("Получено", "Received"), v.fetched_at.to_utc_string())];
             if v.found {
                 let total = v.malicious + v.suspicious + v.undetected + v.harmless;
-                rows.push(("Вердикт", format!("вредоносный: {} из {total}, подозрительный: {}", v.malicious, v.suspicious)));
+                rows.push((t("Вердикт", "Verdict"), tr!("вредоносный: {} из {total}, подозрительный: {}", "malicious: {} of {total}, suspicious: {}", v.malicious, v.suspicious)));
                 if let Some(d) = v.analysis_date {
-                    rows.push(("Дата анализа", d.to_utc_string()));
+                    rows.push((t("Дата анализа", "Analysis date"), d.to_utc_string()));
                 }
             } else {
-                rows.push(("Вердикт", "файл не известен VirusTotal".into()));
+                rows.push((t("Вердикт", "Verdict"), t("файл не известен VirusTotal", "file is unknown to VirusTotal").into()));
             }
             table(&mut h, &rows);
         }
 
         if let Some(p) = &self.process {
-            section(&mut h, "Процесс");
+            section(&mut h, t("Процесс", "Process"));
             let opt = |v: &Option<String>| v.clone().unwrap_or_else(|| "—".into());
             table(
                 &mut h,
                 &[
-                    ("Имя", p.name.clone()),
+                    (t("Имя", "Name"), p.name.clone()),
                     ("PID", p.pid.to_string()),
-                    ("Пользователь", opt(&p.user)),
-                    ("Командная строка", opt(&p.cmdline)),
-                    ("Подпись", p.signature.to_string()),
+                    (t("Пользователь", "User"), opt(&p.user)),
+                    (t("Командная строка", "Command line"), opt(&p.cmdline)),
+                    (t("Подпись", "Signature"), p.signature.to_string()),
                 ],
             );
         }
         if let Some(r) = &self.risk {
-            section(&mut h, &format!("Оценка риска: {}", r.total));
+            section(&mut h, &tr!("Оценка риска: {}", "Risk score: {}", r.total));
             if r.hits.is_empty() {
-                h.push_str("<p>Ни одно правило не сработало.</p>\n");
+                h.push_str(t("<p>Ни одно правило не сработало.</p>\n", "<p>No rules triggered.</p>\n"));
             } else {
-                h.push_str("<table><tr><th>Баллы</th><th>Правило</th></tr>");
+                h.push_str(t("<table><tr><th>Баллы</th><th>Правило</th></tr>", "<table><tr><th>Points</th><th>Rule</th></tr>"));
                 for hit in &r.hits {
                     let mut t = esc(&hit.title);
                     for e in &hit.evidence {
@@ -177,8 +190,8 @@ impl FileReport {
             match &i.pe {
                 Some(pe) => pe_html(&mut h, pe),
                 None => {
-                    section(&mut h, "Структура");
-                    let _ = writeln!(h, "<p>{}</p>", esc(i.not_pe.as_deref().unwrap_or("не PE-файл")));
+                    section(&mut h, t("Структура", "Structure"));
+                    let _ = writeln!(h, "<p>{}</p>", esc(i.not_pe.as_deref().unwrap_or(t("не PE-файл", "not a PE file"))));
                 }
             }
         }
@@ -186,7 +199,7 @@ impl FileReport {
         if let Some(i) = &self.inspection
             && !i.strings.is_empty()
         {
-            section(&mut h, &format!("Строки ({})", i.strings.len()));
+            section(&mut h, &tr!("Строки ({})", "Strings ({})", i.strings.len()));
             for (kind, items) in group_strings(&i.strings) {
                 let _ = write!(h, "<h3>{} ({})</h3><ul class=\"small\">", esc(kind.title()), items.len());
                 for s in items {
@@ -197,8 +210,8 @@ impl FileReport {
         }
 
         h.push_str(
-            "<p class=\"muted\">Отчёт создан локально. Heimdall ничего не отправляет без вашего решения; \
-             строки из файла показаны как есть и могут быть подделаны автором файла.</p>\n</body></html>\n",
+            t("<p class=\"muted\">Отчёт создан локально. Heimdall ничего не отправляет без вашего решения; \
+             строки из файла показаны как есть и могут быть подделаны автором файла.</p>\n</body></html>\n", "<p class=\"muted\">Report created locally. Heimdall sends nothing without your decision; strings from the file are shown as is and may be forged by its author.</p>\n</body></html>\n"),
         );
         h
     }
@@ -258,38 +271,47 @@ impl FileReport {
         let _ = writeln!(m, "# Heimdall — {}\n", md(&file_name(&self.path)));
         let _ = writeln!(
             m,
-            "_Отчёт {} · {} · формат {}_\n",
+            "{}", tr!("_Отчёт {} · {} · формат {}_\n", "_Report {} · {} · format {}_\n",
             md(&self.generator),
             self.generated_at.to_utc_string(),
             self.format_version
-        );
+        ));
 
-        m.push_str("## Файл\n\n");
-        let mut rows = vec![("Путь", code(&self.path.display().to_string())), ("SHA-256", code(&self.sha256.to_string()))];
+        m.push_str(t("## Файл\n\n", "## File\n\n"));
+        let mut rows = vec![(t("Путь", "Path"), code(&self.path.display().to_string())), ("SHA-256", code(&self.sha256.to_string()))];
         if let Some(i) = &self.inspection {
-            rows.push(("Размер", format!("{} байт", i.size)));
-            rows.push(("Энтропия", format!("{:.2}", i.entropy)));
-            rows.push(("Подпись", md(&i.signature.to_string())));
+            rows.push((t("Размер", "Size"), tr!("{} байт", "{} bytes", i.size)));
+            rows.push((t("Энтропия", "Entropy"), format!("{:.2}", i.entropy)));
+            rows.push((t("Подпись", "Signature"), md(&i.signature.to_string())));
         }
         md_table(&mut m, &rows);
 
         if let Some(scan) = &self.scan {
             let (d, n) = scan.detection_ratio();
-            let _ = writeln!(m, "## Проверка сканером: сработало {d} из {n}\n");
+            let _ = writeln!(m, "{}", tr!("## Проверка сканером: сработало {d} из {n}\n", "## Scanner check: {d} of {n} engines triggered\n"));
             for r in &scan.results {
                 let text = match &r.verdict {
-                    ModuleVerdict::Clean => "чисто".to_owned(),
+                    ModuleVerdict::Clean => t("чисто", "clean").to_owned(),
                     ModuleVerdict::Detected { name, details } => {
-                        let mut t = format!("**сработал**: {}", code(name));
+                        let mut t = tr!("**сработал**: {}", "**triggered**: {}", code(name));
                         for d in details {
                             let _ = write!(t, "; {}", md(d));
                         }
                         t
                     }
-                    ModuleVerdict::Unavailable { reason } => format!("не участвует: {}", md(reason)),
-                    ModuleVerdict::Error { message } => format!("ошибка: {}", md(message)),
+                    ModuleVerdict::Unusual { name, details } => {
+                        tr!("необычное, не угроза: {}; {}", "unusual, not a threat: {}; {}", code(name), md(&details.join("; ")))
+                    }
+                    ModuleVerdict::Unavailable { reason } => tr!("не участвует: {}", "not used: {}", md(reason)),
+                    ModuleVerdict::Error { message } => tr!("ошибка: {}", "error: {}", md(message)),
                 };
                 let _ = writeln!(m, "- **{}** — {text}", md(r.module.title()));
+            }
+            if let Some(a) = &scan.archive {
+                let _ = writeln!(m, "- **{}** — {}", t("Содержимое", "Contents"), md(&a.summary()));
+                for hit in &a.hits {
+                    let _ = writeln!(m, "  - {} — {}", code(&hit.name), md(&hit_text(hit)));
+                }
             }
             m.push('\n');
         }
@@ -298,31 +320,31 @@ impl FileReport {
             m.push_str("## VirusTotal\n\n");
             let verdict = if v.found {
                 let total = v.malicious + v.suspicious + v.undetected + v.harmless;
-                format!("вредоносный: {} из {total}, подозрительный: {}", v.malicious, v.suspicious)
+                tr!("вредоносный: {} из {total}, подозрительный: {}", "malicious: {} of {total}, suspicious: {}", v.malicious, v.suspicious)
             } else {
-                "файл не известен VirusTotal".into()
+                t("файл не известен VirusTotal", "file is unknown to VirusTotal").into()
             };
-            md_table(&mut m, &[("Получено", v.fetched_at.to_utc_string()), ("Вердикт", verdict)]);
+            md_table(&mut m, &[(t("Получено", "Received"), v.fetched_at.to_utc_string()), (t("Вердикт", "Verdict"), verdict)]);
         }
 
         if let Some(p) = &self.process {
-            m.push_str("## Процесс\n\n");
+            m.push_str(t("## Процесс\n\n", "## Process\n\n"));
             let opt = |v: &Option<String>| v.as_deref().map(code).unwrap_or_else(|| "—".into());
             md_table(
                 &mut m,
                 &[
-                    ("Имя", code(&p.name)),
+                    (t("Имя", "Name"), code(&p.name)),
                     ("PID", p.pid.to_string()),
-                    ("Пользователь", opt(&p.user)),
-                    ("Командная строка", opt(&p.cmdline)),
-                    ("Подпись", md(&p.signature.to_string())),
+                    (t("Пользователь", "User"), opt(&p.user)),
+                    (t("Командная строка", "Command line"), opt(&p.cmdline)),
+                    (t("Подпись", "Signature"), md(&p.signature.to_string())),
                 ],
             );
         }
         if let Some(r) = &self.risk {
-            let _ = writeln!(m, "## Оценка риска: {}\n", r.total);
+            let _ = writeln!(m, "{}", tr!("## Оценка риска: {}\n", "## Risk score: {}\n", r.total));
             if r.hits.is_empty() {
-                m.push_str("Ни одно правило не сработало.\n\n");
+                m.push_str(t("Ни одно правило не сработало.\n\n", "No rules triggered.\n\n"));
             }
             for hit in &r.hits {
                 let _ = writeln!(m, "- **+{}** {} ({})", hit.points, md(&hit.title), code(&hit.rule_id));
@@ -339,11 +361,11 @@ impl FileReport {
             match &i.pe {
                 Some(pe) => pe_markdown(&mut m, pe),
                 None => {
-                    let _ = writeln!(m, "## Структура\n\n{}\n", md(i.not_pe.as_deref().unwrap_or("не PE-файл")));
+                    let _ = writeln!(m, "{}", tr!("## Структура\n\n{}\n", "## Structure\n\n{}\n", md(i.not_pe.as_deref().unwrap_or(t("не PE-файл", "not a PE file")))));
                 }
             }
             if !i.strings.is_empty() {
-                let _ = writeln!(m, "## Строки ({})\n", i.strings.len());
+                let _ = writeln!(m, "{}", tr!("## Строки ({})\n", "## Strings ({})\n", i.strings.len()));
                 for (kind, items) in group_strings(&i.strings) {
                     let _ = writeln!(m, "### {} ({})\n", kind.title(), items.len());
                     for s in items {
@@ -355,32 +377,32 @@ impl FileReport {
         }
 
         m.push_str(
-            "---\n\n_Отчёт создан локально. Heimdall ничего не отправляет без вашего решения; строки из файла \
-             показаны как есть и могут быть подделаны автором файла._\n",
+            t("---\n\n_Отчёт создан локально. Heimdall ничего не отправляет без вашего решения; строки из файла \
+             показаны как есть и могут быть подделаны автором файла._\n", "---\n\n_Report created locally. Heimdall sends nothing without your decision; strings from the file are shown as is and may be forged by its author._\n"),
         );
         m
     }
 }
 
 fn pe_markdown(m: &mut String, pe: &PeReport) {
-    m.push_str("## Структура PE\n\n");
+    m.push_str(t("## Структура PE\n\n", "## PE structure\n\n"));
     let kind = match pe.kind {
-        PeKind::Exe => "программа (EXE)",
-        PeKind::Dll => "библиотека (DLL)",
-        PeKind::Driver => "драйвер",
+        PeKind::Exe => t("программа (EXE)", "program (EXE)"),
+        PeKind::Dll => t("библиотека (DLL)", "library (DLL)"),
+        PeKind::Driver => t("драйвер", "driver"),
     };
     let mi = &pe.mitigations;
-    let flag = |b: bool| if b { "да" } else { "нет" };
+    let flag = |b: bool| if b { t("да", "yes") } else { t("нет", "no") };
     let mut rows = vec![
-        ("Тип", kind.to_owned()),
-        ("Архитектура", format!("{}{}", md(&pe.machine), if pe.is_64 { ", 64-бит" } else { "" })),
-        ("Подсистема", md(&pe.subsystem)),
-        ("Метка сборки", pe.timestamp.map(|t| t.to_utc_string()).unwrap_or_else(|| "—".into())),
-        ("Точка входа", format!("0x{:X} ({})", pe.entry_point, pe.entry_section.as_deref().map(code).unwrap_or_else(|| "вне секций".into()))),
+        (t("Тип", "Type"), kind.to_owned()),
+        (t("Архитектура", "Architecture"), format!("{}{}", md(&pe.machine), if pe.is_64 { t(", 64-бит", ", 64-bit") } else { "" })),
+        (t("Подсистема", "Subsystem"), md(&pe.subsystem)),
+        (t("Метка сборки", "Build timestamp"), pe.timestamp.map(|t| t.to_utc_string()).unwrap_or_else(|| "—".into())),
+        (t("Точка входа", "Entry point"), format!("0x{:X} ({})", pe.entry_point, pe.entry_section.as_deref().map(code).unwrap_or_else(|| t("вне секций", "outside sections").into()))),
         ("ASLR / DEP / CFG", format!("{} / {} / {}", flag(mi.aslr), flag(mi.dep), flag(mi.cfg))),
         (".NET", flag(pe.dotnet).into()),
-        ("TLS-колбэки", flag(pe.tls_callbacks).into()),
-        ("Оверлей", format!("{} байт", pe.overlay_size)),
+        (t("TLS-колбэки", "TLS callbacks"), flag(pe.tls_callbacks).into()),
+        (t("Оверлей", "Overlay"), tr!("{} байт", "{} bytes", pe.overlay_size)),
     ];
     if let Some(pdb) = &pe.pdb_path {
         rows.push(("PDB", code(pdb)));
@@ -388,13 +410,13 @@ fn pe_markdown(m: &mut String, pe: &PeReport) {
     md_table(m, &rows);
 
     if !pe.indicators.is_empty() {
-        m.push_str("### Признаки\n\n");
+        m.push_str(t("### Признаки\n\n", "### Indicators\n\n"));
         for i in &pe.indicators {
             let _ = writeln!(m, "- {}", md(i));
         }
         m.push('\n');
     }
-    m.push_str("### Секции\n\n| Имя | Вирт. размер | На диске | Энтропия | Права |\n|---|---:|---:|---:|---|\n");
+    m.push_str(t("### Секции\n\n| Имя | Вирт. размер | На диске | Энтропия | Права |\n|---|---:|---:|---:|---|\n", "### Sections\n\n| Name | Virtual size | On disk | Entropy | Access |\n|---|---:|---:|---:|---|\n"));
     for s in &pe.sections {
         let rights = format!(
             "{}{}{}",
@@ -408,9 +430,9 @@ fn pe_markdown(m: &mut String, pe: &PeReport) {
     m.push('\n');
     if !pe.notable_imports.is_empty() {
         let list: Vec<String> = pe.notable_imports.iter().map(|i| code(i)).collect();
-        let _ = writeln!(m, "### Заметные импорты\n\n{}\n", list.join(", "));
+        let _ = writeln!(m, "{}", tr!("### Заметные импорты\n\n{}\n", "### Notable imports\n\n{}\n", list.join(", ")));
     }
-    let _ = writeln!(m, "### Импорт ({} DLL)\n", pe.imports.len());
+    let _ = writeln!(m, "{}", tr!("### Импорт ({} DLL)\n", "### Imports ({} DLLs)\n", pe.imports.len()));
     for dll in &pe.imports {
         let names: Vec<String> = dll.functions.iter().map(|f| code(f)).collect();
         let _ = writeln!(m, "- {} — {}: {}", code(&dll.dll), dll.function_count, names.join(", "));
@@ -418,7 +440,7 @@ fn pe_markdown(m: &mut String, pe: &PeReport) {
     m.push('\n');
     if pe.export_count > 0 {
         let names: Vec<String> = pe.exports.iter().map(|f| code(f)).collect();
-        let _ = writeln!(m, "### Экспорт ({})\n\n{}\n", pe.export_count, names.join(", "));
+        let _ = writeln!(m, "{}", tr!("### Экспорт ({})\n\n{}\n", "### Exports ({})\n\n{}\n", pe.export_count, names.join(", ")));
     }
 }
 
@@ -467,24 +489,24 @@ pub fn code(s: &str) -> String {
 }
 
 fn pe_html(h: &mut String, pe: &PeReport) {
-    section(h, "Структура PE");
+    section(h, t("Структура PE", "PE structure"));
     let kind = match pe.kind {
-        PeKind::Exe => "программа (EXE)",
-        PeKind::Dll => "библиотека (DLL)",
-        PeKind::Driver => "драйвер",
+        PeKind::Exe => t("программа (EXE)", "program (EXE)"),
+        PeKind::Dll => t("библиотека (DLL)", "library (DLL)"),
+        PeKind::Driver => t("драйвер", "driver"),
     };
     let m = &pe.mitigations;
-    let flag = |b: bool| if b { "да" } else { "нет" };
+    let flag = |b: bool| if b { t("да", "yes") } else { t("нет", "no") };
     let mut rows = vec![
-        ("Тип", kind.to_owned()),
-        ("Архитектура", format!("{}{}", pe.machine, if pe.is_64 { ", 64-бит" } else { "" })),
-        ("Подсистема", pe.subsystem.clone()),
-        ("Метка сборки", pe.timestamp.map(|t| t.to_utc_string()).unwrap_or_else(|| "—".into())),
-        ("Точка входа", format!("0x{:X} ({})", pe.entry_point, pe.entry_section.as_deref().unwrap_or("вне секций"))),
+        (t("Тип", "Type"), kind.to_owned()),
+        (t("Архитектура", "Architecture"), format!("{}{}", pe.machine, if pe.is_64 { t(", 64-бит", ", 64-bit") } else { "" })),
+        (t("Подсистема", "Subsystem"), pe.subsystem.clone()),
+        (t("Метка сборки", "Build timestamp"), pe.timestamp.map(|t| t.to_utc_string()).unwrap_or_else(|| "—".into())),
+        (t("Точка входа", "Entry point"), format!("0x{:X} ({})", pe.entry_point, pe.entry_section.as_deref().unwrap_or(t("вне секций", "outside sections")))),
         ("ASLR / DEP / CFG", format!("{} / {} / {}", flag(m.aslr), flag(m.dep), flag(m.cfg))),
         (".NET", flag(pe.dotnet).into()),
-        ("TLS-колбэки", flag(pe.tls_callbacks).into()),
-        ("Оверлей", format!("{} байт", pe.overlay_size)),
+        (t("TLS-колбэки", "TLS callbacks"), flag(pe.tls_callbacks).into()),
+        (t("Оверлей", "Overlay"), tr!("{} байт", "{} bytes", pe.overlay_size)),
     ];
     if let Some(pdb) = &pe.pdb_path {
         rows.push(("PDB", pdb.clone()));
@@ -492,14 +514,14 @@ fn pe_html(h: &mut String, pe: &PeReport) {
     table(h, &rows);
 
     if !pe.indicators.is_empty() {
-        h.push_str("<h3>Признаки</h3><ul>");
+        h.push_str(t("<h3>Признаки</h3><ul>", "<h3>Indicators</h3><ul>"));
         for i in &pe.indicators {
             let _ = write!(h, "<li class=\"warn\">{}</li>", esc(i));
         }
         h.push_str("</ul>\n");
     }
 
-    h.push_str("<h3>Секции</h3><table><tr><th>Имя</th><th>Вирт. размер</th><th>На диске</th><th>Энтропия</th><th>Права</th></tr>");
+    h.push_str(t("<h3>Секции</h3><table><tr><th>Имя</th><th>Вирт. размер</th><th>На диске</th><th>Энтропия</th><th>Права</th></tr>", "<h3>Sections</h3><table><tr><th>Name</th><th>Virtual size</th><th>On disk</th><th>Entropy</th><th>Access</th></tr>"));
     for s in &pe.sections {
         let rights = format!(
             "{}{}{}",
@@ -520,12 +542,12 @@ fn pe_html(h: &mut String, pe: &PeReport) {
     h.push_str("</table>\n");
 
     if !pe.notable_imports.is_empty() {
-        h.push_str("<h3>Заметные импорты</h3><p>");
+        h.push_str(t("<h3>Заметные импорты</h3><p>", "<h3>Notable imports</h3><p>"));
         let list: Vec<String> = pe.notable_imports.iter().map(|i| format!("<code>{}</code>", esc(i))).collect();
         h.push_str(&list.join(", "));
         h.push_str("</p>\n");
     }
-    let _ = write!(h, "<h3>Импорт ({} DLL)</h3>", pe.imports.len());
+    let _ = write!(h, "{}", tr!("<h3>Импорт ({} DLL)</h3>", "<h3>Imports ({} DLLs)</h3>", pe.imports.len()));
     for dll in &pe.imports {
         let names: Vec<String> = dll.functions.iter().map(|f| esc(f)).collect();
         let _ = write!(
@@ -540,10 +562,10 @@ fn pe_html(h: &mut String, pe: &PeReport) {
         let names: Vec<String> = pe.exports.iter().map(|f| esc(f)).collect();
         let _ = writeln!(
             h,
-            "<h3>Экспорт ({})</h3><p class=\"small\">{}</p>",
+            "{}", tr!("<h3>Экспорт ({})</h3><p class=\"small\">{}</p>", "<h3>Exports ({})</h3><p class=\"small\">{}</p>",
             pe.export_count,
             names.join(", ")
-        );
+        ));
     }
 }
 
@@ -585,6 +607,10 @@ pub fn esc(s: &str) -> String {
         }
     }
     out
+}
+
+fn hit_text(hit: &crate::scan::ArchiveHit) -> String {
+    hit.detections.iter().map(|(m, name)| format!("{}: {name}", m.title())).collect::<Vec<_>>().join("; ")
 }
 
 #[cfg(test)]
@@ -649,6 +675,8 @@ mod tests {
                 db_version: None,
             }],
             entropy: Some(7.9),
+            archive: None,
+            genuine: false,
         });
         r
     }

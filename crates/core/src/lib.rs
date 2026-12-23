@@ -11,6 +11,7 @@ pub mod baseline;
 pub mod config;
 pub mod hash;
 pub mod health;
+pub mod i18n;
 pub mod inspect;
 pub mod intel;
 pub mod ipc;
@@ -26,7 +27,7 @@ pub mod theme;
 pub mod time;
 
 pub use alert::{AlertAction, AlertKind, DedupKey, SecurityAlert, Severity};
-pub use baseline::{AutorunAction, AutorunCaps, AutorunItem, AutorunClass, AutorunEntry, AutorunLocation, AutorunSnapshot, BaselineDiff, SERVICE_DLL_MARK};
+pub use baseline::{AutorunAction, AutorunCaps, AutorunItem, AutorunClass, AutorunEntry, AutorunLocation, AutorunSnapshot, BaselineDiff, DEFAULT_VALUE_NAME, SERVICE_DLL_MARK, SHORTCUT_TARGET_MARK};
 pub use hash::{HashParseError, Md5, Sha256};
 pub use network::{ConnectionState, NetworkEvent, Protocol};
 pub use process::{ProcessInfo, SignatureStatus};

@@ -34,7 +34,7 @@ use crate::time::Timestamp;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\heimdall.ipc.v1";
 /// 2 — сканер по запросу (шаг 4).
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 11;
 /// Верхняя граница кадра: защищает демон от выделения гигабайт памяти по
 /// злонамеренному заголовку.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
@@ -87,7 +87,15 @@ pub enum ProcessAction {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientRequest {
-    Hello { protocol_version: u16, client_version: String },
+    /// `language` — язык интерфейса: на нём служба пишет новые события и ошибки.
+    Hello {
+        protocol_version: u16,
+        client_version: String,
+        #[serde(default)]
+        language: Option<crate::i18n::Lang>,
+    },
+    /// Пользователь сменил язык интерфейса.
+    SetLanguage { lang: crate::i18n::Lang },
     /// Подписаться на поток [`DaemonEvent`].
     Subscribe,
     GetStatus,
@@ -201,7 +209,8 @@ impl ClientRequest {
             | ListScanHistory
             | GetDeviceHealth { .. }
             | GetScannerInfo
-            | GetConfig => Privilege::ReadOnly,
+            | GetConfig
+            | SetLanguage { .. } => Privilege::ReadOnly,
 
             ProcessAction { .. }
             | AcknowledgeAlert { .. }
@@ -454,22 +463,22 @@ pub enum ResponseBody {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum IpcError {
-    #[error("несовместимая версия протокола: клиент {client}, демон {daemon}")]
+    #[error("{p}{client}, {d}{daemon}", p = crate::i18n::t("несовместимая версия протокола: клиент ", "incompatible protocol version: client "), d = crate::i18n::t("демон ", "daemon "))]
     VersionMismatch { client: u16, daemon: u16 },
-    #[error("недостаточно прав: требуется {required:?}")]
+    #[error("{p}{required:?}", p = crate::i18n::t("недостаточно прав: требуется ", "insufficient rights: requires "))]
     PermissionDenied { required: Privilege },
-    #[error("не найдено")]
+    #[error("{}", crate::i18n::t("не найдено", "not found"))]
     NotFound,
     /// Учётной записи клиента запрещён доступ к файлу (проверяется от его имени).
-    #[error("нет доступа: {0}")]
+    #[error("{p}{0}", p = crate::i18n::t("нет доступа: ", "access denied: "))]
     AccessDenied(String),
-    #[error("недоступно офлайн")]
+    #[error("{}", crate::i18n::t("недоступно офлайн", "not available offline"))]
     Offline,
-    #[error("не реализовано")]
+    #[error("{}", crate::i18n::t("не реализовано", "not implemented"))]
     NotImplemented,
-    #[error("некорректный запрос: {0}")]
+    #[error("{p}{0}", p = crate::i18n::t("некорректный запрос: ", "bad request: "))]
     BadRequest(String),
-    #[error("внутренняя ошибка: {0}")]
+    #[error("{p}{0}", p = crate::i18n::t("внутренняя ошибка: ", "internal error: "))]
     Internal(String),
 }
 
@@ -500,11 +509,11 @@ pub enum DaemonMessage {
 
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
-    #[error("кадр {0} байт превышает лимит {MAX_FRAME_LEN}")]
+    #[error("{p}{0} > {MAX_FRAME_LEN}", p = crate::i18n::t("размер кадра превышает лимит: ", "frame size exceeds the limit: "))]
     TooLarge(usize),
-    #[error("ошибка сериализации: {0}")]
+    #[error("{p}{0}", p = crate::i18n::t("ошибка сериализации: ", "serialization error: "))]
     Encode(#[from] rmp_serde::encode::Error),
-    #[error("ошибка десериализации: {0}")]
+    #[error("{p}{0}", p = crate::i18n::t("ошибка десериализации: ", "deserialization error: "))]
     Decode(#[from] rmp_serde::decode::Error),
 }
 

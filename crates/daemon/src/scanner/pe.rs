@@ -1,12 +1,14 @@
 //! Статический анализ PE: признаки упаковки, внедрения кода и аномалий заголовков.
 //!
 //! Каждый признак по отдельности встречается у легитимных программ (UPX, защита
-//! от взлома в играх), поэтому модуль «срабатывает» только при нескольких
-//! признаках сразу. Все найденные признаки показываются в отчёте как есть.
+//! от взлома в играх), поэтому модуль отмечает файл только при нескольких
+//! признаках сразу и угрозой его не называет. Все найденные признаки показываются в отчёте как есть.
 
 use heimdall_core::scan::ModuleVerdict;
 use heimdall_core::scan::shannon_entropy;
 
+use heimdall_core::i18n::t;
+use heimdall_core::tr;
 /// Секции известных упаковщиков и протекторов.
 const PACKER_SECTIONS: &[(&str, &str)] = &[
     ("upx0", "UPX"),
@@ -91,21 +93,21 @@ pub fn indicators(f: &PeFacts) -> Vec<String> {
         PACKER_SECTIONS.iter().find(|(n, _)| s.name.eq_ignore_ascii_case(n)).map(|(_, p)| (s.name.as_str(), *p))
     });
     if let Some((section, p)) = packer {
-        out.push(format!("Упакован {p} (секция {section})"));
+        out.push(tr!("Упакован {p} (секция {section})", "Packed with {p} (section {section})"));
     }
     if let Some(s) = f.sections.iter().find(|s| s.executable && s.writable) {
-        out.push(format!("Секция {} одновременно исполняемая и доступная на запись", display_name(&s.name)));
+        out.push(tr!("Секция {} одновременно исполняемая и доступная на запись", "Section {} is both executable and writable", display_name(&s.name)));
     }
     if let Some(s) = f.sections.iter().filter(|s| s.executable).find(|s| s.entropy > HIGH_CODE_ENTROPY) {
-        out.push(format!(
-            "Высокая энтропия кода в секции {} ({:.2}) — код сжат или зашифрован",
+        out.push(tr!(
+            "Высокая энтропия кода в секции {} ({:.2}) — код сжат или зашифрован", "High code entropy in section {} ({:.2}): the code is compressed or encrypted",
             display_name(&s.name),
             s.entropy
         ));
     }
     match f.entry_in_executable {
-        None => out.push("Точка входа вне всех секций".into()),
-        Some(false) => out.push("Точка входа в неисполняемой секции".into()),
+        None => out.push(t("Точка входа вне всех секций", "Entry point is outside all sections").into()),
+        Some(false) => out.push(t("Точка входа в неисполняемой секции", "Entry point is in a non-executable section").into()),
         Some(true) => {}
     }
     if !f.dotnet {
@@ -114,28 +116,28 @@ pub fn indicators(f: &PeFacts) -> Vec<String> {
             && has(&["WriteProcessMemory", "NtWriteVirtualMemory"])
             && has(&["CreateRemoteThread", "CreateRemoteThreadEx", "NtCreateThreadEx", "QueueUserAPC", "SetThreadContext"])
         {
-            out.push("Импорты для внедрения кода в другие процессы".into());
+            out.push(t("Импорты для внедрения кода в другие процессы", "Imports for injecting code into other processes").into());
         }
         let only_loader = !f.imports.is_empty()
             && f.imports.iter().all(|i| ["LoadLibraryA", "LoadLibraryW", "GetProcAddress", "LoadLibraryExA", "LoadLibraryExW", "ExitProcess", "VirtualAlloc", "VirtualProtect"].iter().any(|n| i.eq_ignore_ascii_case(n)));
         if f.imports.is_empty() || only_loader {
-            out.push("Почти пустая таблица импорта: функции Windows ищутся во время работы".into());
+            out.push(t("Почти пустая таблица импорта: функции Windows ищутся во время работы", "Nearly empty import table: Windows functions are resolved at run time").into());
         }
     }
     out
 }
 
 fn display_name(name: &str) -> &str {
-    if name.is_empty() { "без имени" } else { name }
+    if name.is_empty() { t("без имени", "unnamed") } else { name }
 }
 
 pub fn scan(data: &[u8]) -> ModuleVerdict {
     let Some(f) = facts(data) else {
-        return ModuleVerdict::Unavailable { reason: "не PE-файл".into() };
+        return ModuleVerdict::Unavailable { reason: t("не PE-файл", "not a PE file").into() };
     };
     let found = indicators(&f);
     if found.len() >= DETECTION_THRESHOLD {
-        ModuleVerdict::Detected { name: format!("Эвристика PE: {} признака", found.len()), details: found }
+        ModuleVerdict::Unusual { name: tr!("Эвристика PE: {} признака", "PE heuristics: {} indicators", found.len()), details: found }
     } else {
         // Один признак не делает файл подозрительным; но и молчать о нём незачем.
         ModuleVerdict::Clean
