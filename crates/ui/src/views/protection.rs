@@ -81,6 +81,7 @@ pub fn last_scan_lines(job: &ScanJobStatus) -> Vec<String> {
     if job.state.is_active() {
         let progress = match job.total {
             Some(t) if t > 0 => tr!("Проверено {} из {} файлов", "Scanned {} of {} files", format::count(job.scanned), format::count(t)),
+            _ if job.listed > 0 => tr!("Проверено {} из {} найденных · список файлов ещё собирается", "Scanned {} of {} found · still collecting files", format::count(job.scanned), format::count(job.listed)),
             _ if job.state == ScanJobState::Collecting => t("Собирается список файлов…", "Collecting files…").into(),
             _ => tr!("Проверено файлов: {}", "Files scanned: {}", format::count(job.scanned)),
         };

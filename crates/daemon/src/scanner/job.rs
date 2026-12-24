@@ -1,7 +1,7 @@
 //! Задача проверки: сбор файлов и работа в несколько потоков.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::hash::BuildHasher;
 use std::io::Read;
@@ -13,14 +13,15 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use heimdall_core::alert::SecurityAlert;
 use heimdall_core::ipc::DaemonEvent;
-use heimdall_core::scan::{ScanFinding, ScanJobState, ScanJobStatus, ModuleVerdict, MultiScanReport, ScanModule, MAX_FINDINGS, MAX_SCAN_NOTES, MAX_UNCHECKED_ARCHIVES};
+use heimdall_core::scan::{ScanFinding, ScanJobState, ScanJobStatus, ModuleVerdict, MultiScanReport, ScanModule, MAX_FINDINGS, MAX_SCAN_NOTES, MAX_SKIPPED_FILES, MAX_UNCHECKED_ARCHIVES};
 use heimdall_core::scoring::normalize_path;
+use heimdall_core::i18n::t;
 use heimdall_core::tr;
 use heimdall_core::{Sha256, Timestamp};
 use tokio::sync::{broadcast, mpsc};
 
 use super::pool::Pool;
-use super::{lock, threat, open_limited, yara, HUGE_PART, ScanContext, ScanEngine, Scanned, MAX_FILES};
+use super::{fixed_drives, lock, threat, open_limited, yara, HUGE_PART, ScanContext, ScanEngine, Scanned, MAX_FILES};
 use crate::ipc::ClientToken;
 use crate::storage::{self, Storage};
 use crate::streams;
@@ -59,6 +60,8 @@ pub(super) enum Plan {
         shared_as: Option<Arc<ClientToken>>,
         /// Полная проверка: диски целиком вместо отдельных папок.
         drives: Vec<PathBuf>,
+        /// Папки службы с правилами и карантином: правила находят в них сами себя.
+        own: Vec<PathBuf>,
     },
 }
 
@@ -72,6 +75,24 @@ struct Item {
     /// Искать у файла скрытые потоки NTFS, когда дойдёт очередь.
     streams: bool,
     token: Option<Arc<ClientToken>>,
+    /// Из папки, закрытой от того, кто запустил проверку: имя показываем, только если
+    /// это угроза.
+    closed: bool,
+}
+
+/// Файл или папка, которые не открылись.
+struct Missed {
+    path: PathBuf,
+    closed: bool,
+    why: String,
+}
+
+fn why(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(32 | 33) => t("занят системой или другой программой", "in use by the system or another program").into(),
+        _ if e.kind() == std::io::ErrorKind::PermissionDenied => t("нет доступа даже у службы", "no access, not even for the service").into(),
+        _ => e.to_string(),
+    }
 }
 
 impl Item {
@@ -89,6 +110,7 @@ impl Item {
 }
 
 /// Папка для обхода.
+#[derive(Clone)]
 struct Root<'a> {
     path: PathBuf,
     depth: usize,
@@ -97,6 +119,8 @@ struct Root<'a> {
     token: Option<Arc<ClientToken>>,
     /// Не заходить: эти папки обходятся отдельно.
     except: Vec<PathBuf>,
+    /// Закрыта от того, кто запустил проверку, и читается правами службы.
+    closed: bool,
 }
 
 fn has_extension(path: &Path, wanted: &HashSet<String>) -> bool {
@@ -117,15 +141,20 @@ fn is_reparse(meta: &std::fs::Metadata) -> bool {
     }
 }
 
+/// Очередная порция обхода.
 #[derive(Default)]
 struct Found {
     files: Vec<(PathBuf, u64)>,
     /// Папки и неподходящие файлы: у них тоже бывают скрытые потоки NTFS. У файлов,
     /// которые и так проверяются, потоки ищут вместе с проверкой.
     hosts: Vec<PathBuf>,
-    /// Папки, которые не открылись.
-    skipped: u64,
+    missed: Vec<(PathBuf, std::io::Error)>,
+    /// Папки, закрытые от пользователя, и оставшаяся глубина обхода.
+    closed: Vec<(PathBuf, usize)>,
 }
+
+/// Столько записей отдаём проверке разом, не дожидаясь конца обхода.
+const PORTION: usize = 2_000;
 
 fn file_size(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |m| m.len())
@@ -133,30 +162,50 @@ fn file_size(path: &Path) -> u64 {
 
 /// Обход папки без перехода по ссылкам. Скрытые потоки ищутся у всех файлов и папок,
 /// если заходим в содержимое, иначе — у папок и подходящих файлов.
-fn walk(root: &Root<'_>, cancel: &AtomicBool) -> Found {
+fn walk(root: &Root<'_>, cancel: &AtomicBool, give: &mut dyn FnMut(Found)) {
     let wanted = |p: &Path| root.extensions.is_none_or(|e| has_extension(p, e));
     let mut found = Found::default();
-    let Ok(meta) = std::fs::symlink_metadata(&root.path) else { return Found { skipped: 1, ..Default::default() } };
+    let meta = match std::fs::symlink_metadata(&root.path) {
+        Ok(m) => m,
+        Err(e) => {
+            found.missed.push((root.path.clone(), e));
+            return give(found);
+        }
+    };
     if meta.is_file() || streams::split(&root.path).is_some() {
         if wanted(&root.path) {
             found.files.push((root.path.clone(), meta.len()));
         }
-        return found;
+        return give(found);
     }
     found.hosts.push(root.path.clone());
     let mut stack = vec![(root.path.clone(), 0usize)];
+    let mut count = 0;
     while let Some((dir, depth)) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) || found.files.len() >= MAX_FILES {
+        if cancel.load(Ordering::Relaxed) || count >= MAX_FILES {
             break;
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            found.skipped += 1;
-            continue;
+        if found.files.len() + found.hosts.len() >= PORTION {
+            give(std::mem::take(&mut found));
+        }
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && root.token.is_some() => {
+                found.closed.push((dir, root.depth.saturating_sub(depth)));
+                continue;
+            }
+            Err(e) => {
+                found.missed.push((dir, e));
+                continue;
+            }
         };
         for entry in rd.flatten() {
-            let Ok(meta) = entry.metadata() else {
-                found.skipped += 1;
-                continue;
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    found.missed.push((entry.path(), e));
+                    continue;
+                }
             };
             if is_reparse(&meta) {
                 continue;
@@ -164,7 +213,7 @@ fn walk(root: &Root<'_>, cancel: &AtomicBool) -> Found {
             let path = entry.path();
             let fits = meta.is_file() && wanted(&path);
             if meta.is_dir() {
-                if depth >= root.depth || root.except.iter().any(|x| x.as_os_str().eq_ignore_ascii_case(path.as_os_str())) {
+                if depth >= root.depth || one_of(&path, &root.except) {
                     if root.contents {
                         found.hosts.push(path);
                     }
@@ -176,15 +225,74 @@ fn walk(root: &Root<'_>, cancel: &AtomicBool) -> Found {
                 found.hosts.push(path.clone());
             }
             if fits {
+                count += 1;
                 found.files.push((path, meta.len()));
             }
         }
     }
-    found
+    give(found);
+}
+
+/// Обходит папку от имени её пользователя, а закрытые от него части — правами службы.
+/// `local` — постоянные диски: в сеть служба своими правами не ходит.
+fn gather(root: &Root<'_>, cancel: &AtomicBool, local: &[PathBuf], give: &dyn Fn(Vec<Item>, Vec<Missed>)) {
+    let mut roots = vec![root.clone()];
+    while let Some(root) = roots.pop() {
+        let mut closed = Vec::new();
+        let mut take = |found: Found| {
+            let item = |path, size, streams| Item {
+                path,
+                size,
+                contents: root.contents,
+                image: false,
+                streams,
+                token: root.token.clone(),
+                closed: root.closed,
+            };
+            let mut items: Vec<_> = found.files.into_iter().map(|(path, size)| item(path, size, true)).collect();
+            for host in found.hosts {
+                items.extend(streams::list(&host).into_iter().map(|path| item(path.clone(), file_size(&path), false)));
+            }
+            let mut missed: Vec<_> = found
+                .missed
+                .into_iter()
+                // Имя самой закрытой папки видно снаружи.
+                .map(|(path, e)| Missed { closed: root.closed && path != root.path, path, why: why(&e) })
+                .collect();
+            for (path, depth) in found.closed {
+                if is_local(&path, local) {
+                    closed.push(Root { path, depth, token: None, closed: true, ..root.clone() });
+                } else {
+                    missed.push(Missed { path, closed: false, why: t("нет доступа", "no access").into() });
+                }
+            }
+            give(items, missed);
+        };
+        let done = match &root.token {
+            Some(token) => token.run_as(|| walk(&root, cancel, &mut take)),
+            None => {
+                walk(&root, cancel, &mut take);
+                Ok(())
+            }
+        };
+        if let Err(e) = done {
+            give(Vec::new(), vec![Missed { path: root.path.clone(), closed: false, why: why(&e) }]);
+        }
+        roots.extend(closed);
+    }
+}
+
+fn one_of(path: &Path, list: &[PathBuf]) -> bool {
+    list.iter().any(|x| x.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+}
+
+fn is_local(path: &Path, local: &[PathBuf]) -> bool {
+    let path = path.to_string_lossy().to_ascii_uppercase();
+    local.iter().any(|d| path.starts_with(&d.to_string_lossy().to_ascii_uppercase()))
 }
 
 /// Делит работу между потоками; порядок результата не важен.
-fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T, &mut Vec<R>) + Sync) -> Vec<R> {
+fn in_parallel<T: Sync, R: Send>(threads: usize, items: &[T], f: impl Fn(&T, &mut Vec<R>) + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let work = || {
@@ -194,7 +302,7 @@ fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T, &mut Vec<R>) + Sync
             }
             out
         };
-        let running: Vec<_> = (0..thread_count().min(items.len())).map(|_| scope.spawn(work)).collect();
+        let running: Vec<_> = (0..threads.min(items.len())).map(|_| scope.spawn(work)).collect();
         running.into_iter().flat_map(|r| r.join().unwrap_or_default()).collect()
     })
 }
@@ -297,49 +405,117 @@ impl Drop for Share<'_> {
 }
 
 /// Половина потоков начинает с больших файлов, чтобы такой файл не остался в конце один
-/// на всех, остальные — с обычных. Большому не хватает памяти — берём обычный.
-struct Queue {
-    items: Vec<Item>,
-    /// Большие стоят первыми.
-    heavy: usize,
-    next_heavy: Mutex<usize>,
-    next_small: AtomicUsize,
+/// на всех, остальные — с обычных. Большому не хватает памяти — берём обычный. Пополняется,
+/// пока собирается список.
+struct Queue(Mutex<Waiting>);
+
+struct Waiting {
+    /// Самый большой — первым.
+    heavy: BinaryHeap<Heavy>,
+    small: VecDeque<Item>,
+    /// Список ещё собирается.
+    open: bool,
 }
 
-enum Next<'q> {
-    File(&'q Item, Share<'q>),
-    /// Остались большие, но память пока занята.
+struct Heavy(Item);
+
+impl Ord for Heavy {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.size.cmp(&other.0.size)
+    }
+}
+
+impl PartialOrd for Heavy {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Heavy {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.size == other.0.size
+    }
+}
+
+impl Eq for Heavy {}
+
+enum Next<'b> {
+    File(Item, Share<'b>),
+    /// Остались большие, но память пока занята, или список ещё собирается.
     Later,
     Nothing,
 }
 
+/// Закрывает очередь, даже если сбор списка упал: иначе потоки ждали бы вечно.
+struct Filling<'q>(&'q Queue);
+
+impl Drop for Filling<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.0).open = false;
+    }
+}
+
 impl Queue {
-    fn new(mut items: Vec<Item>) -> Self {
-        // Сортировка устойчивая: порядок обычных файлов (сначала программы) сохраняется.
-        items.sort_by_key(|i| if i.heavy() { (0, std::cmp::Reverse(i.size)) } else { (1, std::cmp::Reverse(0)) });
-        let heavy = items.iter().take_while(|i| i.heavy()).count();
-        Self { items, heavy, next_heavy: Mutex::default(), next_small: AtomicUsize::new(heavy) }
+    fn new() -> Self {
+        Self(Mutex::new(Waiting { heavy: BinaryHeap::new(), small: VecDeque::new(), open: true }))
     }
 
-    fn pop<'q>(&'q self, worker: usize, budget: &'q Budget, max_file_size: u64) -> Next<'q> {
+    fn push(&self, items: Vec<Item>) {
+        let mut waiting = lock(&self.0);
+        for item in items {
+            if item.heavy() { waiting.heavy.push(Heavy(item)) } else { waiting.small.push_back(item) }
+        }
+    }
+
+    fn pop<'b>(&self, worker: usize, budget: &'b Budget, max_file_size: u64) -> Next<'b> {
+        let mut waiting = lock(&self.0);
         if worker % 2 == 1
-            && let Next::File(item, share) = self.pop_heavy(budget, max_file_size)
+            && let Next::File(item, share) = waiting.pop_heavy(budget, max_file_size)
         {
             return Next::File(item, share);
         }
-        match self.items.get(self.next_small.fetch_add(1, Ordering::Relaxed)) {
-            Some(item) => Next::File(item, budget.take(item.weight(max_file_size))),
-            None => self.pop_heavy(budget, max_file_size),
+        if let Some(item) = waiting.small.pop_front() {
+            // Ждать память — уже без замка.
+            drop(waiting);
+            let share = budget.take(item.weight(max_file_size));
+            return Next::File(item, share);
+        }
+        match waiting.pop_heavy(budget, max_file_size) {
+            Next::Nothing if waiting.open => Next::Later,
+            next => next,
         }
     }
+}
 
-    fn pop_heavy<'q>(&'q self, budget: &'q Budget, max_file_size: u64) -> Next<'q> {
-        let mut next = lock(&self.next_heavy);
-        let Some(item) = self.items[..self.heavy].get(*next) else { return Next::Nothing };
+impl Waiting {
+    fn pop_heavy<'b>(&mut self, budget: &'b Budget, max_file_size: u64) -> Next<'b> {
+        let Some(Heavy(item)) = self.heavy.peek() else { return Next::Nothing };
         let Some(share) = budget.try_take(item.weight(max_file_size)) else { return Next::Later };
-        *next += 1;
-        Next::File(item, share)
+        match self.heavy.pop() {
+            Some(Heavy(item)) => Next::File(item, share),
+            None => Next::Nothing,
+        }
     }
+}
+
+/// Файл из нескольких мест проверяется один раз и так подробно, как просит любое из них.
+fn merge(items: Vec<Item>) -> Vec<Item> {
+    let mut places: HashMap<String, usize> = HashMap::with_capacity(items.len());
+    let mut unique: Vec<Item> = Vec::with_capacity(items.len());
+    for item in items {
+        match places.entry(normalize_path(&item.path.to_string_lossy())) {
+            Entry::Occupied(at) => {
+                let first = &mut unique[*at.get()];
+                first.contents |= item.contents;
+                first.streams |= item.streams;
+            }
+            Entry::Vacant(place) => {
+                place.insert(unique.len());
+                unique.push(item);
+            }
+        }
+    }
+    unique
 }
 
 pub(super) struct Runner {
@@ -352,6 +528,8 @@ pub(super) struct Runner {
     last_emit: Mutex<Instant>,
     /// Проверка во время простоя: незаметная и вполсилы.
     quiet: bool,
+    /// Постоянные диски: только на них служба читает своими правами закрытое от пользователя.
+    local: Vec<PathBuf>,
 }
 
 impl Runner {
@@ -363,7 +541,12 @@ impl Runner {
         alerts: mpsc::Sender<SecurityAlert>,
         allowlist: Arc<ArcSwap<HashSet<Sha256>>>,
     ) -> Self {
-        Self { engine, storage, job, events, alerts, allowlist, last_emit: Mutex::new(Instant::now()), quiet: false }
+        Self { engine, storage, job, events, alerts, allowlist, last_emit: Mutex::new(Instant::now()), quiet: false, local: fixed_drives() }
+    }
+
+    /// Папку, выбранную вручную, служба читает только с правами того, кто её выбрал.
+    pub(super) fn client_only(self) -> Self {
+        Self { local: Vec::new(), ..self }
     }
 
     pub(super) fn quiet(self) -> Self {
@@ -382,106 +565,73 @@ impl Runner {
         }
     }
 
-    /// Файлы без повторов и число папок, которые не открылись.
-    fn collect(plan: &Plan, cancel: &AtomicBool) -> (Vec<Item>, u64) {
-        let mut items = Vec::new();
-        let runnable: HashSet<String>;
-        let roots = match plan {
-            Plan::Path { root, token } => vec![Root {
-                path: root.clone(),
-                depth: usize::MAX,
-                extensions: None,
-                contents: true,
-                token: Some(Arc::clone(token)),
-                except: Vec::new(),
-            }],
-            Plan::Quick { images, profiles, extensions, shared_as, drives } => {
-                let program = |path: PathBuf| Item { size: file_size(&path), path, contents: true, image: true, streams: false, token: None };
-                items.extend(in_parallel(images, |p, out| {
-                    out.extend(std::iter::once(p.clone()).chain(streams::list(p)).map(program));
-                }));
-                let module = |path: PathBuf| Item { size: file_size(&path), path, contents: false, image: false, streams: false, token: None };
-                items.extend(in_parallel(&modules(), |p, out| out.push(module(p.clone()))));
-                runnable = RUNNABLE.iter().filter(|e| extensions.contains(**e)).map(|e| (*e).to_owned()).collect();
-                if drives.is_empty() {
-                    quick_roots(profiles, extensions, &runnable, shared_as.as_ref())
-                } else {
-                    drive_roots(drives, shared_as.as_ref())
-                }
+    /// Собирает файлы без повторов и отдаёт их порциями.
+    fn collect(plan: &Plan, cancel: &AtomicBool, local: &[PathBuf], give: &(dyn Fn(Vec<Item>, Vec<Missed>) + Sync)) {
+        let program = |path: PathBuf, contents, image, streams| Item { size: file_size(&path), path, contents, image, streams, token: None, closed: false };
+        match plan {
+            Plan::Path { root, token } => {
+                let root = Root {
+                    path: root.clone(),
+                    depth: usize::MAX,
+                    extensions: None,
+                    contents: true,
+                    token: Some(Arc::clone(token)),
+                    except: Vec::new(),
+                    closed: false,
+                };
+                gather(&root, cancel, local, give);
             }
-        };
-        let as_client = |root: &Root<'_>, f: &mut dyn FnMut()| match &root.token {
-            Some(t) => t.run_as(f).is_ok(),
-            None => {
-                f();
-                true
+            Plan::Quick { images, drives, shared_as, own, .. } if !drives.is_empty() => {
+                // Вместо пути — его хеш: файлов больше миллиона. Повтор можно просто
+                // отбросить: каждый файл здесь и так проверяется целиком.
+                let hasher = std::collections::hash_map::RandomState::new();
+                let seen = Mutex::new(HashSet::new());
+                let give = |mut items: Vec<Item>, missed| {
+                    let keys: Vec<u64> = items.iter().map(|i| hasher.hash_one(normalize_path(&i.path.to_string_lossy()))).collect();
+                    let mut keys = keys.into_iter();
+                    let mut seen = lock(&seen);
+                    items.retain(|_| keys.next().is_none_or(|k| seen.insert(k)));
+                    drop(seen);
+                    give(items, missed);
+                };
+                give(images.iter().map(|p| program(p.clone(), true, true, true)).collect(), Vec::new());
+                give(modules().into_iter().map(|p| program(p, true, false, true)).collect(), Vec::new());
+                let roots = drive_roots(drives, shared_as.as_ref(), own);
+                // Остальные потоки в это время уже проверяют.
+                in_parallel::<_, ()>(thread_count().div_ceil(2), &roots, |root, _| gather(root, cancel, local, &give));
             }
-        };
-        let found = in_parallel(&roots.iter().collect::<Vec<_>>(), |root, out| {
-            let mut found = Found { skipped: 1, ..Default::default() };
-            as_client(root, &mut || found = walk(root, cancel));
-            out.push((*root, found));
-        });
-        let mut skipped = 0;
-        let mut hosts = Vec::new();
-        for (root, f) in found {
-            skipped += f.skipped;
-            let item = |(path, size)| Item { path, size, contents: root.contents, image: false, streams: true, token: root.token.clone() };
-            items.extend(f.files.into_iter().map(item));
-            hosts.extend(f.hosts.into_iter().map(|h| (root, h)));
-        }
-        items.extend(in_parallel(&hosts, |(root, host), out| {
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            as_client(root, &mut || {
-                out.extend(streams::list(host).into_iter().map(|path| Item {
-                    size: file_size(&path),
-                    path,
-                    contents: root.contents,
-                    image: false,
-                    streams: false,
-                    token: root.token.clone(),
-                }));
-            });
-        }));
-        // Файл из нескольких мест проверяется один раз и так подробно, как просит любое из них.
-        // Вместо пути — его хеш: на полной проверке файлов больше миллиона.
-        let hasher = std::collections::hash_map::RandomState::new();
-        let mut places: HashMap<u64, usize> = HashMap::with_capacity(items.len());
-        let mut unique: Vec<Item> = Vec::with_capacity(items.len());
-        for item in items {
-            match places.entry(hasher.hash_one(normalize_path(&item.path.to_string_lossy()))) {
-                Entry::Occupied(at) => {
-                    let first = &mut unique[*at.get()];
-                    first.contents |= item.contents;
-                    first.streams |= item.streams;
+            Plan::Quick { images, profiles, extensions, shared_as, own, .. } => {
+                let threads = thread_count();
+                let mut items = in_parallel(threads, images, |p, out| {
+                    out.extend(std::iter::once(p.clone()).chain(streams::list(p)).map(|p| program(p, true, true, false)));
+                });
+                items.extend(in_parallel(threads, &modules(), |p, out| out.push(program(p.clone(), false, false, false))));
+                let runnable = RUNNABLE.iter().filter(|e| extensions.contains(**e)).map(|e| (*e).to_owned()).collect();
+                let roots = quick_roots(profiles, extensions, &runnable, shared_as.as_ref(), own);
+                let found = in_parallel(threads, &roots, |root, out| {
+                    let part = Mutex::new(Vec::new());
+                    gather(root, cancel, local, &|items, missed| lock(&part).push((items, missed)));
+                    out.extend(part.into_inner().unwrap_or_else(|p| p.into_inner()));
+                });
+                let mut missed = Vec::new();
+                for (part, not_opened) in found {
+                    items.extend(part);
+                    missed.extend(not_opened);
                 }
-                Entry::Vacant(place) => {
-                    place.insert(unique.len());
-                    unique.push(item);
-                }
+                give(merge(items), missed);
             }
         }
-        (unique, skipped)
     }
 
     pub(super) fn run(&self, plan: &Plan, ctx: &ScanContext) {
         let started = Instant::now();
-        let (items, folders) = Self::collect(plan, &ctx.cancel);
-        let (total, collected) = (items.len() as u64, started.elapsed());
-        self.update(true, |j| {
-            j.state = ScanJobState::Running;
-            j.total = Some(total + folders);
-            j.skipped += folders;
-        });
-
-        let queue = Queue::new(items);
+        let queue = Queue::new();
         let budget = Budget::new(if self.quiet { *MEMORY_BUDGET.start() } else { memory_budget() });
         let marks = Marks::new(true);
         let bytes = AtomicU64::new(0);
         let threads = if self.quiet { QUIET_THREADS.min(thread_count()) } else { thread_count() };
         let pool = Pool::default();
+        let mut collected = Duration::ZERO;
         std::thread::scope(|scope| {
             for n in 0..threads {
                 let (queue, budget, marks, bytes, pool) = (&queue, &budget, &marks, &bytes, &pool);
@@ -512,18 +662,34 @@ impl Runner {
                                 break;
                             }
                         };
-                        let one = std::panic::AssertUnwindSafe(|| self.check(ctx, &mut scanners, (marks, pool), item));
+                        let one = std::panic::AssertUnwindSafe(|| self.check(ctx, &mut scanners, (marks, pool), &item));
                         match std::panic::catch_unwind(one) {
                             Ok(read) => _ = bytes.fetch_add(read, Ordering::Relaxed),
                             Err(_) => {
                                 tracing::error!(path = %item.path.display(), "сканер упал на файле — файл пропущен");
                                 scanners.reset();
-                                self.update(false, |j| j.skipped += 1);
+                                self.miss(Missed { path: item.path, closed: item.closed, why: t("ошибка сканера", "scanner error").into() });
                             }
                         }
                     }
                 });
             }
+            let filling = Filling(&queue);
+            Self::collect(plan, &ctx.cancel, &self.local, &|items, missed| {
+                let found = (items.len() + missed.len()) as u64;
+                queue.push(items);
+                self.update(false, |j| {
+                    j.state = ScanJobState::Running;
+                    j.listed += found;
+                });
+                missed.into_iter().for_each(|m| self.miss(m));
+            });
+            drop(filling);
+            collected = started.elapsed();
+            self.update(true, |j| {
+                j.state = ScanJobState::Running;
+                j.total = Some(j.listed);
+            });
         });
 
         if let Some(memory) = &ctx.memory {
@@ -548,6 +714,16 @@ impl Runner {
         );
     }
 
+    /// Учитывает то, что проверить не удалось.
+    fn miss(&self, m: Missed) {
+        self.update(false, |j| {
+            j.skipped += 1;
+            if !m.closed && j.skipped_files.len() < MAX_SKIPPED_FILES {
+                j.skipped_files.push((m.path, m.why));
+            }
+        });
+    }
+
     /// Проверяет файл и его скрытые потоки; возвращает число прочитанных байт.
     fn check(&self, ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, with: (&Marks, &Pool), item: &Item) -> u64 {
         let mut read = self.check_one(ctx, scanners, with, item);
@@ -558,8 +734,11 @@ impl Runner {
                 None => list(),
             };
             for path in hidden {
-                self.update(false, |j| j.total = j.total.map(|t| t + 1));
-                let stream = Item { size: 0, path, contents: item.contents, image: false, streams: false, token: item.token.clone() };
+                self.update(false, |j| {
+                    j.listed += 1;
+                    j.total = j.total.map(|t| t + 1);
+                });
+                let stream = Item { size: 0, path, contents: item.contents, image: false, streams: false, token: item.token.clone(), closed: item.closed };
                 read += self.check_one(ctx, scanners, with, &stream);
             }
         }
@@ -568,11 +747,21 @@ impl Runner {
 
     fn check_one(&self, ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, (marks, pool): (&Marks, &Pool), item: &Item) -> u64 {
         let path = &item.path;
-        self.update(false, |j| j.current = Some(path.clone()));
+        self.update(false, |j| j.current = (!item.closed).then(|| path.clone()));
         let started = Instant::now();
         let open = || open_limited(path, u64::MAX);
+        // Имя пользователь видит, а читать не может: читаем правами службы, а рассказываем
+        // об этом файле столько же, сколько о файлах из закрытых папок.
+        let mut closed = item.closed;
         let opened = match &item.token {
-            Some(t) => t.run_as(open).unwrap_or_else(Err),
+            Some(t) => t.run_as(open).unwrap_or_else(Err).or_else(|e| {
+                if e.kind() != std::io::ErrorKind::PermissionDenied || !is_local(path, &self.local) {
+                    return Err(e);
+                }
+                let opened = open()?;
+                closed = true;
+                Ok(opened)
+            }),
             None => open(),
         };
         // Отметка снимается до чтения: изменится файл во время него — изменится и она.
@@ -581,7 +770,7 @@ impl Runner {
             && let Some(mark) = &mark
             && let Some(known) = self.engine.recheck(ctx, path, mark, *size, item.contents)
         {
-            self.count(ctx, item, known);
+            self.count(ctx, item, closed, known);
             return 0;
         }
         let opening = started.elapsed();
@@ -601,24 +790,27 @@ impl Runner {
             Ok(s) => s,
             // Временный файл исчез, пока до него дошла очередь, — его больше нет и в счёте.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.update(false, |j| j.total = j.total.map(|t| t.saturating_sub(1)));
+                self.update(false, |j| {
+                    j.listed = j.listed.saturating_sub(1);
+                    j.total = j.total.map(|t| t.saturating_sub(1));
+                });
                 return 0;
             }
             Err(e) => {
                 tracing::debug!(path = %path.display(), error = %e, "файл не проверен");
-                self.update(false, |j| j.skipped += 1);
+                self.miss(Missed { path: path.clone(), closed: item.closed, why: why(&e) });
                 return 0;
             }
         };
         if started.elapsed() > SLOW_FILE {
             tracing::debug!(path = %path.display(), ?opening, ?reading, took = ?started.elapsed(), mib = read >> 20, "долгий файл");
         }
-        self.count(ctx, item, scanned);
+        self.count(ctx, item, closed, scanned);
         read
     }
 
     /// Учитывает проверенный файл: счётчики, находки, тревоги.
-    fn count(&self, ctx: &ScanContext, item: &Item, Scanned { report, unchanged, .. }: Scanned) {
+    fn count(&self, ctx: &ScanContext, item: &Item, closed: bool, Scanned { report, unchanged, .. }: Scanned) {
         if ctx.cancelled() {
             // Архив мог быть проверен лишь частично — такой отчёт не сохраняем.
             return;
@@ -648,13 +840,13 @@ impl Runner {
             j.inside += inside;
             if let Some(why) = unchecked {
                 j.unchecked_total += 1;
-                if j.unchecked_archives.len() < MAX_UNCHECKED_ARCHIVES {
+                if !closed && j.unchecked_archives.len() < MAX_UNCHECKED_ARCHIVES {
                     j.unchecked_archives.push((path.clone(), why));
                 }
             }
             if let Some(why) = note {
                 j.notes_total += 1;
-                if j.notes.len() < MAX_SCAN_NOTES {
+                if !closed && j.notes.len() < MAX_SCAN_NOTES {
                     j.notes.push((path.clone(), why));
                 }
             }
@@ -692,8 +884,8 @@ fn modules() -> Vec<PathBuf> {
 }
 
 /// Диски, разбитые на папки, чтобы обходить их в несколько потоков.
-fn drive_roots<'a>(drives: &[PathBuf], token: Option<&Arc<ClientToken>>) -> Vec<Root<'a>> {
-    let root = |path, depth| Root { path, depth, extensions: None, contents: true, token: token.cloned(), except: Vec::new() };
+fn drive_roots<'a>(drives: &[PathBuf], token: Option<&Arc<ClientToken>>, own: &[PathBuf]) -> Vec<Root<'a>> {
+    let root = |path, depth| Root { path, depth, extensions: None, contents: true, token: token.cloned(), except: own.to_vec(), closed: false };
     let mut out = Vec::new();
     let mut level: Vec<PathBuf> = drives.to_vec();
     for _ in 0..2 {
@@ -704,9 +896,9 @@ fn drive_roots<'a>(drives: &[PathBuf], token: Option<&Arc<ClientToken>>) -> Vec<
                 Some(t) => t.run_as(list).unwrap_or_else(Err),
                 None => list(),
             };
-            next.extend(inner.unwrap_or_default());
-            // Файлы самой папки; если она не открылась, это учтёт обход.
-            out.push(root(dir, 0));
+            // Закрытую папку обход целиком дочитает правами службы.
+            out.push(root(dir, if inner.is_ok() { 0 } else { usize::MAX }));
+            next.extend(inner.unwrap_or_default().into_iter().filter(|p| !one_of(p, own)));
         }
         level = next;
     }
@@ -719,6 +911,7 @@ fn quick_roots<'a>(
     all: &'a HashSet<String>,
     runnable: &'a HashSet<String>,
     shared_as: Option<&Arc<ClientToken>>,
+    own: &[PathBuf],
 ) -> Vec<Root<'a>> {
     let inbox = |path: PathBuf, token: Option<Arc<ClientToken>>| Root {
         path,
@@ -727,6 +920,7 @@ fn quick_roots<'a>(
         contents: true,
         token,
         except: Vec::new(),
+        closed: false,
     };
     let home = |path: PathBuf, depth, token: Option<Arc<ClientToken>>, except| Root {
         path,
@@ -735,6 +929,7 @@ fn quick_roots<'a>(
         contents: false,
         token,
         except,
+        closed: false,
     };
     let mut out = Vec::new();
     for profile in profiles {
@@ -748,12 +943,9 @@ fn quick_roots<'a>(
         for sub in ["", "System32", r"System32\drivers", "SysWOW64"] {
             out.push(home(windows.join(sub), 0, None, Vec::new()));
         }
-        // Обычному пользователю эта папка закрыта.
-        if shared_as.is_none() {
-            out.push(inbox(windows.join("Temp"), None));
-        }
+        out.push(inbox(windows.join("Temp"), shared()));
     }
-    out.extend(var("ProgramData").map(|p| home(p, QUICK_DEPTH, shared(), Vec::new())));
+    out.extend(var("ProgramData").map(|p| home(p, QUICK_DEPTH, shared(), own.to_vec())));
     out.extend(var("PUBLIC").map(|p| inbox(p, shared())));
     out.retain(|r| r.path.exists());
     out
@@ -781,9 +973,11 @@ mod tests {
 
     #[test]
     fn queue_gives_every_file_once_and_big_archives_first_to_half_of_threads() {
-        let item = |size, contents| Item { path: PathBuf::from(format!("{size}")), size, contents, image: false, streams: false, token: None };
+        let item = |size, contents| Item { path: PathBuf::from(format!("{size}")), size, contents, image: false, streams: false, token: None, closed: false };
         let mb = 1024 * 1024;
-        let queue = Queue::new(vec![item(1, true), item(20 * mb, true), item(50 * mb, false), item(90 * mb, true), item(2, true)]);
+        let queue = Queue::new();
+        queue.push(vec![item(1, true), item(20 * mb, true), item(50 * mb, false)]);
+        queue.push(vec![item(90 * mb, true), item(2, true)]);
         let budget = Budget::new(SMALL_SHARE + 160 * mb);
         let size = |n: &Next<'_>| if let Next::File(i, _) = n { i.size } else { 0 };
         let first = queue.pop(0, &budget, u64::MAX);
@@ -795,8 +989,9 @@ mod tests {
         assert!(matches!(queue.pop(0, &budget, u64::MAX), Next::Later));
         drop((first, big));
         assert_eq!(size(&queue.pop(0, &budget, u64::MAX)), 20 * mb);
+        assert!(matches!(queue.pop(1, &budget, u64::MAX), Next::Later), "список ещё собирается");
+        drop(Filling(&queue));
         assert!(matches!(queue.pop(1, &budget, u64::MAX), Next::Nothing));
-        assert!(matches!(Queue::new(vec![]).pop(0, &budget, 1), Next::Nothing));
     }
 
     #[test]
@@ -813,6 +1008,47 @@ mod tests {
         assert_eq!(*lock(&budget.used), 0);
     }
 
+    fn collected(plan: &Plan, local: &[PathBuf]) -> (Vec<Item>, Vec<Missed>) {
+        let all = Mutex::new((Vec::new(), Vec::new()));
+        Runner::collect(plan, &AtomicBool::new(false), local, &|items, missed| {
+            let mut all = lock(&all);
+            all.0.extend(items);
+            all.1.extend(missed);
+        });
+        all.into_inner().unwrap()
+    }
+
+    /// Папку закрывает не от всех, а от «пользователя»: правами службы здесь служит
+    /// обычный токен теста, а пользователем — он же, но с низким уровнем целостности.
+    #[test]
+    #[cfg(windows)]
+    fn folders_closed_to_the_user_are_read_by_the_service_without_naming_files() {
+        let dir = std::env::temp_dir().join(format!("heimdall-closed-{}", uuid::Uuid::new_v4()));
+        let closed = dir.join("closed");
+        std::fs::create_dir_all(closed.join("inner")).unwrap();
+        std::fs::write(dir.join("open.txt"), b"x").unwrap();
+        std::fs::write(closed.join(r"inner\secret.txt"), b"x").unwrap();
+        // Запрет чтения с более низкого уровня целостности (NR), наследуемый.
+        crate::win::security::label_for_tests(&closed, "S:(ML;OICI;NRNWNX;;;ME)").unwrap();
+        let token = Arc::new(ClientToken::low_for_tests().unwrap());
+        let denied = token.run_as(|| std::fs::read_dir(&closed).map(drop)).unwrap().unwrap_err();
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+        let plan = Plan::Path { root: dir.clone(), token };
+        let name = |i: &Item| (i.path.file_name().unwrap().to_string_lossy().into_owned(), i.closed);
+
+        let (items, missed) = collected(&plan, &[]);
+        assert_eq!(items.iter().map(name).collect::<Vec<_>>(), [("open.txt".to_owned(), false)]);
+        assert_eq!(missed.len(), 1, "без права службы папка — в пропущенных");
+        assert!(missed[0].path == closed && !missed[0].closed);
+
+        let (items, missed) = collected(&plan, std::slice::from_ref(&dir));
+        let mut names: Vec<_> = items.iter().map(name).collect();
+        names.sort();
+        assert_eq!(names, [("open.txt".to_owned(), false), ("secret.txt".to_owned(), true)]);
+        assert!(missed.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn full_scan_covers_every_file_once_and_finds_hidden_streams() {
         let dir = std::env::temp_dir().join(format!("heimdall-full-{}", uuid::Uuid::new_v4()));
@@ -821,15 +1057,24 @@ mod tests {
             std::fs::write(dir.join(f), b"x").unwrap();
         }
         std::fs::write(format!("{}:hidden", dir.join("a").display()), b"MZ").unwrap();
-        let plan = Plan::Quick { images: vec![dir.join("top.txt")], profiles: vec![], extensions: HashSet::new(), shared_as: None, drives: vec![dir.clone()] };
-        let (items, skipped) = Runner::collect(&plan, &AtomicBool::new(false));
+        std::fs::create_dir_all(dir.join("own")).unwrap();
+        std::fs::write(dir.join(r"own\rules.yar"), b"x").unwrap();
+        let plan = Plan::Quick {
+            images: vec![dir.join("top.txt")],
+            profiles: vec![],
+            extensions: HashSet::new(),
+            shared_as: None,
+            drives: vec![dir.clone()],
+            own: vec![dir.join("own")],
+        };
+        let (items, missed) = collected(&plan, &[]);
         let mut names: Vec<_> =
             items.iter().filter_map(|i| i.path.strip_prefix(&dir).ok()).map(|p| p.to_string_lossy().into_owned()).collect();
         names.sort();
         assert_eq!(names, [r"a:hidden", r"a\b\c\d\deep.dat", r"a\b\two.bin", r"a\one", "top.txt"]);
         let top = items.iter().find(|i| i.path.ends_with("top.txt")).unwrap();
         assert!(top.image && top.streams && top.contents, "программа из процессов остаётся программой");
-        assert_eq!(skipped, 0);
+        assert!(missed.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -842,16 +1087,21 @@ mod tests {
         }
         let cancel = AtomicBool::new(false);
         let exe = HashSet::from(["exe".to_owned()]);
-        let root = |path: PathBuf, depth, extensions, except| Root { path, depth, extensions, contents: false, token: None, except };
-        let out = walk(&root(dir.clone(), 1, Some(&exe), vec![]), &cancel).files;
+        let root = |path: PathBuf, depth, extensions, except| Root { path, depth, extensions, contents: false, token: None, except, closed: false };
+        let files = |root: &Root<'_>| {
+            let mut out = Vec::new();
+            walk(root, &cancel, &mut |f| out.extend(f.files));
+            out
+        };
+        let out = files(&root(dir.clone(), 1, Some(&exe), vec![]));
         let mut names: Vec<_> = out.iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         names.sort();
         assert_eq!(names, ["one.exe", "top.exe"]);
 
-        let out = walk(&root(dir.clone(), 3, Some(&exe), vec![dir.join("A")]), &cancel).files;
+        let out = files(&root(dir.clone(), 3, Some(&exe), vec![dir.join("A")]));
         assert_eq!(out.len(), 1, "исключённая папка: {out:?}");
 
-        let out = walk(&root(dir.join("top.exe"), 0, None, vec![]), &cancel).files;
+        let out = files(&root(dir.join("top.exe"), 0, None, vec![]));
         assert_eq!(out.len(), 1, "одиночный файл");
         std::fs::remove_dir_all(&dir).unwrap();
     }

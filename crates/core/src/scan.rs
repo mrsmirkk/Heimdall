@@ -233,10 +233,17 @@ pub struct ScanJobStatus {
     pub started_at: Timestamp,
     pub finished_at: Option<Timestamp>,
     pub scanned: u64,
-    /// Известно после сбора списка файлов.
+    /// Известно, когда список файлов собран; проверка идёт и до этого.
     pub total: Option<u64>,
-    /// Не проверены: нет доступа, слишком большие, ошибка чтения.
+    /// Сколько файлов найдено к этому времени.
+    #[serde(default)]
+    pub listed: u64,
+    /// Не проверены: нет доступа, заняты, ошибка чтения.
     pub skipped: u64,
+    /// Они же с причиной. Не более [`MAX_SKIPPED_FILES`]; имён из папок, закрытых от того,
+    /// кто запустил проверку, здесь нет, как и в остальных списках, кроме `findings`.
+    #[serde(default)]
+    pub skipped_files: Vec<(PathBuf, String)>,
     pub current: Option<PathBuf>,
     /// Угрозы. Не более [`MAX_FINDINGS`]; всего — `findings_total`.
     pub findings: Vec<ScanFinding>,
@@ -266,6 +273,7 @@ pub struct ScanJobStatus {
 
 pub const MAX_UNCHECKED_ARCHIVES: usize = 20;
 pub const MAX_SCAN_NOTES: usize = 20;
+pub const MAX_SKIPPED_FILES: usize = 50;
 
 /// Готовность модуля сканера (экран «Сканер»).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

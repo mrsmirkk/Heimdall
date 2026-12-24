@@ -79,6 +79,13 @@ pub fn is_disk(data: &[u8]) -> bool {
     VIRTUAL.iter().any(|m| data.starts_with(m)) || image::detect(data)
 }
 
+/// Снимок памяти Windows — всей системы или одной программы. В нём обрывки всего, что
+/// было в памяти, в том числе баз антивирусов, а запустить его нельзя.
+pub fn is_memory_dump(data: &[u8]) -> bool {
+    // У снимка программы за именем формата идёт его версия.
+    data.starts_with(b"PAGEDU64") || data.starts_with(b"PAGEDUMP") || (data.starts_with(b"MDMP") && data.get(4..6) == Some(b"\x93\xA7"))
+}
+
 /// Архив по сигнатуре в начале: расширению верить нельзя.
 fn detect(data: &[u8]) -> Option<Kind> {
     if data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06") {

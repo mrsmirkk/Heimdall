@@ -111,6 +111,7 @@ pub async fn run(mut shutdown: watch::Receiver<bool>, service: bool) -> anyhow::
         monitor: Arc::clone(&monitor_view),
         baseline: Arc::clone(&baseline_view),
         allowlist: Arc::clone(&allowlist),
+        own: vec![paths.feeds_dir.clone(), paths.quarantine_dir.clone()],
     }));
     scanner.restore_last().await;
 

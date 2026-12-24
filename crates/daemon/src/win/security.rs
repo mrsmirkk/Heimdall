@@ -206,6 +206,41 @@ impl ClientToken {
         let _revert = RevertGuard;
         Ok(f())
     }
+    /// То же, но с низким уровнем целостности: «пользователь», которому закрыто больше, чем нам.
+    #[cfg(test)]
+    pub fn low_for_tests() -> io::Result<Self> {
+        use windows_sys::Win32::Security::{
+            CreateWellKnownSid, SetTokenInformation, TokenIntegrityLevel, WinLowLabelSid, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT,
+            TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, DuplicateTokenEx, SecurityImpersonation, TokenImpersonation,
+        };
+        let mut base = std::ptr::null_mut();
+        // SAFETY: псевдодескриптор текущего процесса; результат сразу оборачивается в OwnedHandle.
+        if unsafe { OpenProcessToken(windows_sys::Win32::System::Threading::GetCurrentProcess(), windows_sys::Win32::Security::TOKEN_DUPLICATE, &mut base) } == 0 {
+            return Err(last_error());
+        }
+        let base = unsafe { owned(base) }.ok_or_else(last_error)?;
+        let mut token = std::ptr::null_mut();
+        let access = TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_ADJUST_DEFAULT;
+        // SAFETY: base — живой токен с TOKEN_DUPLICATE.
+        if unsafe { DuplicateTokenEx(base.as_raw_handle(), access, std::ptr::null(), SecurityImpersonation, TokenImpersonation, &mut token) } == 0 {
+            return Err(last_error());
+        }
+        let token = unsafe { owned(token) }.ok_or_else(last_error)?;
+        let mut sid = [0u32; 17];
+        let mut len = size_of_val(&sid) as u32;
+        // SAFETY: буфер на 68 байт — наибольший размер SID, выровнен по u32.
+        if unsafe { CreateWellKnownSid(WinLowLabelSid, std::ptr::null_mut(), sid.as_mut_ptr().cast(), &mut len) } == 0 {
+            return Err(last_error());
+        }
+        // 0x20 — SE_GROUP_INTEGRITY.
+        let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid.as_mut_ptr().cast(), Attributes: 0x20 } };
+        // SAFETY: метка и SID живут до конца вызова, размер — вместе с SID.
+        let done = unsafe {
+            SetTokenInformation(token.as_raw_handle(), TokenIntegrityLevel, (&raw const label).cast(), size_of_val(&label) as u32 + len)
+        };
+        if done == 0 { Err(last_error()) } else { Ok(Self(token)) }
+    }
+
     /// Токен имперсонации текущего процесса — для тестов кода, работающего «от имени клиента».
     #[cfg(test)]
     pub fn current_for_tests() -> io::Result<Self> {
@@ -224,6 +259,16 @@ impl ClientToken {
         }
         Ok(Self(unsafe { owned(imp) }.ok_or_else(last_error)?))
     }
+}
+
+/// Ставит папке обязательную метку целостности из SDDL.
+#[cfg(test)]
+pub fn label_for_tests(path: &std::path::Path, sddl: &str) -> io::Result<()> {
+    use windows_sys::Win32::Security::{SetFileSecurityW, LABEL_SECURITY_INFORMATION};
+    let sd = SecurityDescriptor::from_sddl(sddl)?;
+    let wide = crate::win::wide_path(path);
+    // SAFETY: путь NUL-терминирован, дескриптор жив до конца вызова.
+    if unsafe { SetFileSecurityW(wide.as_ptr(), LABEL_SECURITY_INFORMATION, sd.as_ptr()) } == 0 { Err(last_error()) } else { Ok(()) }
 }
 
 /// Возврат к собственному токену демона. Если он не удался, поток остался бы

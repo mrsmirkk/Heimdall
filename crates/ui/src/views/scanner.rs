@@ -77,8 +77,8 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
             c,
             t("Быстрая проверка смотрит запущенные программы и их библиотеки, автозагрузку, папки Windows, \
              «Загрузки», «Рабочий стол», временные файлы и программы в папках данных. Полная — все файлы на всех дисках компьютера, вместе с содержимым архивов; первая может идти долго, следующие \
-             намного быстрее. Файлы и папки, которые вы выбираете сами, служба открывает \
-             с вашими правами: чужие файлы так прочитать нельзя. Содержимое файлов никуда не отправляется.", "A quick scan checks running programs and their libraries, autorun entries, Windows folders, Downloads, Desktop, temporary files and programs in app data folders. A full scan checks every file on all drives of this computer, including the contents of archives; the first one can take long, later ones are much faster. Files and folders you choose yourself are opened by the service with your rights, so other users' files cannot be read this way. File contents are not sent anywhere."),
+             намного быстрее. Закрытые от вас папки служба читает сама и показывает из них только угрозы. Файлы и папки, которые вы выбираете сами, служба открывает \
+             с вашими правами: чужие файлы так прочитать нельзя. Содержимое файлов никуда не отправляется.", "A quick scan checks running programs and their libraries, autorun entries, Windows folders, Downloads, Desktop, temporary files and programs in app data folders. A full scan checks every file on all drives of this computer, including the contents of archives; the first one can take long, later ones are much faster. Folders closed to you are read by the service itself, and only threats from them are shown. Files and folders you choose yourself are opened by the service with your rights, so other users' files cannot be read this way. File contents are not sent anywhere."),
         ))
         .child(
             div()
@@ -165,7 +165,12 @@ fn job_card(c: &ThemeColors, state: &AppState, job: &ScanJobStatus, cx: &Context
         .child(widgets::progress_bar(c, progress))
         .child(widgets::muted(c, {
             // «Из скольких» имеет смысл, только пока проверка идёт.
-            let total = job.total.filter(|_| active).map(|t| tr!(" из {}", " of {}", format::count(t))).unwrap_or_default();
+            let total = match job.total {
+                _ if !active => String::new(),
+                Some(t) => tr!(" из {}", " of {}", format::count(t)),
+                None if job.listed > 0 => tr!(" из {} (список ещё собирается)", " of {} (still collecting files)", format::count(job.listed)),
+                None => String::new(),
+            };
             let mut counts = tr!("проверено файлов: {}{total}", "files scanned: {}{total}", format::count(job.scanned));
             if job.inside > 0 {
                 counts.push_str(&tr!(" · внутри архивов: {}", " · inside archives: {}", format::count(job.inside)));
@@ -198,7 +203,20 @@ fn job_card(c: &ThemeColors, state: &AppState, job: &ScanJobStatus, cx: &Context
         )));
     }
     if !active && job.skipped > 0 {
-        card = card.child(widgets::muted(c, t("Пропущены файлы и папки без доступа или заблокированные системой.", "Skipped files and folders: no access or locked by the system.")));
+        card = card.child(widgets::muted(c, tr!("Не удалось проверить: {}", "Could not be checked: {}", format::count(job.skipped))));
+        for (path, why) in &job.skipped_files {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(widgets::path_line(c, path.display().to_string()))
+                    .child(div().text_xs().text_color(c.text_muted).child(why.clone())),
+            );
+        }
+        let more = job.skipped.saturating_sub(job.skipped_files.len() as u64);
+        if more > 0 && !job.skipped_files.is_empty() {
+            card = card.child(widgets::muted(c, tr!("и ещё {more}", "and {more} more")));
+        }
     }
     if !job.unchecked_archives.is_empty() {
         card = card.child(

@@ -792,7 +792,7 @@ fn rule_modules(ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, path: &Pat
         ModuleState::Unavailable { reason } => (ModuleVerdict::Unavailable { reason: reason.clone() }, None),
         ModuleState::Ready { detail } => (scanners.scan(&yara::FileVars { path, data }), Some(detail.clone())),
     };
-    if archive::is_disk(data) {
+    if archive::is_disk(data) || archive::is_memory_dump(data) {
         verdict = coincidence(verdict);
     }
     [
@@ -801,11 +801,11 @@ fn rule_modules(ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, path: &Pat
     ]
 }
 
-/// Правила написаны для одного файла. В образе диска и в огромном файле данных лежит
+/// Правила написаны для одного файла. В образе диска, снимке памяти и огромном файле лежит
 /// много чужого, и слова из разных мест сходятся случайно: это видно, но не угроза.
 fn coincidence(verdict: ModuleVerdict) -> ModuleVerdict {
     let ModuleVerdict::Detected { name, mut details } = verdict else { return verdict };
-    details.insert(0, t("Совпали слова из разных мест большого файла или образа диска", "Words from different places of a large file or disk image matched").into());
+    details.insert(0, t("Совпали слова из разных мест большого файла, образа диска или снимка памяти", "Words from different places of a large file, disk image or memory dump matched").into());
     ModuleVerdict::Unusual { name, details }
 }
 
@@ -1030,6 +1030,7 @@ pub struct ScanService {
     config: Arc<ArcSwap<DaemonConfig>>,
     /// Проверка во время простоя.
     ahead: tokio::sync::Mutex<Option<idle::Running>>,
+    own: Vec<PathBuf>,
 }
 
 pub struct ScanDeps {
@@ -1040,6 +1041,8 @@ pub struct ScanDeps {
     pub monitor: Arc<ArcSwap<MonitorView>>,
     pub baseline: Arc<ArcSwap<Vec<BaselineDiff>>>,
     pub allowlist: Arc<ArcSwap<HashSet<Sha256>>>,
+    /// Папки службы с правилами и карантином: проверка в них не заходит.
+    pub own: Vec<PathBuf>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1059,6 +1062,7 @@ impl ScanService {
             baseline: d.baseline,
             allowlist: d.allowlist,
             config: d.config,
+            own: d.own,
             ahead: Default::default(),
         }
     }
@@ -1265,7 +1269,10 @@ impl ScanService {
         let _ = self.events.send(DaemonEvent::ScanProgress(Box::new(status.clone())));
 
         let ahead = self.ahead.lock().await.take();
-        let runner = self.runner(Arc::clone(&self.job));
+        let mut runner = self.runner(Arc::clone(&self.job));
+        if matches!(plan, Plan::Path { .. }) {
+            runner = runner.client_only();
+        }
         let (job, storage) = (Arc::clone(&self.job), self.storage.clone());
         let (engine, cancel) = (Arc::clone(&self.engine), Arc::clone(&self.cancel));
         tokio::spawn(async move {
@@ -1309,7 +1316,7 @@ impl ScanService {
         // Общие папки обычный пользователь проверяет со своими правами: чужих имён
         // файлов в отчёте быть не должно.
         let shared_as = limited.and_then(|c| c.token.clone());
-        Plan::Quick { images, profiles, extensions, shared_as, drives }
+        Plan::Quick { images, profiles, extensions, shared_as, drives, own: self.own.clone() }
     }
 }
 
@@ -1322,7 +1329,9 @@ fn new_job(target: ScanTarget) -> ScanJobStatus {
         finished_at: None,
         scanned: 0,
         total: None,
+        listed: 0,
         skipped: 0,
+        skipped_files: Vec::new(),
         current: None,
         findings: Vec::new(),
         findings_total: 0,
@@ -1570,10 +1579,74 @@ mod tests {
         assert!(open.results.iter().any(|r| r.module == ScanModule::HashDatabase && r.detected()));
     }
 
+    /// Проверка целиком: закрытое от пользователя читает служба, называет только угрозы, а
+    /// не открывшееся — с причиной. Папку, выбранную вручную, своими правами не читает.
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn closed_files_are_scanned_and_only_threats_are_named() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("heimdall-job-{}", uuid::Uuid::new_v4()));
+        let closed = dir.join("closed");
+        std::fs::create_dir_all(&closed).unwrap();
+        std::fs::write(closed.join("bad.exe"), b"payload").unwrap();
+        std::fs::write(closed.join("mine.txt"), b"text").unwrap();
+        std::fs::write(dir.join("private.txt"), b"private").unwrap();
+        std::fs::write(dir.join("busy.txt"), b"busy").unwrap();
+        for path in [&closed, &dir.join("private.txt")] {
+            crate::win::security::label_for_tests(path, "S:(ML;OICI;NRNWNX;;;ME)").unwrap();
+        }
+        let storage = Storage::open_in_memory().unwrap();
+        let hash = sha2::Sha256::digest(b"payload").to_vec();
+        storage.call(|c| Ok(c.execute("INSERT INTO known_hashes VALUES (?1, 0, 'mb', 'AgentTesla', 0, 0)", [hash])?)).await.unwrap();
+        let mut config = DaemonConfig::default();
+        config.scanner.clamd_address = None;
+        let engine = Arc::new(ScanEngine::new(storage.clone(), Arc::new(ArcSwap::from_pointee(config))));
+        let (events, _keep) = broadcast::channel(16);
+        let (alerts, mut raised) = mpsc::channel(16);
+        let token = Arc::new(ClientToken::low_for_tests().unwrap());
+        let busy = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("busy.txt")).unwrap();
+        let mut done = Vec::new();
+        for by_hand in [false, true] {
+            let job = Arc::new(Mutex::new(Some(new_job(ScanTarget::Path(dir.clone())))));
+            let mut runner =
+                Runner::new(Arc::clone(&engine), storage.clone(), Arc::clone(&job), events.clone(), alerts.clone(), Default::default());
+            if by_hand {
+                runner = runner.client_only();
+            }
+            let ctx = engine.job_context(Arc::default()).await;
+            let plan = Plan::Path { root: dir.clone(), token: Arc::clone(&token) };
+            tokio::task::spawn_blocking(move || runner.run(&plan, &ctx)).await.unwrap();
+            let job = lock(&job).take().unwrap();
+            assert_eq!((job.state.clone(), job.total), (ScanJobState::Completed, Some(job.scanned + job.skipped)));
+            done.push(job);
+        }
+        drop(busy);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let names = |j: &ScanJobStatus| {
+            let mut n: Vec<_> = j.skipped_files.iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            n.sort();
+            n
+        };
+        let button = &done[0];
+        assert_eq!((button.scanned, button.skipped, button.findings_total), (3, 1, 1));
+        assert_eq!(button.findings[0].path, closed.join("bad.exe"));
+        assert_eq!(raised.recv().await.unwrap().severity, Severity::Critical);
+        assert_eq!(names(button), ["busy.txt"]);
+        assert_eq!(button.skipped_files[0].1, "занят системой или другой программой");
+        let by_hand = &done[1];
+        assert_eq!((by_hand.scanned, by_hand.findings_total), (0, 0));
+        assert_eq!(names(by_hand), ["busy.txt", "closed", "private.txt"]);
+    }
+
     #[test]
-    fn words_met_in_a_disk_image_are_not_a_threat() {
+    fn words_met_in_a_disk_image_or_memory_dump_are_not_a_threat() {
         let path = Path::new(r"D:\WSL\ext4.vhdx");
         assert!(archive::is_disk(b"vhdxfile...") && !archive::is_disk(b"MZ..."));
+        for dump in [b"PAGEDU64\x0F\0\0\0".as_slice(), b"PAGEDUMP", b"MDMP\x93\xA7\0\0"] {
+            assert!(archive::is_memory_dump(dump));
+        }
+        assert!(!archive::is_memory_dump(b"MZ...") && !archive::is_memory_dump(b"MDMP, text") && !archive::is_memory_dump(b"MDMP"));
         let verdict = coincidence(hit("elastic: Windows_Trojan_Kronos"));
         assert!(alert_for(path, &report(&[(ScanModule::Yara, verdict.clone())])).is_none());
         assert!(matches!(verdict, ModuleVerdict::Unusual { details, .. } if details.len() == 1));

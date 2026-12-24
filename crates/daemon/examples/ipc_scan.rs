@@ -47,6 +47,10 @@ fn print_job(j: &ScanJobStatus) {
     for (path, why) in &j.unchecked_archives {
         println!("  не полностью: {} — {why}", path.display());
     }
+    for (path, why) in &j.skipped_files {
+        println!("  пропущено: {} — {why}", path.display());
+    }
+    println!("  необычных: {}, названы {}", j.notes_total, j.notes.len());
     for (path, why) in &j.notes {
         println!("  необычное: {} — {why}", path.display());
     }
@@ -74,7 +78,7 @@ fn wait_job(pipe: &mut std::fs::File) -> anyhow::Result<()> {
                 println!("время: {:.1} с", started.elapsed().as_secs_f32());
                 return Ok(());
             }
-            println!("  … {:?} {} из {:?}", j.state, j.scanned, j.total);
+            println!("  … {:?} {} из {:?} (найдено {})", j.state, j.scanned, j.total, j.listed);
         }
     }
 }
@@ -116,6 +120,7 @@ fn main() -> anyhow::Result<()> {
             body(call(&mut pipe, 2, ClientRequest::StartScan { target })?)?;
             wait_job(&mut pipe)?;
         }
+        Some("cancel") => println!("{:?}", body(call(&mut pipe, 2, ClientRequest::CancelScan)?)?),
         Some("quarantine") => {
             let path = args.get(1).ok_or_else(|| anyhow::anyhow!("нужен путь"))?;
             println!("{:?}", body(call(&mut pipe, 2, ClientRequest::QuarantineFile { path: path.into(), alert_id: None })?)?);
@@ -145,6 +150,15 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        Some("history") => {
+            if let ResponseBody::ScanHistory(list) = body(call(&mut pipe, 2, ClientRequest::ListScanHistory)?)? {
+                for j in list {
+                    let took = j.finished_at.map_or(0, |t| (t.0 - j.started_at.0) / 1000);
+                    println!("== {} {:?}, {took} с", j.started_at.to_utc_string(), j.target);
+                    print_job(&j);
+                }
+            }
+        }
         Some("status") => {
             if let ResponseBody::Status(st) = body(call(&mut pipe, 2, ClientRequest::GetStatus)?)? {
                 println!("карантин: {}, VT: {:?}", st.quarantine_items, st.vt);
@@ -152,7 +166,7 @@ fn main() -> anyhow::Result<()> {
                 println!("изменений автозагрузки: {}, служба запущена: {}", st.baseline_changes, st.started_at.0);
             }
         }
-        _ => anyhow::bail!("команды: info | update-feeds | file | folder | quick | quarantine | qlist | restore | delete | vt | status | alerts"),
+        _ => anyhow::bail!("команды: info | update-feeds | file | folder | quick | full | cancel | quarantine | qlist | restore | delete | vt | status | history | alerts"),
     }
     Ok(())
 }
