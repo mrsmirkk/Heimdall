@@ -649,6 +649,21 @@ pub struct UiConfig {
     pub confirm_clear_history: bool,
     /// Язык интерфейса; по умолчанию — по языку Windows.
     pub language: crate::i18n::LanguagePref,
+    /// Прозрачность панелей.
+    pub glass: GlassMode,
+}
+
+/// Вид панелей интерфейса.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GlassMode {
+    /// Прозрачное стекло, если его умеет видеокарта.
+    #[default]
+    Clear,
+    /// Плотное: фон сквозь панели едва виден.
+    Dense,
+    /// Обычные непрозрачные панели.
+    Off,
 }
 
 impl Default for UiConfig {
@@ -661,6 +676,7 @@ impl Default for UiConfig {
             sidebar_collapsed: false,
             confirm_clear_history: true,
             language: crate::i18n::LanguagePref::System,
+            glass: GlassMode::Clear,
         }
     }
 }

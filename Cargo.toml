@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/daemon", "crates/ui"]
+exclude = ["vendor", "demos"]
 
 [workspace.package]
 version = "0.1.0"
@@ -66,6 +67,12 @@ futures = { version = "0.3", default-features = false, features = ["std", "async
 # Windows
 windows-service = "0.8"
 windows-sys = "0.101"
+
+# Копии двух частей GPUI 0.3.0 с добавленным стеклом (`Window::paint_glass`). Наши правки
+# помечены словом HEIMDALL.
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 
 [profile.release]
 lto = "thin"

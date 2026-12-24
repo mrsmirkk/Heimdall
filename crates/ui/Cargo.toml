@@ -16,6 +16,8 @@ path = "src/main.rs"
 default = []
 # Запуск образца в Песочнице Windows (.wsb) от имени пользователя.
 sandbox = []
+# Снимки экранов из скрытого окна на выдуманных данных: --shots <папка>.
+shots = ["gpui/test-support", "gpui_platform/test-support", "image/png"]
 
 [dependencies]
 heimdall-core.workspace = true
@@ -28,6 +30,9 @@ gpui_platform.workspace = true
 futures.workspace = true
 uuid.workspace = true
 sha2.workspace = true
+# Картинка фона под стеклом (та же версия и те же возможности, что уже есть в gpui).
+image = { version = "0.25", default-features = false }
+smallvec = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

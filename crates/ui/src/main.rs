@@ -15,10 +15,13 @@ mod app;
 mod config;
 mod firewall;
 mod format;
+mod glass;
 mod icons;
 mod ipc_client;
 #[cfg(windows)]
 mod setup;
+#[cfg(feature = "shots")]
+mod shots;
 #[cfg(all(feature = "sandbox", windows))]
 mod sandbox;
 #[cfg(windows)]
@@ -36,6 +39,14 @@ use theme::{Appearance, ThemeRegistry, BUILTIN_FAMILIES};
 fn main() {
     #[cfg(windows)]
     restrict_dll_search();
+    #[cfg(feature = "shots")]
+    {
+        let mut args = std::env::args().skip_while(|a| a != "--shots").skip(1);
+        if let Some(dir) = args.next() {
+            let (part, lang) = (args.next(), args.next());
+            return shots::take(dir.into(), part, lang.map(|l| heimdall_core::i18n::Lang::from_locale(&l)));
+        }
+    }
     let (cfg, cfg_error) = config::load();
     heimdall_core::i18n::set(cfg.language.resolve());
     if let Some(e) = cfg_error {

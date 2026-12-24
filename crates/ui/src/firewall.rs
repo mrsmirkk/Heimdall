@@ -43,6 +43,11 @@ pub struct FirewallState {
 }
 
 impl FirewallState {
+    #[cfg(feature = "shots")]
+    pub fn sample() -> Self {
+        Self { enabled: [true; 3], active: Profile::Private.bit() }
+    }
+
     pub fn enabled(&self, p: Profile) -> bool {
         self.enabled[p as usize]
     }

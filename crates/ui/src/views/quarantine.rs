@@ -87,7 +87,7 @@ fn entry_row(c: &ThemeColors, e: &QuarantineEntry, i: usize, cx: &Context<MainVi
         .items_start()
         .gap_3()
         .p_4()
-        .rounded(px(widgets::RADIUS_CARD - 2.))
+        .rounded(if c.glass { widgets::inset_radius(c) } else { px(widgets::RADIUS_CARD - 2.) })
         .bg(c.bg_base)
         .border_1()
         .border_color(c.border_subtle)

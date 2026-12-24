@@ -9,6 +9,7 @@ use heimdall_core::time::Timestamp;
 use super::MainView;
 use crate::app::{now, AppState, Screen, LOAD_HISTORY};
 use crate::firewall::Profile;
+use crate::glass::{self, Pane};
 use crate::icons::{icon, Icon};
 use crate::format;
 use crate::theme::ThemeColors;
@@ -30,7 +31,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .flex()
         .flex_col()
         .gap_4()
-        .child(hero(c, state, critical, warnings, now, narrow, cx))
+        .child(hero(state, critical, warnings, now, view.content_w, cx))
         .children(state.status.as_ref().map(|st| monitor_card(c, state, st, cx)))
         .children(state.status.as_ref().map(|st| tiles(c, state, st, now, if narrow { 2 } else { 3 }, cx)))
         .into_any_element()
@@ -67,7 +68,8 @@ fn run(act: Act, this: &mut MainView, cx: &mut Context<MainView>) {
 }
 
 /// Главный блок: общий вердикт по всем разделам, как «Безопасность с первого взгляда».
-fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now: Timestamp, narrow: bool, cx: &Context<MainView>) -> impl IntoElement {
+fn hero(state: &AppState, critical: usize, warnings: usize, now: Timestamp, width: f32, cx: &Context<MainView>) -> AnyElement {
+    let narrow = width < 720.;
     let feed_error = state.status.as_ref().is_some_and(|st| st.feeds.iter().any(|f| f.last_error.is_some()));
     let firewall_off = matches!(state.firewall, Some(Some(f)) if f.active_off());
     type Verdict = (Tone, Icon, &'static str, String, Option<(Icon, &'static str, Act)>);
@@ -133,6 +135,9 @@ fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now
             None,
         ),
     };
+    // На стекле главный блок лежит прямо на фоне, без карточки: и цвета у него — для фона.
+    let wall = widgets::wall_colors(cx);
+    let c = &wall;
     let color = tone.color(c);
     let meta = state.status.as_ref().map(|st| {
         let rt = if st.realtime.active() {
@@ -168,6 +173,9 @@ fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now
                 .child(div().text_sm().text_color(c.text_primary).child(text))
                 .children(meta.map(|m| div().pt_1().text_xs().text_color(c.text_muted).child(m))),
         );
+    if c.glass {
+        return glass_hero(c, state, summary, primary, color, narrow, cx);
+    }
     let buttons = div()
         .flex()
         .gap_2()
@@ -213,6 +221,65 @@ fn hero(c: &ThemeColors, state: &AppState, critical: usize, warnings: usize, now
                         .on_click(cx.listener(|this, _, _, cx| run(Act::UpdateFeeds, this, cx))),
                 ),
         )
+        .into_any_element()
+}
+
+/// Главный блок на стекле: вердикт и кнопки прямо на фоне, справа — круглая линза, которая
+/// запускает быструю проверку и показывает её ход.
+fn glass_hero(
+    c: &ThemeColors,
+    state: &AppState,
+    summary: gpui::Div,
+    primary: Option<(Icon, &'static str, Act)>,
+    color: crate::theme::Rgba,
+    narrow: bool,
+    cx: &Context<MainView>,
+) -> AnyElement {
+    let job = state.scan_job.as_ref().filter(|j| j.state.is_active());
+    let size = if narrow { 148. } else { 196. };
+    let share = job.map(widgets::scan_fraction);
+    let (big, small) = match (job, share) {
+        (Some(j), Some(p)) if j.total.is_some() => (format!("{:.0}%", p * 100.), t("Подробнее", "Details")),
+        (Some(_), _) => (t("Проверка", "Scanning").to_owned(), t("Подробнее", "Details")),
+        _ => (t("Проверить", "Scan").to_owned(), t("Быстрая проверка", "Quick scan")),
+    };
+    let lens = div()
+        .id("hero-scan")
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(4.))
+        .size(px(size))
+        .cursor_pointer()
+        .child(glass::round_lens(share, color.into(), c.accent.into()))
+        .child(div().text_size(px(size * if share.is_some() { 0.125 } else { 0.105 })).font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child(big))
+        .child(div().text_xs().text_color(c.text_muted).child(small))
+        .on_click(cx.listener(|this, _, _, cx| run(Act::QuickScan, this, cx)));
+    let buttons = div()
+        .flex()
+        .flex_wrap()
+        .gap_3()
+        .children(primary.map(|(ic, label, act)| {
+            widgets::wall_button(c, "hero-primary", ic, label, Tone::Accent).on_click(cx.listener(move |this, _, _, cx| run(act, this, cx)))
+        }))
+        .child(
+            widgets::wall_button(c, "hero-feeds", Icon::Refresh, t("Обновить базы", "Update databases"), Tone::Neutral)
+                .on_click(cx.listener(|this, _, _, cx| run(Act::UpdateFeeds, this, cx))),
+        );
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_6()
+        .pt_2()
+        .pb_4()
+        .pr_3()
+        .child(div().flex().flex_col().flex_1().min_w_0().gap_5().child(summary.flex_none()).child(buttons))
+        .child(lens)
+        .into_any_element()
 }
 
 /// Мониторинг в реальном времени: живой график загрузки и текущие цифры.
@@ -232,20 +299,10 @@ fn monitor_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, cx: &Conte
             .child(div().text_xs().text_color(c.text_muted).child(label))
     };
     let hover = c.border_subtle.mix(c.text_primary, 0.3);
-    let gridline = |top: f32| div().absolute().left_0().right_0().top(px(top)).h(px(1.)).bg(c.border_subtle.with_alpha(0.6));
+    let gridline = |top: f32| div().absolute().left_0().right_0().top(px(top)).h(px(1.)).bg(c.border_subtle.fade(0.6));
     let chart_h = 112.;
 
-    div()
-        .id("monitor")
-        .flex()
-        .flex_col()
-        .gap_4()
-        .p_5()
-        .rounded(px(widgets::RADIUS_CARD))
-        .bg(c.bg_surface)
-        .border_1()
-        .border_color(c.border_subtle)
-        .shadow_xs()
+    widgets::surface(div().id("monitor").flex().flex_col().gap_4().p_5(), c, Pane::Link)
         .cursor_pointer()
         .hover(move |s| s.border_color(hover))
         .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.navigate(Screen::Processes, cx))))
@@ -434,22 +491,12 @@ fn scan_when(job: &ScanJobStatus, now: Timestamp) -> String {
 
 fn tile(c: &ThemeColors, a: Area, cx: &Context<MainView>) -> impl IntoElement {
     let hover = c.border_subtle.mix(c.text_primary, 0.3);
-    let hover_bg = c.bg_hover();
+    let (hover_bg, glass) = (c.bg_hover(), c.glass);
     let screen = a.screen;
-    div()
-        .id(SharedString::from(format!("tile-{}", a.title)))
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_5()
-        .min_h(px(168.))
-        .rounded(px(widgets::RADIUS_CARD))
-        .bg(c.bg_surface)
-        .border_1()
-        .border_color(c.border_subtle)
-        .shadow_xs()
+    let tile = div().id(SharedString::from(format!("tile-{}", a.title))).flex().flex_col().gap_3().p_5().min_h(px(168.));
+    widgets::surface(tile, c, Pane::Link)
         .cursor_pointer()
-        .hover(move |s| s.border_color(hover).bg(hover_bg))
+        .hover(move |s| if glass { s } else { s.border_color(hover).bg(hover_bg) })
         .child(
             div()
                 .flex()

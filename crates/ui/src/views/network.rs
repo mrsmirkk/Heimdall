@@ -46,16 +46,18 @@ fn blockable(ip: IpAddr) -> bool {
 }
 
 pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
-    let tabs = widgets::segmented(c)
+    // Переключатель лежит прямо на фоне, а не в карточке.
+    let wall = &widgets::wall_colors(cx);
+    let tabs = widgets::segmented(wall, "network-tabs")
         .child(
-            widgets::segment(c, "tab-conn", tr!("Соединения ({})", "Connections ({})", state.connections.len()), view.network_tab == Tab::Connections)
+            widgets::segment(wall, "tab-conn", tr!("Соединения ({})", "Connections ({})", state.connections.len()), view.network_tab == Tab::Connections)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.network_tab = Tab::Connections;
                     cx.notify();
                 })),
         )
         .child(
-            widgets::segment(c, "tab-rules", tr!("Правила фаервола ({})", "Firewall rules ({})", state.rules.len()), view.network_tab == Tab::Rules)
+            widgets::segment(wall, "tab-rules", tr!("Правила фаервола ({})", "Firewall rules ({})", state.rules.len()), view.network_tab == Tab::Rules)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.network_tab = Tab::Rules;
                     cx.notify();
@@ -174,7 +176,7 @@ fn connections(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
                         .pr(px(widgets::SCROLLBAR_GUTTER))
                         .text_sm()
                         .border_b_1()
-                        .border_color(c.border_subtle.with_alpha(0.5))
+                        .border_color(c.border_subtle.fade(0.5))
                         .hover(|s| s.bg(c.bg_hover()))
                         .child(div().w(px(name_w)).flex_shrink_0().truncate().font_weight(gpui::FontWeight::MEDIUM).child(name))
                         .child(div().w(px(44.)).flex_shrink_0().text_color(c.text_muted).child(format::protocol(n.protocol)))
@@ -209,14 +211,14 @@ fn connections(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<
         }),
     );
 
-    widgets::card(c)
+    widgets::table_card(c)
         .flex_1()
         .min_h_0()
-        .p_0()
-        .gap_0()
         .child(
             widgets::table_header(c)
                 .border_t_0()
+                // Шапка — у самого верха карточки: на стекле полоса вылезла бы за скругление.
+                .when(c.glass, |d| d.bg(gpui::transparent_black()).h(px(40.)))
                 .child(header(t("Процесс", "Process"), Some(name_w)))
                 .child(header(t("Прот.", "Proto"), Some(44.)))
                 .when(show_local, |d| d.child(header(t("Локальный адрес", "Local address"), Some(190.))))

@@ -61,6 +61,12 @@ impl IpcClient {
         (Self { requests: req_tx }, ev_rx)
     }
 
+    /// Клиент без службы: на любой запрос — «нет связи».
+    #[cfg(feature = "shots")]
+    pub fn offline() -> Self {
+        Self { requests: std_mpsc::channel().0 }
+    }
+
     /// Отправляет запрос; результат — future, которую можно ждать в задаче GPUI.
     pub fn request(&self, request: ClientRequest) -> oneshot::Receiver<Result<ResponseBody, ClientError>> {
         let (tx, rx) = oneshot::channel();

@@ -115,7 +115,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
     let items = state.autorun.as_deref().unwrap_or_default();
     let changes = state.baseline.len();
 
-    let mut tabs = widgets::segmented(c);
+    let mut tabs = widgets::segmented(c, "autorun-tabs");
     for (tab, label) in [(Tab::Entries, tr!("Записи · {}", "Entries · {}", items.len())), (Tab::History, tr!("История изменений · {changes}", "Change history · {changes}"))] {
         tabs = tabs.child(widgets::segment(c, SharedString::from(format!("autorun-tab-{tab:?}")), label, ui.tab == tab).on_click(
             cx.listener(move |this, _, _, cx| {
@@ -161,7 +161,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         }
     };
 
-    let table = widgets::card(c).flex_1().min_w_0().min_h_0().p_0().gap_0().child(header).child(body);
+    let table = widgets::table_card(c).flex_1().min_w_0().min_h_0().child(header).child(body);
     let selected = (ui.tab == Tab::Entries)
         .then(|| ui.selected.as_ref().and_then(|k| items.iter().find(|i| &i.entry.key() == k)))
         .flatten();
@@ -189,7 +189,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
 
 fn entries(ui: &AutorunUi, c: &ThemeColors, state: &AppState, items: &[AutorunItem], cx: &Context<MainView>) -> AnyElement {
     let filter = ui.filter;
-    let mut filters = widgets::segmented(c);
+    let mut filters = widgets::segmented(c, "autorun-filters");
     for f in Filter::ALL {
         let n = items.iter().filter(|i| f.accepts(i)).count();
         if f == Filter::Missing && n == 0 {
@@ -330,7 +330,7 @@ fn entry_row(ui: &AutorunUi, c: &ThemeColors, i: &AutorunItem, ix: usize, select
         .pr(px(SCROLLBAR_GUTTER))
         .cursor_pointer()
         .border_b_1()
-        .border_color(c.border_subtle.with_alpha(0.5))
+        .border_color(c.border_subtle.fade(0.5))
         .when(selected, |d| d.bg(c.bg_selected()))
         .when(!selected, |d| d.hover(move |s| s.bg(hover)))
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -428,7 +428,7 @@ fn details_panel(ui: &AutorunUi, c: &ThemeColors, state: &AppState, i: &AutorunI
                     .flex()
                     .gap_2()
                     .p_3()
-                    .rounded_md()
+                    .rounded(widgets::inset_radius(c))
                     .bg(c.status_warn.with_alpha(0.1))
                     .child(icon(Icon::AlertTriangle, 16., c.status_warn))
                     .child(div().flex_1().min_w_0().text_xs().text_color(c.text_primary).child(
@@ -594,8 +594,8 @@ fn diff_row(c: &ThemeColors, d: &BaselineDiff, now: heimdall_core::time::Timesta
         .flex_col()
         .gap_1()
         .p_3()
-        .rounded_md()
-        .bg(c.bg_surface)
+        .rounded(widgets::inset_radius(c))
+        .bg(if c.glass { c.bg_base } else { c.bg_surface })
         .border_1()
         .border_color(c.border_subtle)
         .child(

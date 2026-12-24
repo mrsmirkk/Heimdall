@@ -1,0 +1,631 @@
+//! `heimdall --shots <папка>` (сборка с `--features shots`): снимки всех экранов из скрытого
+//! окна на выдуманных данных. Со службой не связывается, настройки пользователя не читает и
+//! не пишет — нужен, чтобы сравнить вид в разных темах и размерах.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui::{App, AppContext as _, AsyncApp, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, WindowBounds, WindowHandle, WindowOptions, point, px, size};
+use heimdall_core::alert::{AlertAction, AlertKind, DedupKey, SecurityAlert, Severity};
+use heimdall_core::baseline::{AutorunEntry, AutorunItem, AutorunLocation, BaselineDiff};
+use heimdall_core::config::{DaemonConfig, GlassMode, UiConfig};
+use heimdall_core::i18n::{self, Lang, t};
+use heimdall_core::health::{BatteryHealth, DeviceHealth, DeviceReport, DiskBus, DiskHealth, DiskMedia, KernelIntegrity, SmartData, SmartSource};
+use heimdall_core::ipc::{DaemonResourceUsage, DaemonStatus, FeedStatus, FilesIntegrity, FirewallRuleInfo, FirewallRuleOrigin, ProcessDetails, ProcessEventSource, ProcessRow, RealtimeStatus, SelfProtectionStatus, VtStatus};
+use heimdall_core::network::{ConnectionState, NetworkEvent, Protocol};
+use heimdall_core::process::{ProcessInfo, SignatureStatus};
+use heimdall_core::quarantine::QuarantineEntry;
+use heimdall_core::scan::{ModuleState, ScanJobState, ScanJobStatus, ScanModule, ScanTarget, ScannerModuleInfo};
+use heimdall_core::scoring::{RiskAssessment, RiskLevel, RuleCategory, RuleHit};
+use heimdall_core::theme::{ThemeFamily, ThemeMode};
+use heimdall_core::time::Timestamp;
+use heimdall_core::Sha256;
+use uuid::Uuid;
+
+use crate::app::{AppState, Connection, LoadSample, Screen};
+use crate::glass::Color;
+use crate::theme::ThemeRegistry;
+use crate::views::{Confirm, MainView};
+
+struct Tour<'a> {
+    window: WindowHandle<MainView>,
+    state: Entity<AppState>,
+    cx: &'a mut AsyncApp,
+    dir: PathBuf,
+}
+
+impl Tour<'_> {
+    fn frame(&mut self, event: Option<PlatformInput>) {
+        let handle: gpui::AnyWindowHandle = self.window.into();
+        if let Some(event) = event {
+            handle.update(self.cx, |_, window, cx| _ = window.dispatch_event(event, cx)).expect("окно открыто");
+        }
+        handle
+            .update(self.cx, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("окно открыто");
+    }
+
+    fn point_at(&mut self, x: f32, y: f32) {
+        self.frame(Some(PlatformInput::MouseMove(MouseMoveEvent { position: point(px(x), px(y)), pressed_button: None, modifiers: Modifiers::default() })));
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        let (position, button, modifiers) = (point(px(x), px(y)), MouseButton::Left, Modifiers::default());
+        self.point_at(x, y);
+        self.frame(Some(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false })));
+        self.frame(Some(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 })));
+        self.point_at(1.0, 1.0);
+    }
+
+    fn wheel(&mut self, x: f32, y: f32, down: f32) {
+        self.point_at(x, y);
+        let delta = gpui::ScrollDelta::Pixels(point(px(0.0), px(-down)));
+        self.frame(Some(PlatformInput::Scroll(gpui::ScrollEvent { position: point(px(x), px(y)), delta, ..Default::default() })));
+    }
+
+    /// Ждёт по настоящим часам: пружины и фон считают время сами.
+    async fn wait(&mut self, ms: u64) {
+        let until = std::time::Instant::now() + Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            self.frame(None);
+            self.cx.background_executor().timer(Duration::from_millis(8)).await;
+        }
+    }
+
+    fn state<R>(&mut self, f: impl FnOnce(&mut AppState) -> R) -> R {
+        self.state.update(self.cx, |s, cx| {
+            let r = f(s);
+            cx.notify();
+            r
+        })
+    }
+
+    async fn size(&mut self, w: f32, h: f32) {
+        self.window.update(self.cx, |_, window, _| window.resize(size(px(w), px(h)))).expect("окно открыто");
+        self.wait(500).await;
+    }
+
+    fn picture(&mut self) -> image::RgbaImage {
+        self.window.update(self.cx, |_, window, _| window.render_to_image()).expect("окно открыто").expect("снимок")
+    }
+
+    async fn shot(&mut self, name: &str) {
+        self.wait(350).await;
+        let image = self.picture();
+        image.save(self.dir.join(format!("{name}.png"))).expect("запись снимка");
+    }
+
+    async fn screens(&mut self, prefix: &str) {
+        for (i, screen) in Screen::ALL.into_iter().enumerate() {
+            self.state(|s| s.screen = screen);
+            self.shot(&format!("{prefix}-{i:02}-{screen:?}")).await;
+        }
+    }
+
+    async fn states(&mut self) {
+        self.screens("a").await;
+
+        // Состояния поверх экранов.
+        self.state(|s| {
+            s.screen = Screen::Processes;
+            s.selected_pid = Some(7312);
+            s.details = Some(details());
+        });
+        self.shot("b-details").await;
+        // Вопрос поверх списка, затем строка под указателем.
+        self.window
+            .update(self.cx, |v, _, cx| {
+                v.confirm = Some(Confirm::Kill { pid: 7312, name: "updater.exe".into(), alert_id: None });
+                cx.notify();
+            })
+            .expect("окно открыто");
+        self.wait(130).await;
+        self.picture().save(self.dir.join("b-confirm-rising.png")).expect("запись снимка");
+        self.wait(700).await;
+        self.shot("b-confirm").await;
+        self.window.update(self.cx, |v, _, _| v.confirm = None).expect("окно открыто");
+        self.wait(700).await;
+        self.state(|s| s.set_notice(t("Процесс завершён", "Process ended"), false));
+        self.wheel(450.0, 500.0, 60.0);
+        self.shot("b-scrolled-details").await;
+        self.state(|s| s.notice = None);
+        self.state(|s| (s.selected_pid, s.details, s.ui_config.theme.mode) = (None, None, ThemeMode::Light));
+        self.wait(350).await;
+        self.wheel(560.0, 360.0, 175.0);
+        self.wait(100).await;
+        let image = self.picture();
+        image.save(self.dir.join("b-hover.png")).expect("запись снимка");
+        self.state(|s| s.ui_config.theme.mode = ThemeMode::Dark);
+        self.shot("b-scrolled").await;
+        self.wheel(560.0, 360.0, -900.0);
+        self.state(|s| (s.selected_pid, s.details, s.screen) = (None, None, Screen::Overview));
+        self.state(|s| s.scan_job = Some(job(ScanJobState::Running, 63_000)));
+        self.shot("b-scan").await;
+        self.state(|s| (s.scan_job, s.connection) = (None, Connection::Offline));
+        self.shot("b-offline").await;
+        self.state(|s| s.connection = Connection::Online { daemon_version: "0.1.0".into() });
+
+        self.state(|s| s.screen = Screen::Events);
+        self.wait(350).await;
+        self.click(498.0, 179.0);
+        self.shot("b-dialog").await;
+        self.click(1170.0, 750.0);
+        self.wait(100).await;
+        self.state(|s| s.screen = Screen::Settings);
+        for (i, down) in [560.0, 560.0, 560.0, 560.0].into_iter().enumerate() {
+            self.wheel(700.0, 400.0, down);
+            self.shot(&format!("b-settings-{i}")).await;
+        }
+
+        // Бегунок меню и выключатель в движении.
+        self.click(120.0, 330.0);
+        self.shot("b-after-click").await;
+    }
+
+    fn ask(&mut self, q: Confirm) {
+        self.window
+            .update(self.cx, |v, _, cx| {
+                v.confirm = Some(q);
+                cx.notify();
+            })
+            .expect("окно открыто");
+    }
+
+    fn asking(&mut self) -> bool {
+        self.window.update(self.cx, |v, _, _| v.confirm.is_some()).expect("окно открыто")
+    }
+
+    /// Насколько прокручен список процессов.
+    fn scrolled(&mut self) -> f32 {
+        self.window.update(self.cx, |v, _, _| -f32::from(v.process_scroll.handle.0.borrow().base_handle.offset().y)).expect("окно открыто")
+    }
+
+    fn drag(&mut self, x: f32, from: f32, to: f32) {
+        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+        self.point_at(x, from);
+        self.frame(Some(PlatformInput::MouseDown(MouseDownEvent { button, position: point(px(x), px(from)), modifiers, click_count: 1, first_mouse: false })));
+        self.frame(Some(PlatformInput::MouseMove(MouseMoveEvent { position: point(px(x), px(to)), pressed_button: Some(button), modifiers })));
+        self.frame(Some(PlatformInput::MouseUp(MouseUpEvent { button, position: point(px(x), px(to)), modifiers, click_count: 1 })));
+    }
+
+    /// Поведение вопроса и парящей панели: мышь и клавиши — как у пользователя.
+    async fn behavior(&mut self) {
+        self.state(|s| s.screen = Screen::Processes);
+        self.wait(400).await;
+        let kill = || Confirm::Kill { pid: 7312, name: "updater.exe".into(), alert_id: None };
+        // Середина окна 590, ручка вопроса — y = 563, кнопка отмены — (482, 710).
+        self.ask(kill());
+        self.wait(900).await;
+        self.drag(590.0, 563.0, 580.0);
+        assert!(self.asking(), "закрылось от лёгкого движения");
+        self.wait(500).await;
+        self.click(590.0, 620.0);
+        assert!(self.asking(), "закрылось от щелчка по самому окну");
+        self.drag(590.0, 563.0, 700.0);
+        assert!(!self.asking(), "не закрылось, когда стянули вниз");
+        self.wait(700).await;
+        for close in ["cancel", "outside", "escape"] {
+            self.ask(kill());
+            self.wait(900).await;
+            match close {
+                "cancel" => self.click(482.0, 710.0),
+                "outside" => self.click(900.0, 300.0),
+                _ => self.frame(Some(PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse("escape").expect("клавиша"), is_held: false, prefer_character_input: false }))),
+            }
+            assert!(!self.asking(), "не закрылось: {close}");
+            assert_eq!(self.state(|s| s.selected_pid), None, "щелчок прошёл сквозь вопрос: {close}");
+            self.wait(700).await;
+        }
+
+        // Колесо над панелью крутит список, щелчок сквозь неё не проходит.
+        self.wheel(450.0, 172.0, 150.0);
+        self.wait(100).await;
+        assert!((self.scrolled() - 150.0).abs() < 1.0, "колесо над панелью: {}", self.scrolled());
+        self.click(690.0, 172.0);
+        assert_eq!(self.state(|s| s.selected_pid), None, "щелчок прошёл сквозь панель");
+        self.click(400.0, 300.0);
+        assert!(self.state(|s| s.selected_pid).is_some(), "строка не выбирается");
+        self.state(|s| s.selected_pid = None);
+        // Другой уровень риска показывается с начала.
+        self.click(790.0, 133.0);
+        self.wait(400).await;
+        assert_eq!(self.scrolled(), 0.0, "после фильтра");
+        self.shot("c-few").await;
+        self.click(1085.0, 133.0);
+        self.wheel(450.0, 400.0, 9000.0);
+        self.shot("c-end").await;
+        self.wheel(450.0, 400.0, -9000.0);
+        self.click(726.0, 133.0);
+
+        // Длинные тексты, в том числе в самом маленьком окне.
+        let path = std::path::PathBuf::from(r"C:\Users\user\AppData\Local\Programs\Example Software\Updates\2026-12-25\packages\example-software-updater-setup.exe");
+        let mut entry = autorun("ExampleSync", 0, None, false, false).entry;
+        entry.command = format!("\"{}\" --background --config \"{}\"", path.display(), path.display());
+        let questions = [
+            ("autorun", Confirm::DeleteAutorun { entry: Box::new(entry) }),
+            ("quarantine", Confirm::Quarantine { path: path.clone(), alert_id: None }),
+            ("upload", Confirm::VtSubmit { path }),
+            ("baseline", Confirm::AcceptBaseline { changes: 13 }),
+        ];
+        for (w, h, size) in [(1180.0, 760.0, "l"), (720.0, 520.0, "s")] {
+            self.size(w, h).await;
+            for (name, q) in &questions {
+                self.ask(q.clone());
+                self.wait(900).await;
+                self.shot(&format!("c-{size}-{name}")).await;
+            }
+            self.window.update(self.cx, |v, _, _| v.confirm = None).expect("окно открыто");
+            self.wait(700).await;
+        }
+        self.state(|s| s.ui_config.glass = GlassMode::Off);
+        self.ask(kill());
+        self.wait(900).await;
+        self.wheel(300.0, 100.0, 60.0);
+        self.shot("c-solid").await;
+        self.window.update(self.cx, |v, _, _| v.confirm = None).expect("окно открыто");
+        self.state(|s| s.ui_config.glass = GlassMode::Clear);
+        self.size(1180.0, 760.0).await;
+    }
+
+    async fn sizes(&mut self) {
+        for (w, h, name) in [(720.0, 520.0, "s"), (980.0, 640.0, "m"), (1900.0, 1000.0, "l")] {
+            self.size(w, h).await;
+            self.screens(name).await;
+        }
+        self.size(1180.0, 760.0).await;
+    }
+
+    async fn solid(&mut self) {
+        self.state(|s| s.ui_config.glass = GlassMode::Dense);
+        for screen in [Screen::Overview, Screen::Processes, Screen::Settings] {
+            self.state(|s| s.screen = screen);
+            self.shot(&format!("dense-{screen:?}")).await;
+        }
+        self.state(|s| s.ui_config.glass = GlassMode::Off);
+        self.screens("solid").await;
+        // Видеокарта отказалась от стекла: тот же вид и пояснение в настройках.
+        self.state(|s| (s.ui_config.glass, s.screen) = (GlassMode::Clear, Screen::Settings));
+        gpui::set_glass_ready(false);
+        self.wheel(700.0, 400.0, 560.0);
+        self.shot("no-glass").await;
+        assert!(!self.cx.update(|cx| crate::widgets::colors(cx).glass), "стекло осталось включённым");
+        gpui::set_glass_ready(true);
+        self.state(|s| s.ui_config.glass = GlassMode::Clear);
+    }
+
+    async fn themes(&mut self) {
+        // Все темы: главная и процессы на одном листе.
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let mut sheet = image::RgbaImage::new(4 * 600, 7 * 390);
+            for (i, family) in ThemeFamily::ALL.into_iter().enumerate() {
+                self.state(|s| (s.ui_config.theme.family, s.ui_config.theme.mode) = (family, mode));
+                for (k, screen) in [Screen::Overview, Screen::Processes].into_iter().enumerate() {
+                    self.state(|s| s.screen = screen);
+                    self.wait(450).await;
+                    let small = image::imageops::resize(&self.picture(), 590, 380, image::imageops::FilterType::Triangle);
+                    image::imageops::replace(&mut sheet, &small, ((i % 2 * 2 + k) * 600) as i64, (i / 2 * 390) as i64);
+                }
+            }
+            sheet.save(self.dir.join(format!("themes-{mode:?}.png"))).expect("запись снимка");
+        }
+    }
+}
+
+/// `part` — только часть снимков: `icons`, `states`, `behavior`, `sizes`, `solid` или `themes`. Части можно
+/// снимать одновременно. Язык, если не указан, — как у клиента: по языку Windows.
+pub fn take(dir: PathBuf, part: Option<String>, lang: Option<Lang>) {
+    // `live` — видимое окно для замера нагрузки, данные меняются раз в две секунды;
+    // `live-solid` — то же без стекла, `live-still` — данные не меняются.
+    let live = part.as_deref().is_some_and(|p| p.starts_with("live"));
+    let (solid, still) = (part.as_deref() == Some("live-solid"), part.as_deref() == Some("live-still"));
+    let want = move |name: &str| part.as_deref().is_none_or(|p| p == name);
+    std::fs::create_dir_all(&dir).expect("папка снимков");
+    i18n::set(lang.unwrap_or_else(|| i18n::detect_system(true)));
+    gpui_platform::application().with_assets(crate::icons::Assets).run(move |cx: &mut App| {
+        let state = cx.new(|_| sample());
+        let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
+        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), show: live, focus: false, ..Default::default() };
+        let opening = cx.open_window(options, {
+            let state = state.clone();
+            move |window, cx| cx.new(|cx| MainView::new(state, window, cx))
+        });
+        let icons = cx.open_window(WindowOptions { show: false, focus: false, ..Default::default() }, |_, cx| cx.new(|_| IconSheet));
+        cx.spawn(async move |cx| {
+            let icons = icons.await.expect("окно");
+            icons.update(cx, |_, window, _| window.resize(size(px(1180.0), px(760.0)))).expect("окно открыто");
+            let window = opening.await.expect("окно");
+            let mut t = Tour { window, state, cx, dir };
+            if live {
+                if solid {
+                    t.state(|s| s.ui_config.glass = GlassMode::Off);
+                }
+                if still {
+                    return;
+                }
+                loop {
+                    t.cx.background_executor().timer(Duration::from_secs(2)).await;
+                    t.state(|s| s.load.rotate_left(1));
+                }
+            }
+            t.size(1180.0, 760.0).await;
+            if want("icons") {
+                t.cx.background_executor().timer(Duration::from_millis(300)).await;
+                gpui::AnyWindowHandle::from(icons).update(t.cx, |_, window, cx| window.draw(cx).clear(cx)).expect("окно открыто");
+                let image = icons.update(t.cx, |_, window, _| window.render_to_image()).expect("окно открыто").expect("снимок");
+                image.save(t.dir.join("icons.png")).expect("запись снимка");
+            }
+            if want("states") {
+                t.states().await;
+            }
+            if want("behavior") {
+                t.behavior().await;
+            }
+            if want("sizes") {
+                t.sizes().await;
+            }
+            if want("solid") {
+                t.solid().await;
+            }
+            if want("themes") {
+                t.themes().await;
+            }
+            t.cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
+
+fn ago(minutes: u64) -> Timestamp {
+    Timestamp::from_millis(Timestamp::now().as_millis() - minutes as i64 * 60_000)
+}
+
+fn hash(n: u8) -> Sha256 {
+    Sha256::from_slice(&[n.wrapping_mul(37).wrapping_add(11); 32]).expect("32 байта")
+}
+
+fn signed(by: &str) -> SignatureStatus {
+    SignatureStatus::Valid { signer: by.into() }
+}
+
+fn job(state: ScanJobState, scanned: u64) -> ScanJobStatus {
+    let active = state.is_active();
+    ScanJobStatus {
+        id: Uuid::new_v4(),
+        target: ScanTarget::Quick,
+        state,
+        started_at: ago(4),
+        finished_at: (!active).then(|| ago(3)),
+        scanned,
+        total: Some(98_000),
+        listed: 98_000,
+        skipped: 12,
+        skipped_files: vec![(r"C:\ProgramData\Example\lock.db".into(), t("файл занят", "File is in use").into())],
+        current: active.then(|| r"C:\Program Files\Example\bin\library.dll".into()),
+        findings: Vec::new(),
+        findings_total: 0,
+        unchecked_archives: vec![(r"D:\Archive\backup.7z".into(), t("архив защищён паролем", "The archive is password protected").into())],
+        unchecked_total: 1,
+        notes: Vec::new(),
+        notes_total: 0,
+        inside: 2_400,
+        unchanged: 41_000,
+        genuine: 18_000,
+    }
+}
+
+fn process(pid: u32, name: &str, signer: Option<&str>, cpu: f32, mb: u64, connections: u32, risk: u32) -> ProcessRow {
+    let mut info = ProcessInfo::new(pid, name);
+    info.exe_path = Some(format!(r"C:\Program Files\{}\{name}", name.trim_end_matches(".exe")).into());
+    info.user = Some(r"PC\user".into());
+    info.started_at = Some(ago(95));
+    info.cpu_percent = cpu;
+    info.memory_bytes = mb << 20;
+    info.thread_count = 24;
+    info.signature = signer.map_or(SignatureStatus::Unsigned, signed);
+    info.sha256 = Some(hash(pid as u8));
+    info.net_rx_bps = connections as u64 * 21_000;
+    info.net_tx_bps = connections as u64 * 3_000;
+    ProcessRow { info, connection_count: connections, risk_score: risk }
+}
+
+fn connection(pid: u32, remote: &str, port: u16, host: Option<&str>) -> NetworkEvent {
+    NetworkEvent {
+        pid,
+        protocol: Protocol::Tcp,
+        local: "192.0.2.10:50123".parse().expect("адрес"),
+        remote: Some(format!("{remote}:{port}").parse().expect("адрес")),
+        state: ConnectionState::Established,
+        first_seen: ago(7),
+        remote_host: host.map(Into::into),
+    }
+}
+
+fn details() -> ProcessDetails {
+    let mut info = process(7312, "updater.exe", None, 34.0, 212, 2, 85).info;
+    info.exe_path = Some(r"C:\Users\user\AppData\Local\Temp\updater.exe".into());
+    info.cmdline = Some(r"updater.exe --pool stratum+tcp://198.51.100.7:3333 --threads 6".into());
+    ProcessDetails {
+        info,
+        connections: vec![connection(7312, "198.51.100.7", 3333, None), connection(7312, "203.0.113.20", 443, Some("cdn.example.net"))],
+        assessment: RiskAssessment {
+            pid: 7312,
+            total: 85,
+            level: RiskLevel::Critical,
+            hits: vec![
+                RuleHit::new("path.temp", RuleCategory::Masquerade, 30, t("Запущен из временной папки", "Started from a temporary folder")),
+                RuleHit::new("sig.none", RuleCategory::Signature, 20, t("Нет цифровой подписи", "No digital signature")),
+                RuleHit::new("net.pool", RuleCategory::ThreatIntel, 35, t("Соединение с адресом из списка угроз", "Connection to an address on a threat list")),
+            ],
+            miner: None,
+        },
+        scan: None,
+        vt: None,
+    }
+}
+
+fn autorun(name: &str, class: usize, signer: Option<&str>, disabled: bool, missing: bool) -> AutorunItem {
+    let location = match class {
+        0 => AutorunLocation::Registry { key: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into() },
+        1 => AutorunLocation::StartupFolder { path: r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp".into() },
+        2 => AutorunLocation::ScheduledTask,
+        _ => AutorunLocation::Service,
+    };
+    let path = format!(r"C:\Program Files\{name}\{name}.exe");
+    AutorunItem {
+        entry: AutorunEntry {
+            location,
+            name: name.into(),
+            command: format!("\"{path}\" --background"),
+            image_path: Some(path),
+            sha256: None,
+            signature: signer.map_or(SignatureStatus::Unsigned, signed),
+            disabled,
+        },
+        missing,
+        owner_sid: None,
+    }
+}
+
+fn sample() -> AppState {
+    let mut s = AppState::offline(UiConfig::default(), ThemeRegistry::default());
+    s.connection = Connection::Online { daemon_version: "0.1.0".into() };
+    let config = DaemonConfig::default();
+    s.status = Some(DaemonStatus {
+        daemon_version: "0.1.0".into(),
+        protection_active: true,
+        started_at: ago(600),
+        resources: DaemonResourceUsage { cpu_percent: 0.4, memory_bytes: 96 << 20, disk_bytes: 210 << 20 },
+        feeds: config
+            .feeds
+            .sources
+            .iter()
+            .map(|f| FeedStatus { source_id: f.id.clone(), last_success: Some(ago(42)), last_checked: Some(ago(42)), item_count: 12_430, last_error: None })
+            .collect(),
+        unacknowledged_alerts: 2,
+        baseline_changes: 1,
+        quarantine_items: 2,
+        vt: VtStatus::default(),
+        realtime: RealtimeStatus { enabled: true, process_events: Some(ProcessEventSource::Etw), watched_folders: 6, files_scanned: 18_204, threats: 1, last_detection: Some(ago(130)), problems: Vec::new() },
+        self_protection: SelfProtectionStatus { enabled: true, supported: true, service_locked: true, process_locked: true, files: FilesIntegrity::Ok, ..Default::default() },
+    });
+    s.daemon_config = Some(config);
+
+    let alert = |severity, kind, title: &str, text: &str, minutes, read| {
+        let mut a = SecurityAlert::new(severity, kind, title, DedupKey::Custom(title.into()), ago(minutes));
+        a.details = text.into();
+        a.acknowledged = read;
+        a
+    };
+    s.alerts = vec![
+        alert(Severity::Warning, AlertKind::MaliciousConnection, t("updater.exe соединяется с адресом из списка угроз", "updater.exe connects to an address on a threat list"), t("198.51.100.7:3333 · список «Feodo Tracker»", "198.51.100.7:3333 · Feodo Tracker list"), 3, false),
+        alert(Severity::Warning, AlertKind::AutorunChanged, t("Новая программа в автозагрузке", "New program at startup"), t("ExampleSync добавлена в HKCU\\…\\Run", "ExampleSync was added to HKCU\\…\\Run"), 48, false),
+        alert(Severity::Critical, AlertKind::YaraMatch, t("Файл помещён в карантин", "File moved to quarantine"), r"C:\Users\user\Downloads\setup_free.exe", 130, true),
+        alert(Severity::Info, AlertKind::FeedUpdate, t("Базы обновлены", "Databases updated"), t("Добавлено 312 записей", "312 entries added"), 200, true),
+        alert(Severity::Info, AlertKind::DeviceHealth, t("Диск в порядке", "The disk is healthy"), t("Ресурс 97 %, 41 °C", "97% life left, 41 °C"), 700, true),
+        alert(Severity::Warning, AlertKind::SelfProtection, t("Попытка остановить службу", "Attempt to stop the service"), t("Запрос отклонён", "The request was denied"), 1500, true),
+    ];
+    for (action, i) in [(AlertAction::Kill, 0), (AlertAction::Block, 0), (AlertAction::Allow, 1)] {
+        s.alerts[i].actions.push(action);
+    }
+    s.alerts[0].pid = Some(7312);
+    s.selected_alert = Some(s.alerts[0].id);
+
+    s.processes = vec![process(7312, "updater.exe", None, 34.0, 212, 2, 85), process(5120, "example-sync.exe", None, 1.2, 88, 1, 35)];
+    let names = ["browser", "editor", "mail", "player", "terminal", "notes", "messenger", "cloud", "printer", "audio", "search", "widgets", "indexer", "runtime", "shell", "input"];
+    for (i, name) in names.into_iter().enumerate() {
+        let signer = ["Example Software Ltd.", "Microsoft Windows", "Sample Media GmbH", "Microsoft Corporation"][i % 4];
+        s.processes.push(process(1200 + i as u32 * 164, &format!("{name}.exe"), Some(signer), 11.0 / (i * i + 1) as f32, 1900 / (i as u64 * 2 + 1), (i as u32 * 5) % 7, if i == 3 { 15 } else { 0 }));
+    }
+    s.processes[7].info.signature = SignatureStatus::Invalid { reason: String::new() };
+    s.processes[9].info.signature = SignatureStatus::Unknown;
+    s.load = (0..90)
+        .map(|i| {
+            let t = i as f32;
+            LoadSample { cpu: 22.0 + 12.0 * (t * 0.21).sin() + 7.0 * (t * 0.57).cos(), processes: 240 + (i as u32 % 9), connections: 40 + (i as u32 * 7) % 23 }
+        })
+        .collect();
+
+    s.connections = vec![connection(7312, "198.51.100.7", 3333, None), connection(1200, "203.0.113.20", 443, Some("cdn.example.net")), connection(1364, "203.0.113.44", 443, Some("api.example.com"))];
+    s.connections.extend((0..14).map(|i| connection(1200 + (i % 8) * 164, &format!("203.0.113.{}", 60 + i), 443, Some("example.org"))));
+    s.rules = vec![FirewallRuleInfo { remote: "198.51.100.0".parse().expect("адрес"), prefix: 24, app: None, origin: FirewallRuleOrigin::User, active: true, created_at: ago(90) }];
+    s.firewall = Some(Some(crate::firewall::FirewallState::sample()));
+
+    s.baseline = vec![BaselineDiff::Added { entry: autorun("ExampleSync", 0, None, false, false).entry, detected_at: ago(48) }];
+    let mut items = vec![autorun("ExampleSync", 0, None, false, false), autorun("OldTool", 2, None, false, true)];
+    items.extend(["Cloud", "Messenger", "Audio", "Updater", "Printer", "Notes", "Player", "Backup", "Keyboard", "Mouse", "Display", "Search"].into_iter().enumerate().map(|(i, n)| autorun(n, i % 4, Some("Example Software Ltd."), i % 5 == 3, false)));
+    s.autorun = Some(items);
+
+    s.scan_history = vec![job(ScanJobState::Completed, 98_000), job(ScanJobState::Completed, 97_400), job(ScanJobState::Cancelled, 12_000)];
+    s.scanner_info = [
+        (ScanModule::HashDatabase, ModuleState::Ready { detail: t("12 430 хешей", "12,430 hashes").into() }),
+        (ScanModule::Yara, ModuleState::Ready { detail: t("5 120 правил из 3 наборов", "5,120 rules from 3 sets").into() }),
+        (ScanModule::StaticPe, ModuleState::Ready { detail: t("готов", "ready").into() }),
+        (ScanModule::ClamAv, ModuleState::Unavailable { reason: t("ClamAV не установлен", "ClamAV is not installed").into() }),
+    ]
+    .into_iter()
+    .map(|(module, state)| ScannerModuleInfo { module, state })
+    .collect();
+
+    let mut health = DeviceHealth::empty(ago(12));
+    health.batteries = vec![BatteryHealth {
+        name: "Primary".into(),
+        manufacturer: Some("Example".into()),
+        chemistry: Some("LIon".into()),
+        designed_capacity: 56_000,
+        full_capacity: 47_800,
+        relative: false,
+        cycle_count: Some(212),
+        charge_percent: Some(81),
+        on_ac: Some(true),
+        charging: Some(false),
+    }];
+    health.disks = vec![DiskHealth {
+        index: 0,
+        model: "Example NVMe 1TB".into(),
+        bus: DiskBus::Nvme,
+        media: DiskMedia::Ssd,
+        size_bytes: 1_000_204_886_016,
+        removable: false,
+        smart: Some(SmartData { source: Some(SmartSource::Nvme), life_remaining: Some(97), temperature_c: Some(41), power_on_hours: Some(2_310), power_cycles: Some(840), available_spare: Some(100), spare_threshold: Some(10), bytes_written: Some(18 << 40), ..Default::default() }),
+        smart_note: None,
+        stale: false,
+    }];
+    health.devices = Some(DeviceReport { checked: 184, problems: Vec::new() });
+    health.kernel = Some(KernelIntegrity { code_integrity: true, test_signing: false, debug_mode: false, memory_integrity: true });
+    s.device_health = Some(health);
+
+    s.quarantine = [("setup_free.exe", 1), ("keygen.exe", 2)]
+        .into_iter()
+        .map(|(name, n)| QuarantineEntry {
+            id: Uuid::new_v4(),
+            original_path: format!(r"C:\Users\user\Downloads\{name}").into(),
+            sha256: hash(n),
+            size: 2_400_000 * n as u64,
+            quarantined_at: ago(130 * n as u64),
+            reason: t("Правило YARA: Example_Trojan", "YARA rule: Example_Trojan").into(),
+            alert_id: None,
+            quarantined_by: Some(r"PC\user".into()),
+            restored_at: None,
+        })
+        .collect();
+    s
+}
+
+/// Все иконки в размерах, в которых они встречаются, на тёмном и на светлом.
+struct IconSheet;
+
+impl gpui::Render for IconSheet {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{ParentElement as _, Styled as _, div};
+        let half = |back: u32, front: u32| {
+            let (back, front) = (crate::theme::Rgba::from(Color::hex(back)), crate::theme::Rgba::from(Color::hex(front)));
+            div().flex().flex_wrap().content_start().w(px(590.0)).h_full().p_4().gap_4().bg(back).children(crate::icons::Icon::ALL.iter().map(|&i| {
+                div().flex().items_end().gap_2().w(px(122.0)).h(px(48.0)).children([44.0, 24.0, 18.0, 14.0].map(|size| crate::icons::icon(i, size, front)))
+            }))
+        };
+        div().flex().size_full().child(half(0x1B1C21, 0xF2F2F5)).child(half(0xF4F4F7, 0x3A4BD8))
+    }
+}

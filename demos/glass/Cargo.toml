@@ -1,0 +1,16 @@
+[package]
+name = "heimdall-glass-demo"
+description = "Проба интерфейса в стиле Liquid Glass. Данные выдуманы, со службой не связана"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rust-glass = "0.4"
+png = "0.18"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# Отдельно от основного проекта.
+[workspace]

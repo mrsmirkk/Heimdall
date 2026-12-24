@@ -21,11 +21,14 @@ pub enum ThemeFamily {
     Solarized,
     One,
     Github,
+    /// Нейтральные серые и один синий.
+    Graphite,
 }
 
 impl ThemeFamily {
-    pub const ALL: [ThemeFamily; 12] = [
+    pub const ALL: [ThemeFamily; 13] = [
         Self::Default,
+        Self::Graphite,
         Self::RosePine,
         Self::Catppuccin,
         Self::TokyoNight,
@@ -53,6 +56,7 @@ impl ThemeFamily {
             Self::Solarized => "Solarized",
             Self::One => "One",
             Self::Github => "GitHub",
+            Self::Graphite => "Graphite",
         }
     }
 }

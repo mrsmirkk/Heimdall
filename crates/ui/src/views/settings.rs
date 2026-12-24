@@ -6,15 +6,16 @@
 
 use gpui::{div, prelude::*, px, AnyElement, Context, Entity, SharedString};
 use heimdall_core::alert::Severity;
-use heimdall_core::config::RealtimeConfig;
+use heimdall_core::config::{GlassMode, RealtimeConfig};
 use heimdall_core::ipc::{FilesIntegrity, ProcessEventSource};
 use heimdall_core::i18n::{Lang, LanguagePref};
-use heimdall_core::theme::{ThemeFamily, ThemeMode};
+use heimdall_core::theme::{Appearance, ThemeFamily, ThemeMode};
 
 use super::MainView;
 use crate::app::AppState;
+use crate::glass;
 use crate::icons::{icon, Icon};
-use crate::theme::{builtin_family, ThemeColors};
+use crate::theme::{builtin_family, Theme, ThemeColors};
 use crate::widgets::{self, TextField, Tone};
 
 use heimdall_core::i18n::t;
@@ -60,7 +61,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .gap_3()
         .child(realtime_card(c, state, cx))
         .child(self_protection_card(c, state, cx))
-        .child(theme_card(c, state, cx))
+        .child(theme_card(view, c, state, cx))
         .child(behaviour_card(c, state, cx))
         .child(feeds_card(view, c, state, cx))
         .child(vt_card(view, c, state, cx))
@@ -267,12 +268,12 @@ fn self_protection_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView
         ))
 }
 
-fn theme_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
+fn theme_card(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
     let sel = &state.ui_config.theme;
     let families = div().flex().flex_wrap().gap_3().children(ThemeFamily::ALL.into_iter().map(|family| {
         let selected = sel.custom.is_none() && sel.family == family;
         let f = builtin_family(family);
-        theme_tile(c, SharedString::from(format!("family-{family:?}")), family.display_name(), &f.dark.colors, &f.light.colors, selected)
+        theme_tile(c, SharedString::from(format!("family-{family:?}")), family.display_name(), &f.dark.into(), &f.light.into(), selected)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.state.update(cx, |s, cx| {
                     s.update_ui_config(cx, |u| {
@@ -283,13 +284,23 @@ fn theme_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl
             }))
     }));
 
-    let modes = widgets::segmented(c).children(
+    let modes = widgets::segmented(c, "theme-modes").children(
         [(ThemeMode::System, t("Как в системе", "Same as system")), (ThemeMode::Dark, t("Тёмная", "Dark")), (ThemeMode::Light, t("Светлая", "Light"))].into_iter().map(|(mode, label)| {
             widgets::segment(c, SharedString::from(format!("mode-{mode:?}")), label, sel.mode == mode).on_click(cx.listener(
                 move |this, _, _, cx| this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.theme.mode = mode)),
             ))
         }),
     );
+
+    let mode = state.ui_config.glass;
+    let looks = widgets::segmented(c, "glass-mode").children(
+        [(GlassMode::Clear, t("Стекло", "Glass")), (GlassMode::Dense, t("Плотное стекло", "Dense glass")), (GlassMode::Off, t("Без прозрачности", "Opaque"))].into_iter().map(|(m, label)| {
+            widgets::segment(c, SharedString::from(format!("glass-{m:?}")), label, mode == m).on_click(cx.listener(
+                move |this, _, _, cx| this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.glass = m)),
+            ))
+        }),
+    );
+    let no_glass = !view.glass_available;
 
     let alt = builtin_family(sel.family).dark_alt.filter(|_| sel.custom.is_none()).map(|alt| {
         let on = sel.dark_alternate;
@@ -310,9 +321,8 @@ fn theme_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl
         div().flex().flex_wrap().gap_3().children(customs.iter().map(|t| {
             let id = t.id.clone();
             let selected = sel.custom.as_deref() == Some(t.id.as_str());
-            let dark = t.dark.as_ref().or(t.light.as_ref()).map(|v| v.colors).unwrap_or(*c);
-            let light = t.light.as_ref().or(t.dark.as_ref()).map(|v| v.colors).unwrap_or(*c);
-            theme_tile(c, SharedString::from(format!("custom-{}", t.id)), t.name.clone(), &dark, &light, selected).on_click(
+            let (dark, light) = (t.variant(Appearance::Dark), t.variant(Appearance::Light));
+            theme_tile(c, SharedString::from(format!("custom-{}", t.id)), t.name.clone(), dark, light, selected).on_click(
                 cx.listener(move |this, _, _, cx| {
                     let id = id.clone();
                     this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.theme.custom = Some(id)))
@@ -323,7 +333,7 @@ fn theme_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl
 
     let lang_pref = state.ui_config.language;
     let system_lang = heimdall_core::i18n::detect_system(true);
-    let languages = widgets::segmented(c).children(
+    let languages = widgets::segmented(c, "languages").children(
         [
             (LanguagePref::System, tr!("Как в системе ({})", "Same as system ({})", system_lang.native_name())),
             (LanguagePref::Russian, Lang::Ru.native_name().to_string()),
@@ -356,6 +366,21 @@ fn theme_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl
                 .child(div().text_sm().text_color(c.text_primary).child(t("Яркость", "Brightness")))
                 .child(modes),
         )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_4()
+                .child(div().text_sm().text_color(c.text_primary).child(t("Панели", "Panels")))
+                .child(looks)
+                .when(no_glass, |d| {
+                    d.child(div().text_xs().text_color(c.text_muted).child(t(
+                        "Видеокарта этого компьютера не показывает стекло — панели непрозрачные",
+                        "This computer's graphics card cannot show glass, so panels are opaque",
+                    )))
+                }),
+        )
         .children(alt)
         .child(widgets::section_label(c, t("Цветовая схема", "Color scheme")))
         .child(families)
@@ -368,11 +393,15 @@ fn theme_tile(
     c: &ThemeColors,
     id: SharedString,
     name: impl Into<SharedString>,
-    dark: &ThemeColors,
-    light: &ThemeColors,
+    dark: &Theme,
+    light: &Theme,
     selected: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let half = |v: &ThemeColors| {
+    let half = |theme: &Theme| {
+        let v = &theme.colors;
+        // На стекле плитка показывает то, что будет в окне: складки фона и карточку над ними.
+        let [low, high, card] = if c.glass { glass::swatch(theme) } else { [v.bg_base, v.bg_base, v.bg_surface] };
+        let accent = if c.glass { glass::scheme(theme).on_card.accent } else { v.accent };
         div()
             .flex()
             .flex_col()
@@ -380,13 +409,13 @@ fn theme_tile(
             .h_full()
             .gap(px(5.))
             .p(px(7.))
-            .bg(v.bg_base)
-            .child(div().h(px(9.)).w_full().rounded(px(3.)).bg(v.bg_surface).border_1().border_color(v.border_subtle))
+            .bg(gpui::linear_gradient(150., gpui::linear_color_stop(low, 0.), gpui::linear_color_stop(high, 1.)))
+            .child(div().h(px(9.)).w_full().rounded(px(3.)).bg(card).border_1().border_color(v.border_subtle))
             .child(
                 div()
                     .flex()
                     .gap(px(3.))
-                    .child(widgets::dot(v.accent, 7.))
+                    .child(widgets::dot(accent, 7.))
                     .child(widgets::dot(v.status_safe, 7.))
                     .child(widgets::dot(v.status_warn, 7.))
                     .child(widgets::dot(v.status_danger, 7.)),
@@ -394,19 +423,23 @@ fn theme_tile(
             .child(div().h(px(4.)).w(px(36.)).rounded_full().bg(v.text_muted.with_alpha(0.7)))
     };
     let hover = c.border_subtle.mix(c.text_primary, 0.3);
+    let corner = if c.glass { 14. } else { 9. };
     div()
         .id(id)
         .flex()
         .flex_col()
         .w(px(152.))
-        .rounded(px(9.))
+        .rounded(px(corner))
         .overflow_hidden()
-        .bg(c.bg_surface)
+        .bg(if c.glass { c.bg_base } else { c.bg_surface })
         .border_2()
         .border_color(if selected { c.accent } else { c.border_subtle })
         .cursor_pointer()
         .when(!selected, |d| d.hover(move |s| s.border_color(hover)))
-        .child(div().flex().h(px(52.)).child(half(dark)).child(half(light)))
+        .child(
+            // Скругление рамки детей не обрезает: углы картинок скругляются сами.
+            div().flex().h(px(52.)).child(half(dark).rounded_tl(px(corner - 2.))).child(half(light).rounded_tr(px(corner - 2.))),
+        )
         .child(
             div()
                 .flex()
@@ -432,7 +465,7 @@ fn theme_tile(
 
 fn behaviour_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
     let cfg = &state.ui_config;
-    let severities = widgets::segmented(c).children(
+    let severities = widgets::segmented(c, "toast-levels").children(
         [(Severity::Info, t("Все", "All")), (Severity::Warning, t("Внимание и выше", "Warning and above")), (Severity::Critical, t("Только критичные", "Critical only"))].into_iter().map(
             |(sev, label)| {
                 widgets::segment(c, SharedString::from(format!("toast-{sev:?}")), label, cfg.toast_min_severity == sev).on_click(

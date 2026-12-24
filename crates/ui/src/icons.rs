@@ -1,4 +1,5 @@
-//! Встроенные контурные иконки (`assets/icons`, собственный набор) и источник
+//! Встроенные иконки (`assets/icons`, собственный набор): сплошные формы, второй слой
+//! полупрозрачный — его плотность задана в самом SVG, и источник
 //! ресурсов gpui: SVG вшиты в бинарник, на диск ничего не читается.
 
 use std::borrow::Cow;
@@ -13,6 +14,9 @@ macro_rules! icons {
         pub enum Icon { $($variant,)* }
 
         impl Icon {
+            #[cfg(feature = "shots")]
+            pub const ALL: &[Icon] = &[$(Icon::$variant,)*];
+
             pub fn path(self) -> &'static str {
                 match self { $(Icon::$variant => concat!("icons/", $file, ".svg"),)* }
             }

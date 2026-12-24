@@ -8,6 +8,7 @@ use gpui::{
     SharedString, Stateful, UTF16Selection, Window,
 };
 
+use crate::glass::{self, Color, Pane};
 use crate::icons::{self, Icon};
 use crate::theme::{Rgba, ThemeColors};
 
@@ -64,18 +65,40 @@ pub const RADIUS_CONTROL: f32 = 6.;
 /// Высота кнопок и полей ввода.
 pub const CONTROL_H: f32 = 32.;
 
+/// Скругление кнопок и полей: на стекле — капсула.
+pub fn control_radius(c: &ThemeColors) -> gpui::Pixels {
+    px(if c.glass { CONTROL_H / 2. } else { RADIUS_CONTROL })
+}
+
+/// Скругление вложенных блоков: пути, хеши, записи внутри карточки.
+pub fn inset_radius(c: &ThemeColors) -> gpui::Pixels {
+    px(if c.glass { 12. } else { RADIUS_CONTROL })
+}
+
+/// Подложка панели: стекло или ровная поверхность с рамкой. Вызывается до остальных детей —
+/// стекло кладётся первым и остаётся под ними.
+pub fn surface<E: Styled + ParentElement>(e: E, c: &ThemeColors, kind: Pane) -> E {
+    if c.glass {
+        e.relative().child(glass::pane(kind))
+    } else {
+        e.rounded(px(RADIUS_CARD)).bg(c.bg_surface).border_1().border_color(c.border_subtle).shadow_xs()
+    }
+}
+
 /// Карточка на поверхности.
 pub fn card(c: &ThemeColors) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_5()
-        .rounded(px(RADIUS_CARD))
-        .bg(c.bg_surface)
-        .border_1()
-        .border_color(c.border_subtle)
-        .shadow_xs()
+    surface(div().flex().flex_col().gap_3().p_5(), c, Pane::Card)
+}
+
+/// Карточка с длинным списком: без отступов, на стекле — плотнее обычной.
+pub fn table_card(c: &ThemeColors) -> Div {
+    surface(div().flex().flex_col(), c, Pane::Sheet)
+}
+
+/// Цвета текста прямо на фоне окна, без карточки.
+pub fn wall_colors(cx: &App) -> ThemeColors {
+    let c = colors(cx);
+    if c.glass { cx.global::<glass::Look>().scheme.on_wall } else { c }
 }
 
 /// Заголовок карточки.
@@ -172,9 +195,9 @@ pub fn badge(c: &ThemeColors, tone: Tone, text: impl Into<SharedString>) -> Div 
         .flex_shrink_0()
         .items_center()
         .gap(px(5.))
-        .px(px(7.))
-        .py(px(1.))
-        .rounded(px(4.))
+        .px(px(if c.glass { 9. } else { 7. }))
+        .py(px(if c.glass { 2. } else { 1. }))
+        .rounded(px(if c.glass { 10. } else { 4. }))
         .text_xs()
         .font_weight(gpui::FontWeight::MEDIUM)
         .whitespace_nowrap()
@@ -239,6 +262,20 @@ pub fn button_solid(c: &ThemeColors, id: impl Into<ElementId>, label: impl Into<
         .child(label.into())
 }
 
+/// Главная кнопка вопроса: заливка и иконка слева.
+pub fn button_solid_icon(c: &ThemeColors, id: impl Into<ElementId>, icon: Icon, label: impl Into<SharedString>, tone: Tone) -> Stateful<Div> {
+    let color = tone.color(c);
+    let hover = color.mix(c.text_primary, 0.12);
+    let fg = on_color(c, color);
+    button_base(c, id, tone)
+        .bg(color)
+        .border_color(color)
+        .text_color(fg)
+        .hover(move |s| s.bg(hover))
+        .child(icons::icon(icon, 15., fg))
+        .child(label.into())
+}
+
 /// Кнопка с иконкой слева.
 pub fn button_icon(
     c: &ThemeColors,
@@ -267,6 +304,9 @@ pub fn on_accent(c: &ThemeColors) -> Rgba {
 /// Читаемый текст поверх произвольной заливки: пастельные палитры (Catppuccin,
 /// Rosé Pine) требуют тёмного текста, насыщенные — белого.
 pub fn on_color(c: &ThemeColors, fill: Rgba) -> Rgba {
+    if c.glass {
+        return Color::on(fill.into()).into();
+    }
     if fill.luminance() > 0.45 { c.bg_base } else { Rgba::rgb(0xFFFFFF) }
 }
 
@@ -281,13 +321,15 @@ fn button_base(c: &ThemeColors, id: impl Into<ElementId>, tone: Tone) -> Statefu
         .gap(px(6.))
         .h(px(CONTROL_H))
         .px(px(14.))
-        .rounded(px(RADIUS_CONTROL))
+        .rounded(control_radius(c))
         .text_sm()
         .font_weight(gpui::FontWeight::MEDIUM)
         .whitespace_nowrap()
         .text_color(fg)
         .cursor_pointer();
     match tone {
+        // На стекле — ровная заливка: стекло поверх стекла мутит оба.
+        _ if c.glass && tone != Tone::Accent => fill_button(base, c),
         Tone::Accent => {
             let hover = c.accent.mix(c.text_primary, 0.12);
             base.bg(c.accent).hover(move |s| s.bg(hover))
@@ -303,19 +345,51 @@ fn button_base(c: &ThemeColors, id: impl Into<ElementId>, tone: Tone) -> Statefu
     }
 }
 
-/// Компактная кнопка для строк таблиц.
+/// Кнопка на стекле: заливка чуть светлее карточки, без рамки и тени.
+fn fill_button(base: Stateful<Div>, c: &ThemeColors) -> Stateful<Div> {
+    let (rest, hover, press) = (c.text_primary.with_alpha(0.09), c.text_primary.with_alpha(0.15), c.text_primary.with_alpha(0.20));
+    base.bg(rest).hover(move |s| s.bg(hover)).active(move |s| s.bg(press))
+}
+
+/// Кнопка прямо на фоне: на стекле — выпуклая стеклянная, она поддаётся нажатию.
+pub fn wall_button(c: &ThemeColors, id: impl Into<ElementId>, icon: Icon, label: impl Into<SharedString>, tone: Tone) -> Stateful<Div> {
+    if !c.glass {
+        return button_icon(c, id, icon, label, tone);
+    }
+    let tint = (tone == Tone::Accent).then(|| Color::from(c.accent));
+    let fg = if tint.is_some() { on_accent(c) } else { c.text_primary };
+    div()
+        .id(id)
+        .relative()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(7.))
+        .h(px(38.))
+        .px(px(17.))
+        .text_sm()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .text_color(fg)
+        .cursor_pointer()
+        .child(glass::push_button(tint))
+        .child(icons::icon(icon, 16., fg))
+        .child(label.into())
+}
+
 /// Компактная кнопка с иконкой (строки событий, таблицы): поверхность с рамкой,
 /// как у обычной кнопки, только ниже. Цвет тона — у текста.
 pub fn small_button_icon(c: &ThemeColors, id: impl Into<ElementId>, ic: Icon, label: impl Into<SharedString>, tone: Tone) -> Stateful<Div> {
     let color = if tone == Tone::Neutral { c.text_primary } else { tone.color(c) };
     let hover = c.bg_hover();
-    small_base(id)
-        .bg(c.bg_surface)
-        .border_1()
-        .border_color(c.border_subtle)
-        .shadow_xs()
-        .text_color(color)
-        .hover(move |s| s.bg(hover))
+    let base = small_base(c, id).text_color(color);
+    let base = if c.glass {
+        fill_button(base, c)
+    } else {
+        base.bg(c.bg_surface).border_1().border_color(c.border_subtle).shadow_xs().hover(move |s| s.bg(hover))
+    };
+    base
         .child(icons::icon(ic, 14., color))
         .child(label.into())
 }
@@ -325,11 +399,9 @@ pub fn small_button_solid(c: &ThemeColors, id: impl Into<ElementId>, ic: Icon, l
     let color = tone.color(c);
     let fg = on_color(c, color);
     let hover = color.mix(c.text_primary, 0.12);
-    small_base(id)
+    small_base(c, id)
         .bg(color)
-        .border_1()
-        .border_color(color)
-        .shadow_xs()
+        .when(!c.glass, |d| d.border_1().border_color(color).shadow_xs())
         .text_color(fg)
         .hover(move |s| s.bg(hover))
         .child(icons::icon(ic, 14., fg))
@@ -347,13 +419,13 @@ pub fn ghost_icon_button(c: &ThemeColors, id: impl Into<ElementId>, ic: Icon, si
         .items_center()
         .justify_center()
         .size(px(size))
-        .rounded(px(RADIUS_CONTROL))
+        .rounded(if c.glass { px(size / 2.) } else { px(RADIUS_CONTROL) })
         .cursor_pointer()
         .hover(move |s| s.bg(hover).text_color(fg))
         .child(icons::icon(ic, (size * 0.55).round(), c.text_muted))
 }
 
-fn small_base(id: impl Into<ElementId>) -> Stateful<Div> {
+fn small_base(c: &ThemeColors, id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -362,8 +434,8 @@ fn small_base(id: impl Into<ElementId>) -> Stateful<Div> {
         .justify_center()
         .gap(px(6.))
         .h(px(28.))
-        .px(px(10.))
-        .rounded(px(RADIUS_CONTROL))
+        .px(px(if c.glass { 12. } else { 10. }))
+        .rounded(control_radius(c))
         .text_xs()
         .font_weight(gpui::FontWeight::MEDIUM)
         .whitespace_nowrap()
@@ -381,14 +453,13 @@ pub fn panel_width<E: Styled>(e: E, full: bool) -> E {
 
 /// Сегментный переключатель (вкладки): подложка с пунктами внутри. Если места
 /// не хватает, пункты переносятся на следующую строку, а не вылезают за край.
-pub fn segmented(c: &ThemeColors) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .min_w_0()
-        .gap(px(2.))
-        .p(px(3.))
-        .rounded(px(RADIUS_CONTROL + 2.))
+/// `id` различает переключатели на странице: на стекле бегунок помнит, откуда едет.
+pub fn segmented(c: &ThemeColors, id: impl Into<ElementId>) -> Stateful<Div> {
+    let d = div().id(id).flex().flex_wrap().min_w_0().gap(px(2.)).p(px(3.));
+    if c.glass {
+        return d.relative().rounded(px(17.)).bg(c.text_primary.with_alpha(0.08)).child(glass::pill(glass::Fill::Tab));
+    }
+    d.rounded(px(RADIUS_CONTROL + 2.))
         .bg(c.bg_base.mix(c.text_primary, 0.05))
         .border_1()
         .border_color(c.border_subtle)
@@ -402,11 +473,14 @@ pub fn segment(c: &ThemeColors, id: impl Into<ElementId>, label: impl Into<Share
         .items_center()
         .h(px(28.))
         .px(px(14.))
-        .rounded(px(RADIUS_CONTROL))
+        .rounded(control_radius(c))
         .text_sm()
         .cursor_pointer()
+        .when(selected && c.glass, |d| d.relative().child(glass::mark()))
         .child(label.into());
-    if selected {
+    if selected && c.glass {
+        d.text_color(c.text_primary).font_weight(gpui::FontWeight::SEMIBOLD)
+    } else if selected {
         d.bg(c.bg_surface).text_color(c.text_primary).font_weight(gpui::FontWeight::SEMIBOLD).shadow_xs()
     } else {
         d.text_color(c.text_muted).hover(move |s| s.text_color(hover))
@@ -416,21 +490,22 @@ pub fn segment(c: &ThemeColors, id: impl Into<ElementId>, label: impl Into<Share
 /// Компактный переключатель без подписи (строки таблиц). `enabled = false` —
 /// приглушён и не нажимается.
 pub fn switch(c: &ThemeColors, id: impl Into<ElementId>, on: bool, enabled: bool) -> Stateful<Div> {
+    toggle(c, on, enabled).id(id).when(enabled, |d| d.cursor_pointer()).when(!enabled, |d| d.opacity(0.45))
+}
+
+fn toggle(c: &ThemeColors, on: bool, enabled: bool) -> Div {
+    let d = div().flex().flex_shrink_0().items_center();
+    if c.glass {
+        return d.relative().w(px(48.)).h(px(24.)).child(glass::knob(on, enabled, c.accent.into()));
+    }
     let track = if on { c.accent } else { c.border_subtle.mix(c.text_muted, 0.35) };
     let knob = if on { on_accent(c) } else { c.bg_surface };
-    div()
-        .id(id)
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .w(px(40.))
+    d.w(px(40.))
         .h(px(22.))
         .p(px(3.))
         .rounded_full()
         .bg(track)
         .when(on, |d| d.justify_end())
-        .when(enabled, |d| d.cursor_pointer())
-        .when(!enabled, |d| d.opacity(0.45))
         .child(div().size(px(16.)).rounded_full().bg(knob).shadow_xs())
 }
 
@@ -459,18 +534,29 @@ pub fn scroll_area(c: &ThemeColors, id: impl Into<ElementId>, content: impl Into
         .child(scrollbar(c, scroll.handle.clone(), scroll.bar.clone()))
 }
 
+/// Отступ страницы от нижнего края окна.
+pub const PAGE_PAD_BOTTOM: f32 = 20.;
+
+/// Запас вокруг страницы с прокруткой: без него тени и кромки карточек срезались бы по
+/// границе прокрутки.
+const BLEED: f32 = 24.;
+
 /// Страница целиком с прокруткой и ползунком (экраны из карточек).
 pub fn scroll_page(c: &ThemeColors, id: impl Into<ElementId>, content: impl IntoElement, scroll: &DivScroll) -> Div {
     div()
         .relative()
-        .size_full()
+        .flex_1()
+        .min_h_0()
+        .mx(px(-BLEED))
+        // Над складками фона обрез прокрутки виден, поэтому карточки уходят за край окна.
+        .when(c.glass, |d| d.mb(px(-PAGE_PAD_BOTTOM)))
         .child(
             div()
                 .id(id)
                 .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&scroll.handle)
-                .child(div().pr(px(SCROLLBAR_GUTTER)).child(content)),
+                .child(div().pl(px(BLEED)).pr(px(SCROLLBAR_GUTTER + BLEED)).pb_6().child(content)),
         )
         .child(scrollbar(c, scroll.handle.clone(), scroll.bar.clone()))
 }
@@ -483,8 +569,6 @@ pub fn switch_row(
     hint: Option<SharedString>,
     on: bool,
 ) -> Stateful<Div> {
-    let track = if on { c.accent } else { c.border_subtle.mix(c.text_muted, 0.35) };
-    let knob = if on { on_accent(c) } else { c.bg_surface };
     div()
         .id(id)
         .flex()
@@ -502,19 +586,7 @@ pub fn switch_row(
         )
         // Подпись рядом с переключателем: состояние читается без расшифровки цвета.
         .child(div().flex_shrink_0().w(px(36.)).text_right().text_sm().text_color(c.text_muted).child(if on { t("Вкл", "On") } else { t("Выкл", "Off") }))
-        .child(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .w(px(40.))
-                .h(px(22.))
-                .p(px(3.))
-                .rounded_full()
-                .bg(track)
-                .when(on, |d| d.justify_end())
-                .child(div().size(px(16.)).rounded_full().bg(knob).shadow_xs()),
-        )
+        .child(toggle(c, on, true))
 }
 
 /// Шапка таблицы: мелкие приглушённые подписи на тонированной полосе.
@@ -526,7 +598,7 @@ pub fn table_header(c: &ThemeColors) -> Div {
         .h(px(34.))
         .px_4()
         .flex_shrink_0()
-        .bg(c.bg_surface.mix(c.text_primary, 0.03))
+        .bg(if c.glass { c.text_primary.with_alpha(0.045) } else { c.bg_surface.mix(c.text_primary, 0.03) })
         .border_y_1()
         .border_color(c.border_subtle)
         .text_xs()
@@ -609,10 +681,9 @@ pub fn field_block(c: &ThemeColors, label: &str, value: impl Into<SharedString>)
             div()
                 .px_2()
                 .py(px(5.))
-                .rounded(px(RADIUS_CONTROL - 1.))
+                .rounded(if c.glass { inset_radius(c) } else { px(RADIUS_CONTROL - 1.) })
                 .bg(c.bg_base)
-                .border_1()
-                .border_color(c.border_subtle)
+                .when(!c.glass, |d| d.border_1().border_color(c.border_subtle))
                 .font_family(MONO_FONT)
                 .text_xs()
                 .text_color(c.text_primary)
@@ -668,6 +739,7 @@ pub struct TextField {
     buf: EditBuffer,
     placeholder: Placeholder,
     masked: bool,
+    icon: Option<Icon>,
 }
 
 /// Подсказка в пустом поле: постоянная или пара «русский, английский»,
@@ -753,7 +825,13 @@ impl EventEmitter<TextFieldEvent> for TextField {}
 
 impl TextField {
     pub fn new(cx: &mut Context<Self>, placeholder: impl Into<Placeholder>, masked: bool) -> Self {
-        Self { focus: cx.focus_handle(), buf: EditBuffer::default(), placeholder: placeholder.into(), masked }
+        Self { focus: cx.focus_handle(), buf: EditBuffer::default(), placeholder: placeholder.into(), masked, icon: None }
+    }
+
+    /// Значок внутри поля слева.
+    pub fn with_icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
     }
 
     pub fn text(&self) -> &str {
@@ -903,13 +981,14 @@ impl Render for TextField {
             .items_center()
             .min_w(px(160.))
             .h(px(CONTROL_H))
-            .px(px(10.))
-            .rounded(px(RADIUS_CONTROL))
-            .bg(c.bg_elevated)
+            .px(px(if c.glass { 14. } else { 10. }))
+            .rounded(control_radius(&c))
+            .bg(if c.glass { c.text_primary.with_alpha(0.07) } else { c.bg_elevated })
             .border_1()
             .border_color(if focused { c.accent } else { c.border_subtle })
             .cursor_text()
             .overflow_hidden()
+            .children(self.icon.map(|i| div().flex_shrink_0().mr_2().child(crate::icons::icon(i, 15., c.text_muted))))
             .child(
                 div()
                     .text_sm()
@@ -1083,6 +1162,8 @@ pub fn with_scrollbar(c: &ThemeColors, list: gpui::UniformList, scroll: &ListScr
         .relative()
         .flex_1()
         .min_h_0()
+        // Подсветка нижней строки не должна вылезать за скругление стекла.
+        .when(c.glass, |d| d.mb(px(12.)))
         .child(list.track_scroll(&scroll.handle).size_full())
         .child(scrollbar(c, handle, scroll.bar.clone()))
 }

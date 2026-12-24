@@ -170,7 +170,7 @@ fn intro_card(view: &MainView, c: &ThemeColors, cx: &Context<MainView>) -> impl 
 
 fn add_card(view: &MainView, c: &ThemeColors, cx: &Context<MainView>) -> impl IntoElement {
     let kind = view.feeds.kind;
-    let mut kinds = widgets::segmented(c);
+    let mut kinds = widgets::segmented(c, "feed-kinds");
     for (i, k) in CustomKind::ALL.into_iter().enumerate() {
         kinds = kinds.child(widgets::segment(c, ("feed-kind", i), k.label(), k == kind).on_click(cx.listener(move |this, _, _, cx| {
             this.feeds.kind = k;

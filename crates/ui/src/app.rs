@@ -264,6 +264,22 @@ impl AppState {
             tray
         });
 
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut state = Self::blank(client, ui_config, themes);
+        #[cfg(windows)]
+        {
+            state.tray = tray;
+        }
+        state
+    }
+
+    /// Состояние без службы и значка в трее — для снимков экранов.
+    #[cfg(feature = "shots")]
+    pub fn offline(ui_config: UiConfig, themes: ThemeRegistry) -> Self {
+        Self::blank(IpcClient::offline(), ui_config, themes)
+    }
+
+    fn blank(client: IpcClient, ui_config: UiConfig, themes: ThemeRegistry) -> Self {
         Self {
             client,
             connection: Connection::Connecting,
@@ -302,7 +318,7 @@ impl AppState {
             in_flight: HashSet::new(),
             window: None,
             #[cfg(windows)]
-            tray,
+            tray: None,
         }
     }
 

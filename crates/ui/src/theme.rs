@@ -54,6 +54,11 @@ impl Rgba {
         Self((self.0 & 0xFFFF_FF00) | a)
     }
 
+    /// Тот же цвет в `k` раз прозрачнее.
+    pub fn fade(self, k: f32) -> Self {
+        self.with_alpha(f32::from(self.a()) / 255.0 * k)
+    }
+
     /// Линейное смешивание в sRGB: `t = 0` → `self`, `t = 1` → `other`.
     /// Удобно для производных состояний (hover, selected) без новых токенов.
     pub fn mix(self, other: Rgba, t: f32) -> Self {
@@ -148,22 +153,28 @@ pub struct ThemeColors {
     pub status_warn: Rgba,
     pub status_danger: Rgba,
     pub status_info: Rgba,
+    /// Цвета рассчитаны на стекло (`crate::glass`), а не на ровные панели.
+    #[serde(skip)]
+    pub glass: bool,
 }
+
+/// Плотность плашек и выбранного пункта на стекле.
+pub const GLASS_ACTIVE: f32 = 0.13;
 
 impl ThemeColors {
     /// Фон строки под курсором — производный, чтобы не раздувать набор токенов.
     pub fn bg_hover(&self) -> Rgba {
-        self.bg_surface.mix(self.text_primary, 0.06)
+        if self.glass { self.text_primary.with_alpha(0.06) } else { self.bg_surface.mix(self.text_primary, 0.06) }
     }
 
     /// Нейтральный фон активного пункта навигации и плашек — без примеси акцента.
     pub fn bg_active(&self) -> Rgba {
-        self.bg_surface.mix(self.text_primary, 0.08)
+        if self.glass { self.text_primary.with_alpha(GLASS_ACTIVE) } else { self.bg_surface.mix(self.text_primary, 0.08) }
     }
 
     /// Фон выбранной строки/пункта.
     pub fn bg_selected(&self) -> Rgba {
-        self.bg_surface.mix(self.accent, 0.16)
+        if self.glass { self.accent.with_alpha(0.20) } else { self.bg_surface.mix(self.accent, 0.16) }
     }
 
     /// Палитра, подтянутая до минимальной читаемости интерфейса.
@@ -239,6 +250,7 @@ const fn colors(
         status_warn: Rgba::rgb(status_warn),
         status_danger: Rgba::rgb(status_danger),
         status_info: Rgba::rgb(status_info),
+        glass: false,
     }
 }
 
@@ -288,18 +300,20 @@ mod palettes {
     pub const ROSE_PINE: ThemeVariant = dark(
         "rose-pine",
         "Rosé Pine",
-        colors(0x191724, 0x1F1D2E, 0x26233A, 0x403D52, 0xE0DEF4, 0x908CAA, 0xC4A7E7, 0x31748F, 0xF6C177, 0xEB6F92, 0x9CCFD8),
+        colors(0x191724, 0x1F1D2E, 0x26233A, 0x403D52, 0xE0DEF4, 0x908CAA, 0xEBBCBA, 0x31748F, 0xF6C177, 0xEB6F92, 0x9CCFD8),
     );
     pub const ROSE_PINE_MOON: ThemeVariant = dark(
         "rose-pine-moon",
         "Rosé Pine Moon",
-        colors(0x232136, 0x2A273F, 0x393552, 0x44415A, 0xE0DEF4, 0x908CAA, 0xC4A7E7, 0x3E8FB0, 0xF6C177, 0xEB6F92, 0x9CCFD8),
+        colors(0x232136, 0x2A273F, 0x393552, 0x44415A, 0xE0DEF4, 0x908CAA, 0xEA9A97, 0x3E8FB0, 0xF6C177, 0xEB6F92, 0x9CCFD8),
     );
     pub const ROSE_PINE_DAWN: ThemeVariant = light(
         "rose-pine-dawn",
         "Rosé Pine Dawn",
-        colors(0xF2E9E1, 0xFAF4ED, 0xFFFAF3, 0xDFDAD9, 0x575279, 0x797593, 0x907AA9, 0x286983, 0xEA9D34, 0xB4637A, 0x56949F),
+        colors(0xF2E9E1, 0xFAF4ED, 0xFFFAF3, 0xDFDAD9, 0x575279, 0x797593, 0xD7827E, 0x286983, 0xEA9D34, 0xB4637A, 0x56949F),
     );
+
+    // Акцент Rosé Pine — роза палитры, а не ирис: с ирисом тема путалась с Catppuccin.
 
     // 3. Catppuccin — https://catppuccin.com/palette
     pub const CATPPUCCIN_MOCHA: ThemeVariant = dark(
@@ -391,10 +405,11 @@ mod palettes {
     );
 
     // 10. Solarized — https://ethanschoonover.com/solarized
+    // Текст — кремовый base2: штатный base0 на тёмных панелях слишком тусклый.
     pub const SOLARIZED_DARK: ThemeVariant = dark(
         "solarized-dark",
         "Solarized Dark",
-        colors(0x00212B, 0x002B36, 0x073642, 0x0F4352, 0x93A1A1, 0x657B83, 0x268BD2, 0x859900, 0xB58900, 0xDC322F, 0x2AA198),
+        colors(0x00212B, 0x002B36, 0x073642, 0x0F4352, 0xEEE8D5, 0x93A1A1, 0x268BD2, 0x859900, 0xB58900, 0xDC322F, 0x2AA198),
     );
     pub const SOLARIZED_LIGHT: ThemeVariant = light(
         "solarized-light",
@@ -425,6 +440,18 @@ mod palettes {
         "GitHub Light",
         colors(0xF6F8FA, 0xFFFFFF, 0xFFFFFF, 0xD0D7DE, 0x1F2328, 0x656D76, 0x0969DA, 0x1A7F37, 0x9A6700, 0xD1242F, 0x0550AE),
     );
+
+    // 13. Graphite — нейтральные серые и один синий.
+    pub const GRAPHITE: ThemeVariant = dark(
+        "graphite",
+        "Graphite",
+        colors(0x141518, 0x1D1E22, 0x292A2F, 0x36383E, 0xFAFAFB, 0x9C9CA3, 0x0A84FF, 0x30D158, 0xFF9F0A, 0xFF453A, 0x64D2FF),
+    );
+    pub const GRAPHITE_LIGHT: ThemeVariant = light(
+        "graphite-light",
+        "Graphite Light",
+        colors(0xF1F1F4, 0xFAFAFB, 0xFFFFFF, 0xDADBE0, 0x141416, 0x66666C, 0x0A7AFF, 0x1F8A3B, 0xB25000, 0xD70015, 0x0071A4),
+    );
 }
 
 /// Пара тем одного семейства.
@@ -451,7 +478,7 @@ impl BuiltinFamily {
     }
 }
 
-pub const BUILTIN_FAMILIES: [BuiltinFamily; 12] = {
+pub const BUILTIN_FAMILIES: [BuiltinFamily; 13] = {
     use palettes::*;
     const fn pair(family: ThemeFamily, dark: ThemeVariant, light: ThemeVariant) -> BuiltinFamily {
         BuiltinFamily { family, dark, light, dark_alt: None }
@@ -469,6 +496,7 @@ pub const BUILTIN_FAMILIES: [BuiltinFamily; 12] = {
         pair(ThemeFamily::Solarized, SOLARIZED_DARK, SOLARIZED_LIGHT),
         pair(ThemeFamily::One, ONE_DARK, ONE_LIGHT),
         pair(ThemeFamily::Github, GITHUB_DARK, GITHUB_LIGHT),
+        pair(ThemeFamily::Graphite, GRAPHITE, GRAPHITE_LIGHT),
     ]
 };
 
@@ -582,6 +610,7 @@ impl PartialVariant {
                 status_warn: pick(self.status_warn, base.status_warn),
                 status_danger: pick(self.status_danger, base.status_danger),
                 status_info: pick(self.status_info, base.status_info),
+                glass: false,
             },
         })
     }

@@ -147,7 +147,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
     let unread = state.alerts.iter().filter(|a| !a.acknowledged && !needs_decision(a)).count();
     let selected = state.selected_alert.and_then(|id| state.alerts.iter().find(|a| a.id == id));
 
-    let mut tabs = widgets::segmented(c);
+    let mut tabs = widgets::segmented(c, "events-filters");
     for f in Filter::ALL {
         tabs = tabs.child(widgets::segment(c, SharedString::from(format!("events-filter-{f:?}")), f.label(), f == filter).on_click(
             cx.listener(move |this, _, _, cx| {
@@ -213,12 +213,13 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
             .relative()
             .flex_1()
             .min_h_0()
+            .when(c.glass, |d| d.mb(px(12.)))
             .child(list)
             .child(widgets::scrollbar(c, handle, view.events.scrollbar.clone()))
             .into_any_element()
     };
 
-    let table = widgets::card(c).flex_1().min_w_0().p_0().gap_0().child(header).child(body);
+    let table = widgets::table_card(c).flex_1().min_w_0().child(header).child(body);
     // Узкое окно: подробности вместо списка (закрываются крестиком).
     let stacked = view.stacked() && selected.is_some();
     let mut layout = div().flex().gap_3().size_full();
@@ -253,7 +254,7 @@ fn row(c: &ThemeColors, a: &SecurityAlert, ix: usize, selected: bool, now: Times
         .pr(px(22.))
         .cursor_pointer()
         .border_b_1()
-        .border_color(c.border_subtle.with_alpha(0.5))
+        .border_color(c.border_subtle.fade(0.5))
         .when(selected, |d| d.bg(c.bg_selected()))
         .when(!selected, |d| d.hover(move |s| s.bg(hover)))
         .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.select_alert(Some(id), cx))))

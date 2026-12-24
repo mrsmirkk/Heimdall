@@ -331,7 +331,7 @@ fn report_view(
         .flex_col()
         .gap_1()
         .p_3()
-        .rounded_md()
+        .rounded(widgets::inset_radius(c))
         .bg(c.bg_base)
         .child(
             div()
