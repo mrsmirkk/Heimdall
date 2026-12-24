@@ -824,6 +824,10 @@ impl Runner {
     fn check_one(&self, ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, (marks, pool): (&Marks, &Pool), item: &Item, share: &mut Share<'_>) -> u64 {
         let path = &item.path;
         self.update(false, |j| j.current = (!item.closed).then(|| path.clone()));
+        if let Some(known) = self.unchanged(ctx, marks, item) {
+            self.count(ctx, item, item.closed, known);
+            return 0;
+        }
         let started = Instant::now();
         let open = || open_limited(path, u64::MAX);
         // Имя пользователь видит, а читать не может: читаем правами службы, а рассказываем
@@ -891,6 +895,30 @@ impl Runner {
         }
         self.count(ctx, item, closed, scanned);
         read
+    }
+
+    /// Чистый файл, который не менялся с прошлой проверки. Спрашивается только отметка
+    /// журнала: стоит открыть файл на чтение — и его начнёт проверять Defender, а это в
+    /// десять раз дольше. О находках здесь речи нет, поэтому неважно, чей это файл; но
+    /// выбранное вручную по-прежнему открывается только с правами пользователя.
+    #[cfg(windows)]
+    fn unchanged(&self, ctx: &ScanContext, marks: &Marks, item: &Item) -> Option<Scanned> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
+        if ctx.memory.as_ref()?.is_empty() || !is_local(&item.path, &self.local) {
+            return None;
+        }
+        let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&item.path).ok()?;
+        let meta = file.metadata().ok().filter(|m| m.is_file())?;
+        let mark = marks.of(&item.path, &file)?;
+        let known = self.engine.recheck(ctx, &item.path, &mark, meta.len(), item.contents)?;
+        let report = &known.report;
+        (!report.results.iter().any(|r| r.matched()) && report.archive.as_ref().is_none_or(|a| a.complete())).then_some(known)
+    }
+
+    #[cfg(not(windows))]
+    fn unchanged(&self, _: &ScanContext, _: &Marks, _: &Item) -> Option<Scanned> {
+        None
     }
 
     /// Учитывает проверенный файл: счётчики, находки, тревоги.

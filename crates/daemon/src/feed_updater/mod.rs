@@ -89,7 +89,7 @@ pub struct FeedUpdater {
     config: Arc<ArcSwap<DaemonConfig>>,
     secrets: Secrets,
     tmp_dir: PathBuf,
-    /// Скомпилированные наборы YARA (`<source_id>.yarc`).
+    /// Правила YARA каждого источника (`<source_id>.yarc`) и собранные из них наборы.
     yara_dir: PathBuf,
 }
 
@@ -402,6 +402,19 @@ impl FeedUpdater {
             skipped_files: compiled.files_failed as u64,
             applied_at: now,
         };
+        // Общие наборы собираются до того, как новые правила вступят в силу: иначе их
+        // сборки ждала бы первая же проверка файла.
+        let mut rows = self.storage.yara_rulesets().await?;
+        rows.retain(|r| r.source_id != row.source_id && !crate::scanner::yara::outdated(Path::new(&r.compiled_path)));
+        rows.push(row.clone());
+        let dir = self.yara_dir.clone();
+        let built = tokio::task::spawn_blocking(move || crate::scanner::combine_rules(&dir, &rows.iter().collect::<Vec<_>>())).await;
+        match built {
+            Ok(Ok(_)) => {}
+            // Соберёт первая проверка; она же разберётся с испорченным источником.
+            Ok(Err((_, e))) => tracing::warn!(error = %e, "общие наборы YARA не собраны заранее"),
+            Err(e) => tracing::warn!(error = %e, "общие наборы YARA не собраны заранее"),
+        }
         self.storage.apply_yara(row, content_sha256, etag, last_modified, now.saturating_add(interval)).await?;
         Ok(compiled.rule_count as u64)
     }

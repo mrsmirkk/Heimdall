@@ -246,6 +246,46 @@ pub struct ScanEngine {
     microsoft: Arc<Microsoft>,
 }
 
+/// Общие наборы всех источников и отдельно — собранные прежней версией программы.
+/// Второе — источники, файл которых не читается.
+fn load_rules(rows: &[storage::YaraRulesetRow]) -> (Vec<yara::LoadedRuleset>, Vec<(String, String)>) {
+    let (mut loaded, mut broken) = (Vec::new(), Vec::new());
+    let (old, mut new): (Vec<_>, Vec<_>) = rows.iter().partition(|r| yara::outdated(Path::new(&r.compiled_path)));
+    for r in old {
+        match yara::load_old(&r.source_id, Path::new(&r.compiled_path), r.rule_count as usize) {
+            Ok(set) => loaded.push(set),
+            Err(e) => broken.push((r.source_id.clone(), e.to_string())),
+        }
+    }
+    while let Some(dir) = new.first().and_then(|r| Path::new(&r.compiled_path).parent()) {
+        let total = new.iter().map(|r| r.rule_count as usize).sum();
+        let built = combine_rules(dir, &new).and_then(|path| yara::load(&path, total).map_err(|e| (None, e)));
+        match built {
+            Ok(set) => {
+                loaded.push(set);
+                break;
+            }
+            Err((Some(source), e)) => {
+                new.retain(|r| r.source_id != source);
+                broken.push((source, e.to_string()));
+            }
+            Err((None, e)) => {
+                tracing::error!(error = %e, "общие наборы YARA не собраны");
+                break;
+            }
+        }
+    }
+    (loaded, broken)
+}
+
+/// Собирает общие наборы, если они ещё не собраны: заранее — после обновления правил.
+pub fn combine_rules(dir: &Path, rows: &[&storage::YaraRulesetRow]) -> Result<PathBuf, (Option<String>, anyhow::Error)> {
+    let mut rules: Vec<_> = rows.iter().map(|r| (r.source_id.clone(), r.applied_at.0)).collect();
+    rules.sort();
+    let files: Vec<_> = rows.iter().map(|r| (r.source_id.clone(), PathBuf::from(&r.compiled_path))).collect();
+    yara::combine(dir, &memory::epoch(&rules), &files)
+}
+
 fn rule_word(n: u64) -> &'static str {
     heimdall_core::i18n::plural_form(n, t("правило", "rule"), t("правила", "rules"), t("правил", "rules"))
 }
@@ -324,19 +364,7 @@ impl ScanEngine {
             Some(s) => s,
             None => {
                 let load_rows = rows.clone();
-                let (loaded, broken) = tokio::task::spawn_blocking(move || {
-                    let mut loaded = Vec::new();
-                    let mut broken = Vec::new();
-                    for r in &load_rows {
-                        match yara::load(&r.source_id, Path::new(&r.compiled_path)) {
-                            Ok(set) => loaded.push(set),
-                            Err(e) => broken.push((r.source_id.clone(), e.to_string())),
-                        }
-                    }
-                    (loaded, broken)
-                })
-                .await
-                .unwrap_or_default();
+                let (loaded, broken) = tokio::task::spawn_blocking(move || load_rules(&load_rows)).await.unwrap_or_default();
                 for (source, error) in broken {
                     tracing::warn!(%source, %error, "набор YARA не читается — будет скачан и скомпилирован заново");
                     let _ = self.storage.drop_yara_ruleset(source).await;
@@ -479,9 +507,26 @@ impl ScanEngine {
         let look_inside = ctx.archive_max_unpacked.is_some() && !genuine;
         let containers = if look_inside { archive::containers(data) } else { Vec::new() };
         let mut results = vec![self.hash_module(ctx, &sha256, &md5)];
+        // Треть файлов на диске — копии: одни и те же библиотеки, сборки, шрифты.
+        let leaf = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut copy = || {
+            !genuine
+                && memory.is_some_and(|m| m.is_copy(&leaf, &sha256))
+                && scanners.silent_about_path(&yara::FileVars { path, data })
+        };
         match &known {
             Some(f) => results.extend(known_modules(ctx, &f.hits, genuine)),
-            None => results.extend(rule_modules(ctx, scanners, path, data, genuine)),
+            None if copy() => results.extend(known_modules(ctx, &[], false)),
+            None => {
+                results.extend(rule_modules(ctx, scanners, path, data, genuine));
+                if let Some(m) = memory
+                    && !genuine
+                    && rules_finished(&results)
+                    && !results[1..].iter().any(|r| r.matched())
+                {
+                    m.remember_copy(&leaf, &sha256);
+                }
+            }
         }
         if let Some(m) = memory
             && (genuine || rules_finished(&results))
@@ -1686,6 +1731,39 @@ mod tests {
         assert!(!scan().await.0, "архив с находкой не запоминается");
     }
 
+    /// Копия чистого файла правилами заново не проверяется, но правила о пути спрашиваются.
+    /// Файл с другим именем и найденная угроза проверяются каждый раз.
+    #[tokio::test]
+    async fn copies_of_a_clean_file_are_not_scanned_again() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut config = DaemonConfig::default();
+        config.scanner.clamd_address = None;
+        let engine = Arc::new(ScanEngine::new(storage, Arc::new(ArcSwap::from_pointee(config))));
+        let mut ctx = engine.job_context(Arc::default()).await;
+        ctx.yara_state = ModuleState::Ready { detail: String::new() };
+        ctx.yara = Arc::new(vec![yara::loaded_for_tests(
+            r#"rule Here { condition: filepath contains "Temp" }
+               rule Evil { strings: $a = "EVIL" condition: $a }"#,
+        )]);
+        tokio::task::spawn_blocking(move || {
+            let mut scanners = yara::Scanners::new(&ctx.yara, ctx.yara_timeout);
+            let mut threat = |path: &str, data: &[u8]| {
+                engine.scan_program(&ctx, &mut scanners, None, Path::new(path), data, true, None).report.results.iter().any(|r| r.detected())
+            };
+            let memory = ctx.memory.as_ref().unwrap();
+            let is_copy = |name, data: &[u8]| memory.is_copy(name, &Sha256(sha2::Sha256::digest(data).into()));
+            assert!(!threat(r"C:\A\x.dll", b"text") && is_copy("x.dll", b"text"));
+            assert!(!is_copy("y.dll", b"text") && !is_copy("x.dll", b"other"));
+            assert!(!threat(r"C:\B\x.dll", b"text"));
+            assert!(threat(r"C:\Temp\x.dll", b"text"), "правило о пути видит и копию");
+            for path in [r"C:\A\bad.dll", r"C:\B\bad.dll"] {
+                assert!(threat(path, b"EVIL") && !is_copy("bad.dll", b"EVIL"));
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     /// Файл сверх обычного предела: архив распаковывается с диска, а открытый на запись —
     /// нет, и это видно.
     #[tokio::test]
@@ -1800,6 +1878,55 @@ mod tests {
         let by_hand = &done[1];
         assert_eq!((by_hand.scanned, by_hand.findings_total), (0, 0));
         assert_eq!(names(by_hand), ["busy.txt", "closed", "private.txt"]);
+    }
+
+    /// Во второй раз неизменённый чистый файл даже не открывается на чтение: другая программа
+    /// держит его закрытым, а он всё равно учтён. Изменённый и найденный читаются снова.
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn unchanged_files_are_not_opened_for_reading() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("heimdall-again-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, data) in [("same.txt", "text"), ("changed.txt", "old"), ("bad.ps1", "EVIL")] {
+            std::fs::write(dir.join(name), data).unwrap();
+        }
+        let storage = Storage::open_in_memory().unwrap();
+        let mut config = DaemonConfig::default();
+        config.scanner.clamd_address = None;
+        let engine = Arc::new(ScanEngine::new(storage.clone(), Arc::new(ArcSwap::from_pointee(config))));
+        let (events, _keep) = broadcast::channel(16);
+        let (alerts, _raised) = mpsc::channel(16);
+        let mut done = Vec::new();
+        let mut locked = Vec::new();
+        for again in [false, true] {
+            if again {
+                std::fs::write(dir.join("changed.txt"), "new").unwrap();
+                let lock = |name| std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join(name)).unwrap();
+                locked = ["same.txt", "changed.txt", "bad.ps1"].map(lock).into();
+            }
+            let job = Arc::new(Mutex::new(Some(new_job(ScanTarget::Path(dir.clone())))));
+            let runner = Runner::new(Arc::clone(&engine), storage.clone(), Arc::clone(&job), events.clone(), alerts.clone(), Default::default());
+            let mut ctx = engine.job_context(Arc::default()).await;
+            ctx.yara = Arc::new(vec![yara::loaded_for_tests(r#"rule Trojan { strings: $a = "EVIL" condition: $a }"#)]);
+            ctx.yara_state = ModuleState::Ready { detail: String::new() };
+            let plan = Plan::Path { root: dir.clone(), token: Arc::new(ClientToken::current_for_tests().unwrap()) };
+            tokio::task::spawn_blocking(move || runner.run(&plan, &ctx)).await.unwrap();
+            done.push(lock(&job).take().unwrap());
+        }
+        let has_journal = job::Marks::new(false).of(&dir, &open_folder(&dir)).is_some();
+        drop(locked);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((done[0].scanned, done[0].findings_total), (3, 1));
+        if has_journal {
+            assert_eq!((done[1].scanned, done[1].unchanged, done[1].skipped), (1, 1, 2));
+        }
+    }
+
+    #[cfg(windows)]
+    fn open_folder(dir: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS).open(dir).unwrap()
     }
 
     /// Правила исправили — тревога на тот же файл снимается. На изменённый файл, на угрозу и

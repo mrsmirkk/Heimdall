@@ -9,7 +9,7 @@
 //! с ней сверяются они, без новой распаковки. Обновление правил или самой службы
 //! сбрасывает всё.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -97,6 +97,9 @@ pub struct Memory {
     /// Давно не нужные записи переписываются с новой датой, чтобы не забыться.
     renew_before: i64,
     fresh: Mutex<Fresh>,
+    /// Имена и содержимое чистых файлов этой проверки: их копии в других папках правилами
+    /// не проверяются. В базу не пишется — там уже есть запись о каждом файле.
+    copies: Mutex<HashSet<Key>>,
 }
 
 const BATCH: usize = 50_000;
@@ -130,7 +133,12 @@ impl Memory {
             tracing::warn!(error = %e, "память сканера не прочитана — проверяем всё заново");
             true
         });
-        Self { epoch, storage, empty, renew_before: Timestamp::now().0 - RENEW_MS, fresh: Mutex::default() }
+        Self { epoch, storage, empty, renew_before: Timestamp::now().0 - RENEW_MS, fresh: Mutex::default(), copies: Mutex::default() }
+    }
+
+    /// Помнить ещё нечего: прошлой проверки не было или правила с тех пор обновились.
+    pub fn is_empty(&self) -> bool {
+        self.empty
     }
 
     fn key(&self, kind: u8, about: impl FnOnce(&mut sha2::Sha256)) -> Key {
@@ -225,6 +233,14 @@ impl Memory {
     pub fn remember_member(&self, name: &str, sha256: &Sha256) {
         let key = self.member_key(name, sha256);
         self.add(|f| _ = f.members.insert(key));
+    }
+
+    pub fn is_copy(&self, name: &str, sha256: &Sha256) -> bool {
+        lock(&self.copies).contains(&self.member_key(name, sha256))
+    }
+
+    pub fn remember_copy(&self, name: &str, sha256: &Sha256) {
+        lock(&self.copies).insert(self.member_key(name, sha256));
     }
 
     pub fn archive(&self, sha256: &Sha256, max_member: u64, max_total: u64) -> Option<Arc<Contents>> {
