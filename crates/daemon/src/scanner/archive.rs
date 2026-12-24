@@ -96,6 +96,18 @@ pub fn is_packed(data: &[u8]) -> bool {
     binary(data) && matches!(detect(data), Some(Kind::Zip | Kind::SevenZip | Kind::Rar | Kind::Cab))
 }
 
+/// Хранилище Git: каждый кусок в нём сжат отдельно, поэтому сырые байты так же случайны.
+/// Сами файлы лежат рядом, в рабочей папке, и проверяются там.
+pub fn is_git_pack(data: &[u8]) -> bool {
+    // Дальше номер версии: бывает только вторая и третья.
+    [b"PACK\0\0\0\x02", b"PACK\0\0\0\x03"].iter().any(|m| data.starts_with(*m))
+}
+
+/// База SQLite или журнал её изменений (WAL).
+pub fn is_database(data: &[u8]) -> bool {
+    [&b"SQLite format 3\0"[..], b"\x37\x7F\x06\x82\0", b"\x37\x7F\x06\x83\0"].iter().any(|m| data.starts_with(m))
+}
+
 /// Снимок памяти Windows — всей системы или одной программы. В нём обрывки всего, что
 /// было в памяти, в том числе баз антивирусов, а запустить его нельзя.
 pub fn is_memory_dump(data: &[u8]) -> bool {

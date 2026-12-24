@@ -386,17 +386,40 @@ fn out_of_place(name: &str, description: &str, data: &[u8]) -> bool {
         || (of_program && !(elf || mac || data.starts_with(yara_split::PROGRAM)))
         // Собранные правила YARA содержат приметы всех угроз сразу.
         || ([PAIR, b"YARA"].iter().any(|m| data.starts_with(m)) && archive::binary(data))
-        || (["Windows_", "Multi_"].iter().any(|p| name.starts_with(p)) && archive::is_packed(data))
+        || (["Windows_", "Multi_"].iter().any(|p| name.starts_with(p)) && (archive::is_packed(data) || archive::is_git_pack(data)))
+}
+
+/// Записи, а не программа: текст или база данных.
+fn is_record(path: &Path, data: &[u8]) -> bool {
+    is_plain_text(path, data) || is_database(path, data)
+}
+
+/// База данных под своим именем. В ней оседает всё, что показывали пользователю, — в том числе
+/// уведомления самого Heimdall с описанием найденного: без этого он поднимал бы тревогу на
+/// собственную тревогу. Имя важно: в базу с именем `x.php` прячут сценарий, и сервер его выполнит.
+fn is_database(path: &Path, data: &[u8]) -> bool {
+    let named = path.extension().is_none_or(|e| {
+        let e = e.to_string_lossy().to_ascii_lowercase();
+        let e = e.strip_suffix("-wal").unwrap_or(&e);
+        ["db", "db3", "sqlite", "sqlite3"].contains(&e)
+    });
+    named && !is_stream(path) && archive::is_database(data)
+}
+
+/// Поток внутри другого файла: `x.exe:a.txt`.
+fn is_stream(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.to_string_lossy().contains(':'))
 }
 
 /// Журнал или заметка: Windows откроет такой файл в редакторе, а не запустит. Слова из описаний
 /// вирусов там — рассказ о них, и правило видит в них только подсказку. Имя запоминается вместе
 /// с ответом: переименованный в сценарий файл проверяется заново. Программа, сценарий со своей
-/// первой строкой и поток внутри другого файла (`x.exe:a.txt`) текстом не считаются.
+/// первой строкой и поток внутри другого файла текстом не считаются. `out` и `output` — вывод
+/// команд, `pay` — списки подстановок Burp Suite, по строке на пример.
 fn is_plain_text(path: &Path, data: &[u8]) -> bool {
-    const TEXT: [&str; 4] = ["txt", "log", "jsonl", "md"];
+    const TEXT: [&str; 7] = ["txt", "log", "jsonl", "md", "out", "output", "pay"];
     let text = path.extension().is_some_and(|e| TEXT.iter().any(|t| e.eq_ignore_ascii_case(t)));
-    if !text || path.file_name().is_some_and(|n| n.to_string_lossy().contains(':')) {
+    if !text || is_stream(path) {
         return false;
     }
     let start = &data[..data.len().min(512)];
@@ -478,7 +501,7 @@ impl<'r> Scanners<'r> {
         // Уверенные правила и подсказки.
         let (mut matched, mut hints) = (Vec::new(), Vec::new());
         let mut errors: Vec<String> = Vec::new();
-        let mut plain_text = None;
+        let mut record = None;
         for (source, scanner) in self.ready(n) {
             let scanner = match scanner {
                 Ok(s) => s,
@@ -512,7 +535,7 @@ impl<'r> Scanners<'r> {
                             || out_of_place(rule.identifier(), description.as_deref().unwrap_or_default(), vars.data)
                             // Учебный «вирус» EICAR как раз и хранят в текстовом файле.
                             || (!rule.identifier().to_ascii_lowercase().contains("eicar")
-                                && *plain_text.get_or_insert_with(|| is_plain_text(vars.path, vars.data)));
+                                && *record.get_or_insert_with(|| is_record(vars.path, vars.data)));
                         let source_id = source.unwrap_or_else(|| rule.namespace().split('/').next().unwrap_or_default());
                         let list = if doubtful { &mut hints } else { &mut matched };
                         list.push(match description {
@@ -723,6 +746,8 @@ rule Test_Marker {
         assert!(out_of_place("Linux_Trojan_Generic_d3fe3fae", "", b"pub fn ptrace()") && !out_of_place("Linux_Trojan_X", "", b"\x7FELF"));
         let seven = b"7z\xBC\xAF\x27\x1C\0\x04....";
         assert!(out_of_place("Windows_Trojan_Generic_9997489c", "", seven));
+        assert!(out_of_place("Windows_Trojan_Generic_9997489c", "", b"PACK\0\0\0\x02\0\x11\xCB\x1C"));
+        assert!(!out_of_place("Windows_Trojan_Generic_9997489c", "", b"PACK\r\npowershell -enc"));
         let rules = |head: &[u8]| [head, b"\0\0\x01"].concat();
         assert!(out_of_place("Windows_Hacktool_Mimikatz_674fd079", "", &rules(b"YARA-X")));
         assert!(out_of_place("Windows_Hacktool_Mimikatz_674fd079", "", &rules(PAIR)));
@@ -745,7 +770,7 @@ rule Test_Marker {
             other => panic!("{path}: {other:?}"),
         };
         let wide = |s: &str| [b"\xFF\xFE".to_vec(), s.encode_utf16().flat_map(u16::to_le_bytes).collect()].concat();
-        for name in [r"C:\x\notes.txt", r"C:\x\scan.LOG", r"C:\x\chat.jsonl", r"C:\x\README.md"] {
+        for name in [r"C:\x\notes.txt", r"C:\x\scan.LOG", r"C:\x\chat.jsonl", r"C:\x\README.md", r"C:\x\job.output", r"a.jar\Fuzzing - full.pay"] {
             assert!(!alarm(name, b"found: MARK"), "{name}");
         }
         assert!(!alarm(r"C:\x\notes.txt", &wide("found: MARK")));
@@ -758,6 +783,14 @@ rule Test_Marker {
             assert!(alarm(r"C:\x\notes.txt", data), "{data:?}");
         }
         assert!(alarm(r"C:\x\eicar.txt", b"EICAR"));
+        // База данных помнит тексты уведомлений, а сценарий с её началом остаётся сценарием.
+        for (start, name) in [(&b"SQLite format 3\0"[..], r"C:\x\wpndatabase.db"), (b"\x37\x7F\x06\x82\0", r"C:\x\wpndatabase.DB-wal"), (b"SQLite format 3\0", r"C:\x\History")] {
+            assert!(!alarm(name, &[start, b" MARK"].concat()), "{name}");
+            for bad in [r"C:\x\shell.php", r"C:\x\a.exe", r"C:\x\a.exe:b.db"] {
+                assert!(alarm(bad, &[start, b" MARK"].concat()), "{bad}");
+            }
+        }
+        assert!(alarm(r"C:\x\a.db", b"MZ MARK") && alarm(r"C:\x\a.db", b"<?php MARK"));
     }
 
     #[test]
