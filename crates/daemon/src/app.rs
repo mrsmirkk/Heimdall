@@ -111,7 +111,8 @@ pub async fn run(mut shutdown: watch::Receiver<bool>, service: bool) -> anyhow::
         monitor: Arc::clone(&monitor_view),
         baseline: Arc::clone(&baseline_view),
         allowlist: Arc::clone(&allowlist),
-        own: vec![paths.feeds_dir.clone(), paths.quarantine_dir.clone()],
+        // В базе и правилах — приметы самих угроз, а писать сюда может только служба.
+        own: vec![paths.root.clone()],
     }));
     scanner.restore_last().await;
 

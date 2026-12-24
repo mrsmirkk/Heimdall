@@ -1,7 +1,7 @@
 //! Задача проверки: сбор файлов и работа в несколько потоков.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::hash::BuildHasher;
 use std::io::Read;
@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use heimdall_core::alert::SecurityAlert;
+use heimdall_core::alert::{AlertKind, DedupKey, SecurityAlert, Severity};
 use heimdall_core::ipc::DaemonEvent;
 use heimdall_core::scan::{ScanFinding, ScanJobState, ScanJobStatus, ModuleVerdict, MultiScanReport, ScanModule, MAX_FINDINGS, MAX_SCAN_NOTES, MAX_SKIPPED_FILES, MAX_UNCHECKED_ARCHIVES};
 use heimdall_core::scoring::normalize_path;
@@ -21,7 +21,7 @@ use heimdall_core::{Sha256, Timestamp};
 use tokio::sync::{broadcast, mpsc};
 
 use super::pool::Pool;
-use super::{fixed_drives, lock, threat, open_limited, yara, HUGE_PART, ScanContext, ScanEngine, Scanned, MAX_FILES};
+use super::{memory, release_mapped, fixed_drives, lock, threat, open_limited, yara, HUGE_PART, MAP_FROM, ScanContext, ScanEngine, Scanned, MAX_FILES};
 use crate::ipc::ClientToken;
 use crate::storage::{self, Storage};
 use crate::streams;
@@ -100,13 +100,20 @@ impl Item {
     /// одному и обычно меньше архива.
     fn weight(&self, max_file_size: u64) -> u64 {
         let unpacked = if self.contents && self.heavy() { self.size.min(UNPACKED_SHARE) } else { 0 };
-        // Огромный файл читается частями.
-        self.size.min(if self.size > max_file_size { HUGE_PART as u64 } else { u64::MAX }) + unpacked
+        // Отображённое система заберёт назад, как только память понадобится: бюджет — четверть
+        // свободной памяти, поэтому вчетверо меньший вес не даёт занять больше, чем её есть.
+        let held = held(self.size, max_file_size);
+        (if self.size > MAP_FROM { held / 4 } else { held }) + unpacked
     }
 
     fn heavy(&self) -> bool {
         self.size > if self.contents { 8 * 1024 * 1024 } else { 64 * 1024 * 1024 }
     }
+}
+
+/// Сколько файла видно одновременно: огромный смотрят частями.
+fn held(size: u64, max_file_size: u64) -> u64 {
+    if size > max_file_size { HUGE_PART as u64 } else { size }
 }
 
 /// Папка для обхода.
@@ -307,6 +314,12 @@ fn in_parallel<T: Sync, R: Send>(threads: usize, items: &[T], f: impl Fn(&T, &mu
     })
 }
 
+/// Сколько снятых тревог перечисляем в записи журнала.
+const MAX_WITHDRAWN: usize = 20;
+
+/// Как часто смотрим, сколько памяти свободно.
+const MEMORY_CHECK: Duration = Duration::from_millis(250);
+
 /// Все потоки, кроме одного. Приоритет у них ниже обычного: занимают только то, что не
 /// нужно другим программам.
 pub(super) fn thread_count() -> usize {
@@ -352,6 +365,20 @@ struct Budget {
 
 struct Share<'b>(&'b Budget, u64);
 
+impl Share<'_> {
+    /// Понадобилось больше, чем думали. Своё сначала отдаёт: ждать, держа его, нельзя.
+    fn grow(&mut self, bytes: u64) {
+        if bytes > self.1 {
+            let budget = self.0;
+            *lock(&budget.used) -= std::mem::take(&mut self.1);
+            budget.freed.notify_all();
+            let more = budget.take(bytes);
+            self.1 = bytes;
+            std::mem::forget(more);
+        }
+    }
+}
+
 impl Budget {
     fn new(limit: u64) -> Self {
         Self { limit, used: Mutex::default(), freed: Condvar::new(), waited: AtomicU64::new(0) }
@@ -380,21 +407,19 @@ impl Budget {
     }
 }
 
-#[cfg(windows)]
 fn memory_budget() -> u64 {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: структура своя, размер указан, как требует функция.
-    let free = unsafe {
-        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
-        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        if GlobalMemoryStatusEx(&mut m) != 0 { m.ullAvailPhys } else { 0 }
-    };
-    (free / 4).clamp(*MEMORY_BUDGET.start(), *MEMORY_BUDGET.end())
+    (memory().0 / 4).clamp(*MEMORY_BUDGET.start(), *MEMORY_BUDGET.end())
 }
 
-#[cfg(not(windows))]
-fn memory_budget() -> u64 {
-    *MEMORY_BUDGET.start()
+/// Пока идёт проверка, следит, чтобы другим программам хватало памяти: страницы проверяемых
+/// файлов система сама отдаёт поздно. Останавливается, когда закончат все потоки.
+fn keep_memory_free(workers: std::sync::mpsc::Receiver<()>) {
+    let (_, total) = memory();
+    while workers.recv_timeout(MEMORY_CHECK) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+        if memory().0 < total / 8 {
+            release_mapped();
+        }
+    }
 }
 
 impl Drop for Share<'_> {
@@ -404,40 +429,19 @@ impl Drop for Share<'_> {
     }
 }
 
-/// Половина потоков начинает с больших файлов, чтобы такой файл не остался в конце один
-/// на всех, остальные — с обычных. Большому не хватает памяти — берём обычный. Пополняется,
-/// пока собирается список.
+/// Половина потоков начинает с самых больших файлов, чтобы такой файл не остался в конце
+/// один на всех, остальные — с обычных, а потом с меньших из больших. Не хватает памяти на
+/// большой — берём обычный. Пополняется, пока собирается список.
 struct Queue(Mutex<Waiting>);
 
 struct Waiting {
-    /// Самый большой — первым.
-    heavy: BinaryHeap<Heavy>,
+    /// По размеру; номер отличает файлы одного размера.
+    heavy: BTreeMap<(u64, u64), Item>,
+    added: u64,
     small: VecDeque<Item>,
     /// Список ещё собирается.
     open: bool,
 }
-
-struct Heavy(Item);
-
-impl Ord for Heavy {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.size.cmp(&other.0.size)
-    }
-}
-
-impl PartialOrd for Heavy {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for Heavy {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.size == other.0.size
-    }
-}
-
-impl Eq for Heavy {}
 
 enum Next<'b> {
     File(Item, Share<'b>),
@@ -457,20 +461,26 @@ impl Drop for Filling<'_> {
 
 impl Queue {
     fn new() -> Self {
-        Self(Mutex::new(Waiting { heavy: BinaryHeap::new(), small: VecDeque::new(), open: true }))
+        Self(Mutex::new(Waiting { heavy: BTreeMap::new(), added: 0, small: VecDeque::new(), open: true }))
     }
 
     fn push(&self, items: Vec<Item>) {
         let mut waiting = lock(&self.0);
         for item in items {
-            if item.heavy() { waiting.heavy.push(Heavy(item)) } else { waiting.small.push_back(item) }
+            if item.heavy() {
+                waiting.added += 1;
+                let key = (item.size, waiting.added);
+                waiting.heavy.insert(key, item);
+            } else {
+                waiting.small.push_back(item);
+            }
         }
     }
 
     fn pop<'b>(&self, worker: usize, budget: &'b Budget, max_file_size: u64) -> Next<'b> {
         let mut waiting = lock(&self.0);
         if worker % 2 == 1
-            && let Next::File(item, share) = waiting.pop_heavy(budget, max_file_size)
+            && let Next::File(item, share) = waiting.pop_heavy(worker % 2 == 1, budget, max_file_size)
         {
             return Next::File(item, share);
         }
@@ -480,7 +490,7 @@ impl Queue {
             let share = budget.take(item.weight(max_file_size));
             return Next::File(item, share);
         }
-        match waiting.pop_heavy(budget, max_file_size) {
+        match waiting.pop_heavy(worker % 2 == 1, budget, max_file_size) {
             Next::Nothing if waiting.open => Next::Later,
             next => next,
         }
@@ -488,12 +498,12 @@ impl Queue {
 }
 
 impl Waiting {
-    fn pop_heavy<'b>(&mut self, budget: &'b Budget, max_file_size: u64) -> Next<'b> {
-        let Some(Heavy(item)) = self.heavy.peek() else { return Next::Nothing };
-        let Some(share) = budget.try_take(item.weight(max_file_size)) else { return Next::Later };
-        match self.heavy.pop() {
-            Some(Heavy(item)) => Next::File(item, share),
-            None => Next::Nothing,
+    fn pop_heavy<'b>(&mut self, largest: bool, budget: &'b Budget, max_file_size: u64) -> Next<'b> {
+        let next = if largest { self.heavy.last_entry() } else { self.heavy.first_entry() };
+        let Some(next) = next else { return Next::Nothing };
+        match budget.try_take(next.get().weight(max_file_size)) {
+            Some(share) => Next::File(next.remove(), share),
+            None => Next::Later,
         }
     }
 }
@@ -530,6 +540,17 @@ pub(super) struct Runner {
     quiet: bool,
     /// Постоянные диски: только на них служба читает своими правами закрытое от пользователя.
     local: Vec<PathBuf>,
+    refuted: Mutex<Refuted>,
+}
+
+/// Прежние тревоги, которые эта проверка не подтвердила.
+#[derive(Default)]
+struct Refuted {
+    /// Ключи тревог, которые ещё можно снять.
+    open: HashSet<String>,
+    keys: Vec<String>,
+    /// Для записи в журнале; файлов из закрытых папок здесь нет.
+    names: Vec<String>,
 }
 
 impl Runner {
@@ -541,7 +562,7 @@ impl Runner {
         alerts: mpsc::Sender<SecurityAlert>,
         allowlist: Arc<ArcSwap<HashSet<Sha256>>>,
     ) -> Self {
-        Self { engine, storage, job, events, alerts, allowlist, last_emit: Mutex::new(Instant::now()), quiet: false, local: fixed_drives() }
+        Self { engine, storage, job, events, alerts, allowlist, last_emit: Mutex::new(Instant::now()), quiet: false, local: fixed_drives(), refuted: Mutex::default() }
     }
 
     /// Папку, выбранную вручную, служба читает только с правами того, кто её выбрал.
@@ -625,6 +646,10 @@ impl Runner {
 
     pub(super) fn run(&self, plan: &Plan, ctx: &ScanContext) {
         let started = Instant::now();
+        match self.storage.blocking(|c| storage::refutable_alerts(c)) {
+            Ok(open) => lock(&self.refuted).open = open,
+            Err(e) => tracing::warn!(error = %e, "прежние тревоги не прочитаны"),
+        }
         let queue = Queue::new();
         let budget = Budget::new(if self.quiet { *MEMORY_BUDGET.start() } else { memory_budget() });
         let marks = Marks::new(true);
@@ -632,10 +657,14 @@ impl Runner {
         let threads = if self.quiet { QUIET_THREADS.min(thread_count()) } else { thread_count() };
         let pool = Pool::default();
         let mut collected = Duration::ZERO;
+        let (working, workers) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|scope| {
+            scope.spawn(|| keep_memory_free(workers));
             for n in 0..threads {
+                let working = working.clone();
                 let (queue, budget, marks, bytes, pool) = (&queue, &budget, &marks, &bytes, &pool);
                 scope.spawn(move || {
+                    let _working = working;
                     let _priority = LowPriority::enter(self.quiet);
                     let mut scanners = yara::Scanners::new(&ctx.yara, ctx.yara_timeout);
                     loop {
@@ -646,7 +675,7 @@ impl Runner {
                         }
                         let busy = pool.enter();
                         let next = if ctx.cancelled() { Next::Nothing } else { queue.pop(n, budget, ctx.max_file_size) };
-                        let (item, _share) = match next {
+                        let (item, mut share) = match next {
                             Next::File(item, share) => (item, share),
                             Next::Later => {
                                 let started = Instant::now();
@@ -662,7 +691,7 @@ impl Runner {
                                 break;
                             }
                         };
-                        let one = std::panic::AssertUnwindSafe(|| self.check(ctx, &mut scanners, (marks, pool), &item));
+                        let one = std::panic::AssertUnwindSafe(|| self.check(ctx, &mut scanners, (marks, pool), &item, &mut share));
                         match std::panic::catch_unwind(one) {
                             Ok(read) => _ = bytes.fetch_add(read, Ordering::Relaxed),
                             Err(_) => {
@@ -674,6 +703,7 @@ impl Runner {
                     }
                 });
             }
+            drop(working);
             let filling = Filling(&queue);
             Self::collect(plan, &ctx.cancel, &self.local, &|items, missed| {
                 let found = (items.len() + missed.len()) as u64;
@@ -695,6 +725,7 @@ impl Runner {
         if let Some(memory) = &ctx.memory {
             memory.finish();
         }
+        self.withdraw();
         let cancelled = ctx.cancelled();
         let mut done = None;
         self.update(true, |j| {
@@ -714,6 +745,51 @@ impl Runner {
         );
     }
 
+    /// Снимает тревоги, которые проверка не подтвердила. След остаётся одной записью.
+    fn withdraw(&self) {
+        let Refuted { keys, names, .. } = std::mem::take(&mut *lock(&self.refuted));
+        if keys.is_empty() {
+            return;
+        }
+        if let Err(e) = self.storage.blocking(|c| storage::withdraw_alerts(c, &keys)) {
+            tracing::warn!(error = %e, "прежние тревоги не сняты");
+            return;
+        }
+        let now = Timestamp::now();
+        let mut alert = SecurityAlert::new(
+            Severity::Info,
+            AlertKind::Other,
+            tr!("Сняты ложные тревоги: {}", "False alarms withdrawn: {}", keys.len()),
+            DedupKey::Custom(format!("withdrawn:{}", now.0)),
+            now,
+        );
+        let mut lines = vec![t("Эти файлы не изменились, а новые правила угрозой их не считают.", "These files have not changed, and the current rules no longer treat them as threats.").to_owned()];
+        lines.extend(names.iter().take(MAX_WITHDRAWN).cloned());
+        if keys.len() > lines.len() - 1 {
+            lines.push(tr!("и ещё {}", "and {} more", keys.len() + 1 - lines.len()));
+        }
+        alert.details = lines.join("\n");
+        alert.acknowledged = true;
+        let _ = self.alerts.blocking_send(alert);
+    }
+
+    /// Запоминает, что прежняя тревога на этот файл не подтвердилась. Только если проверено
+    /// всё, что и тогда: правила отработали, архив раскрыт целиком.
+    fn refute(&self, ctx: &ScanContext, item: &Item, closed: bool, report: &MultiScanReport) {
+        let whole = item.contents && ctx.archive_max_unpacked.is_some() && report.archive.as_ref().is_none_or(|a| a.complete());
+        let mut refuted = lock(&self.refuted);
+        if refuted.open.is_empty() || !whole || !(report.genuine || super::rules_finished(&report.results)) {
+            return;
+        }
+        let key = format!("{:?}", DedupKey::scan(&item.path, &report.sha256));
+        if refuted.open.remove(&key) {
+            refuted.keys.push(key);
+            if !closed {
+                refuted.names.push(item.path.display().to_string());
+            }
+        }
+    }
+
     /// Учитывает то, что проверить не удалось.
     fn miss(&self, m: Missed) {
         self.update(false, |j| {
@@ -725,8 +801,8 @@ impl Runner {
     }
 
     /// Проверяет файл и его скрытые потоки; возвращает число прочитанных байт.
-    fn check(&self, ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, with: (&Marks, &Pool), item: &Item) -> u64 {
-        let mut read = self.check_one(ctx, scanners, with, item);
+    fn check(&self, ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, with: (&Marks, &Pool), item: &Item, share: &mut Share<'_>) -> u64 {
+        let mut read = self.check_one(ctx, scanners, with, item, share);
         if item.streams {
             let list = || streams::list(&item.path);
             let hidden = match &item.token {
@@ -739,13 +815,13 @@ impl Runner {
                     j.total = j.total.map(|t| t + 1);
                 });
                 let stream = Item { size: 0, path, contents: item.contents, image: false, streams: false, token: item.token.clone(), closed: item.closed };
-                read += self.check_one(ctx, scanners, with, &stream);
+                read += self.check_one(ctx, scanners, with, &stream, share);
             }
         }
         read
     }
 
-    fn check_one(&self, ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, (marks, pool): (&Marks, &Pool), item: &Item) -> u64 {
+    fn check_one(&self, ctx: &ScanContext, scanners: &mut yara::Scanners<'_>, (marks, pool): (&Marks, &Pool), item: &Item, share: &mut Share<'_>) -> u64 {
         let path = &item.path;
         self.update(false, |j| j.current = (!item.closed).then(|| path.clone()));
         let started = Instant::now();
@@ -776,9 +852,15 @@ impl Runner {
         let opening = started.elapsed();
         let mut reading = Duration::ZERO;
         let scanned = opened.and_then(|(mut file, size)| {
-            if size > ctx.max_file_size {
-                return self.engine.scan_huge(ctx, scanners, Some(pool), path, &mut file, mark).map(|s| (s, size));
+            if size > MAP_FROM && size <= ctx.max_file_size
+                && let Some(s) = self.engine.scan_mapped(ctx, scanners, Some(pool), path, &mut file, size, item.contents, mark.clone())?
+            {
+                return Ok((s, size));
             }
+            if size > ctx.max_file_size {
+                return self.engine.scan_huge(ctx, scanners, Some(pool), path, &mut file, mark, &mut || share.grow(HUGE_PART as u64)).map(|s| (s, size));
+            }
+            share.grow(size);
             let mut data = Vec::with_capacity(size as usize);
             let before = Instant::now();
             file.read_to_end(&mut data)?;
@@ -789,13 +871,15 @@ impl Runner {
         let (scanned, read) = match scanned {
             Ok(s) => s,
             // Временный файл исчез, пока до него дошла очередь, — его больше нет и в счёте.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Или стал ссылкой на самого себя (ERROR_CANT_RESOLVE_FILENAME): файла за ней нет.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || (cfg!(windows) && e.raw_os_error() == Some(1921)) => {
                 self.update(false, |j| {
                     j.listed = j.listed.saturating_sub(1);
                     j.total = j.total.map(|t| t.saturating_sub(1));
                 });
                 return 0;
             }
+            Err(_) if ctx.cancelled() => return 0,
             Err(e) => {
                 tracing::debug!(path = %path.display(), error = %e, "файл не проверен");
                 self.miss(Missed { path: path.clone(), closed: item.closed, why: why(&e) });
@@ -830,6 +914,8 @@ impl Runner {
         let note = (counted && !hit).then(|| note(&report));
         if let Some(alert) = alert {
             let _ = self.alerts.blocking_send(alert);
+        } else if counted || !detected {
+            self.refute(ctx, item, closed, &report);
         }
         let inside = report.archive.as_ref().map_or(0, |a| a.checked);
         let unchecked = report.archive.as_ref().filter(|a| !a.complete()).map(|a| a.summary());
@@ -960,7 +1046,10 @@ impl LowPriority {
         #[cfg(windows)]
         // SAFETY: псевдохэндл текущего потока; поток свой и после проверки завершится.
         unsafe {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_PRIORITY_BELOW_NORMAL};
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_PRIORITY_BELOW_NORMAL, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW, SetThreadInformation, ThreadMemoryPriority};
+            // Когда памяти мало, система первыми заберёт страницы проверяемых файлов.
+            let low = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_LOW };
+            SetThreadInformation(GetCurrentThread(), ThreadMemoryPriority, (&raw const low).cast(), size_of_val(&low) as u32);
             SetThreadPriority(GetCurrentThread(), if background { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_PRIORITY_BELOW_NORMAL });
         }
         Self
@@ -978,7 +1067,7 @@ mod tests {
         let queue = Queue::new();
         queue.push(vec![item(1, true), item(20 * mb, true), item(50 * mb, false)]);
         queue.push(vec![item(90 * mb, true), item(2, true)]);
-        let budget = Budget::new(SMALL_SHARE + 160 * mb);
+        let budget = Budget::new(SMALL_SHARE + 120 * mb);
         let size = |n: &Next<'_>| if let Next::File(i, _) = n { i.size } else { 0 };
         let first = queue.pop(0, &budget, u64::MAX);
         assert_eq!(size(&first), 1, "обычные файлы — в исходном порядке");
@@ -988,7 +1077,9 @@ mod tests {
         assert_eq!(size(&queue.pop(1, &budget, u64::MAX)), 2);
         assert!(matches!(queue.pop(0, &budget, u64::MAX), Next::Later));
         drop((first, big));
-        assert_eq!(size(&queue.pop(0, &budget, u64::MAX)), 20 * mb);
+        queue.push(vec![item(30 * mb, true)]);
+        assert_eq!(size(&queue.pop(0, &budget, u64::MAX)), 20 * mb, "остальные потоки берут меньшие из больших");
+        assert_eq!(size(&queue.pop(1, &budget, u64::MAX)), 30 * mb);
         assert!(matches!(queue.pop(1, &budget, u64::MAX), Next::Later), "список ещё собирается");
         drop(Filling(&queue));
         assert!(matches!(queue.pop(1, &budget, u64::MAX), Next::Nothing));
@@ -1047,6 +1138,19 @@ mod tests {
         assert_eq!(names, [("open.txt".to_owned(), false), ("secret.txt".to_owned(), true)]);
         assert!(missed.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn share_grows_only_after_giving_its_own_back() {
+        let budget = Budget::new(100);
+        let (mut a, mut b) = (budget.take(40), budget.take(40));
+        a.grow(10);
+        assert_eq!(*lock(&budget.used), 80, "меньше не бывает");
+        std::thread::scope(|scope| {
+            let both = [scope.spawn(move || a.grow(90)), scope.spawn(move || b.grow(90))];
+            both.into_iter().for_each(|t| t.join().unwrap());
+        });
+        assert_eq!(*lock(&budget.used), 0);
     }
 
     #[test]

@@ -67,9 +67,18 @@ impl AlertBus {
         match self.dedup.submit(alert, now) {
             DedupOutcome::New(alert) => {
                 tracing::info!(id = %alert.id, severity = ?alert.severity, title = %alert.title, "новый алерт");
-                if let Err(e) = self.storage.insert_alert((*alert).clone()).await {
-                    tracing::error!(error = %e, "запись алерта в SQLite");
-                }
+                let saved = if alert.dedup_key.is_scan() {
+                    self.storage.replace_alert((*alert).clone()).await
+                } else {
+                    self.storage.insert_alert((*alert).clone()).await.map(|()| (*alert).clone())
+                };
+                let alert = match saved {
+                    Ok(saved) => Box::new(saved),
+                    Err(e) => {
+                        tracing::error!(error = %e, "запись алерта в SQLite");
+                        alert
+                    }
+                };
                 // Ошибка send означает лишь отсутствие подписчиков (UI закрыт).
                 let _ = self.events.send(DaemonEvent::Alert(alert));
             }
@@ -90,6 +99,24 @@ mod tests {
 
     fn alert() -> SecurityAlert {
         SecurityAlert::new(Severity::Warning, AlertKind::Other, "повтор", DedupKey::Custom("same".into()), Timestamp::now())
+    }
+
+    /// Каждая проверка находит тот же файл заново — строка в журнале остаётся одна.
+    #[tokio::test]
+    async fn same_file_found_again_keeps_one_row() {
+        let storage = Storage::open_in_memory().unwrap();
+        let (events, _) = broadcast::channel(8);
+        let (_tx, mut bus) = channel(storage.clone(), events, Duration::ZERO, Arc::default());
+        let found = |sha: u8, first| {
+            let key = DedupKey::scan(std::path::Path::new(r"C:\a.exe"), &heimdall_core::Sha256([sha; 32]));
+            SecurityAlert::new(Severity::Warning, AlertKind::YaraMatch, "находка", key, Timestamp(first))
+        };
+        bus.handle(found(1, 10)).await;
+        bus.handle(found(1, 20)).await;
+        let list = storage.list_alerts(None, 10).await.unwrap();
+        assert_eq!((list.len(), list[0].count, list[0].first_seen), (1, 2, Timestamp(10)));
+        bus.handle(found(2, 30)).await;
+        assert_eq!(storage.list_alerts(None, 10).await.unwrap().len(), 2, "другое содержимое — другая находка");
     }
 
     /// После очистки журнала повтор того же события — новая запись, а не

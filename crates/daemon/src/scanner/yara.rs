@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::Context;
 use heimdall_core::scan::ModuleVerdict;
 
-use super::yara_split;
+use super::{archive, yara_split};
 use crate::feed_updater::parse::{CountingReader, ValidationError};
 
 use heimdall_core::i18n::t;
@@ -203,6 +203,16 @@ pub fn load(source_id: &str, path: &Path) -> anyhow::Result<LoadedRuleset> {
     Ok(LoadedRuleset { source_id: source_id.to_owned(), rules, rule_count })
 }
 
+#[cfg(test)]
+pub fn loaded_for_tests(text: &str) -> LoadedRuleset {
+    let rules = || {
+        let mut c = yara_x::Compiler::new();
+        c.add_source(text).unwrap();
+        c.build()
+    };
+    LoadedRuleset { source_id: "t".into(), rules: [rules(), rules()], rule_count: 1 }
+}
+
 /// Правило указывает на подозрительное, а не на вирус: авторы наборов отмечают это баллом
 /// (`score`) или именем. `severity` из elastic не в счёт: 50 стоит и у правил на руткиты.
 /// `MalCert` узнаёт только сертификат: украденным у NVIDIA подписаны и её настоящие файлы. Такие правила пишут для аналитиков, и на безопасных
@@ -212,12 +222,53 @@ fn is_hint(name: &str, score: Option<i64>) -> bool {
     const SURE: i64 = 75;
     const WEAK: i64 = 60;
     let lower = name.to_ascii_lowercase();
-    let named = ["susp_", "pua_", "pup_", "methodology_"].iter().any(|p| lower.starts_with(p))
-        || ["hunting", "anomaly", "suspicious", "vulndriver", "malcert"].iter().any(|w| lower.contains(w));
+    let named = ["susp_", "pua_", "pup_", "methodology_", "vuln_"].iter().any(|p| lower.starts_with(p))
+        || ["_susp_", "hunting", "anomaly", "suspicious", "vulndriver", "malcert", "cloaked_rar"].iter().any(|w| lower.contains(w));
     // Без балла — как в самом signature-base: 75, если имя не говорит об обратном.
     // Общее правило, а не на известное семейство, уверенным делает только высокий балл.
     let doubtful = named || lower.contains("generic");
     score.map_or(named, |s| s < if doubtful { SURE } else { WEAK })
+}
+
+/// Правило сработало не на том, для чего написано: слова из программы нашлись в тексте,
+/// правило для Linux — на файле, который там не запустится, а байты программы — в сжатых
+/// данных. Содержимое архива проверяется отдельно, уже распакованным.
+fn out_of_place(name: &str, description: &str, data: &[u8]) -> bool {
+    let elf = data.starts_with(b"\x7FELF");
+    let mac = data.first_chunk().is_some_and(|m| {
+        matches!(u32::from_be_bytes(*m), 0xFEED_FACE | 0xFEED_FACF | 0xCEFA_EDFE | 0xCFFA_EDFE | 0xCAFE_BABE)
+    });
+    let about = description.to_ascii_lowercase();
+    let of_program = ["string in executable", "keyword in executable", "string in an executable"].iter().any(|p| about.contains(p));
+    (name.starts_with("Linux_") && !elf)
+        || (name.starts_with("MacOS_") && !mac)
+        || (of_program && !(elf || mac || data.starts_with(yara_split::PROGRAM)))
+        // Собранные правила YARA содержат приметы всех угроз сразу.
+        || ([PAIR, b"YARA"].iter().any(|m| data.starts_with(m)) && archive::binary(data))
+        || (["Windows_", "Multi_"].iter().any(|p| name.starts_with(p)) && archive::is_packed(data))
+}
+
+/// Журнал или заметка: Windows откроет такой файл в редакторе, а не запустит. Слова из описаний
+/// вирусов там — рассказ о них, и правило видит в них только подсказку. Имя запоминается вместе
+/// с ответом: переименованный в сценарий файл проверяется заново. Программа, сценарий со своей
+/// первой строкой и поток внутри другого файла (`x.exe:a.txt`) текстом не считаются.
+fn is_plain_text(path: &Path, data: &[u8]) -> bool {
+    const TEXT: [&str; 4] = ["txt", "log", "jsonl", "md"];
+    let text = path.extension().is_some_and(|e| TEXT.iter().any(|t| e.eq_ignore_ascii_case(t)));
+    if !text || path.file_name().is_some_and(|n| n.to_string_lossy().contains(':')) {
+        return false;
+    }
+    let start = &data[..data.len().min(512)];
+    let start = if data.starts_with(b"\xFF\xFE") {
+        // Так пишет в файл Windows PowerShell: по два байта на букву.
+        String::from_utf16_lossy(&start[2..].as_chunks().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>())
+    } else if data.starts_with(yara_split::PROGRAM) || data.contains(&0) {
+        return false;
+    } else {
+        String::from_utf8_lossy(start).into_owned()
+    };
+    let start = start.trim_start_matches('\u{FEFF}').trim_start().to_ascii_lowercase();
+    !start.contains('\0') && !["#!", "<?", "<%", "<script", "<job"].iter().any(|s| start.starts_with(s))
 }
 
 /// Значения внешних переменных для конкретного файла.
@@ -265,6 +316,7 @@ impl<'r> Scanners<'r> {
         // Уверенные правила и подсказки.
         let (mut matched, mut hints) = (Vec::new(), Vec::new());
         let mut errors: Vec<String> = Vec::new();
+        let mut plain_text = None;
         for (source_id, scanner) in &mut self.items[usize::from(!program)] {
             for (name, value) in [
                 ("filename", filename.as_str()),
@@ -287,7 +339,12 @@ impl<'r> Scanners<'r> {
                             ("score", yara_x::MetaValue::Integer(n)) => Some(n),
                             _ => None,
                         });
-                        let list = if is_hint(rule.identifier(), score) { &mut hints } else { &mut matched };
+                        let doubtful = is_hint(rule.identifier(), score)
+                            || out_of_place(rule.identifier(), description.as_deref().unwrap_or_default(), vars.data)
+                            // Учебный «вирус» EICAR как раз и хранят в текстовом файле.
+                            || (!rule.identifier().to_ascii_lowercase().contains("eicar")
+                                && *plain_text.get_or_insert_with(|| is_plain_text(vars.path, vars.data)));
+                        let list = if doubtful { &mut hints } else { &mut matched };
                         list.push(match description {
                             Some(d) => format!("{source_id}: {} — {d}", rule.identifier()),
                             None => format!("{source_id}: {}", rule.identifier()),
@@ -413,10 +470,58 @@ rule Test_Marker {
     }
 
     #[test]
+    fn rules_met_out_of_place_are_only_hints() {
+        let miner = "Detects mining pool protocol string in Executable";
+        assert!(out_of_place("CoinMiner_Strings", miner, b"let pool = \"stratum\";"));
+        assert!(!out_of_place("CoinMiner_Strings", miner, b"MZ\x90") && !out_of_place("CoinMiner_Strings", miner, b"\x7FELF"));
+        assert!(out_of_place("Linux_Trojan_Generic_d3fe3fae", "", b"pub fn ptrace()") && !out_of_place("Linux_Trojan_X", "", b"\x7FELF"));
+        let seven = b"7z\xBC\xAF\x27\x1C\0\x04....";
+        assert!(out_of_place("Windows_Trojan_Generic_9997489c", "", seven));
+        let rules = |head: &[u8]| [head, b"\0\0\x01"].concat();
+        assert!(out_of_place("Windows_Hacktool_Mimikatz_674fd079", "", &rules(b"YARA-X")));
+        assert!(out_of_place("Windows_Hacktool_Mimikatz_674fd079", "", &rules(PAIR)));
+        assert!(!out_of_place("Windows_Hacktool_Mimikatz_674fd079", "", b"YARA-X\r\npowershell -enc"), "сценарий так не спрячется");
+        // Приёмы против самих архиваторов и скрипты — по-прежнему тревога.
+        assert!(!out_of_place("EXPL_WinRAR_CVE_2023_38831", "", b"Rar!\x1A\x07\x01\0"));
+        assert!(!out_of_place("Windows_Trojan_Powershell", "", b"powershell -enc") && !out_of_place("Gen_Base64_EXE", "Detects Base64 encoded Executable in Executable", b"TVqQ"));
+    }
+
+    #[test]
+    fn words_about_viruses_in_plain_text_are_only_hints() {
+        let loaded = [loaded_for_tests(
+            r#"rule Windows_Trojan_Kronos { strings: $a = "MARK" ascii wide condition: $a }
+               rule Multi_EICAR { strings: $a = "EICAR" condition: $a }"#,
+        )];
+        let mut scanners = Scanners::new(&loaded, Duration::from_secs(5));
+        let mut alarm = |path: &str, data: &[u8]| match scanners.scan(&FileVars { path: Path::new(path), data }) {
+            ModuleVerdict::Detected { .. } => true,
+            ModuleVerdict::Unusual { .. } => false,
+            other => panic!("{path}: {other:?}"),
+        };
+        let wide = |s: &str| [b"\xFF\xFE".to_vec(), s.encode_utf16().flat_map(u16::to_le_bytes).collect()].concat();
+        for name in [r"C:\x\notes.txt", r"C:\x\scan.LOG", r"C:\x\chat.jsonl", r"C:\x\README.md"] {
+            assert!(!alarm(name, b"found: MARK"), "{name}");
+        }
+        assert!(!alarm(r"C:\x\notes.txt", &wide("found: MARK")));
+        // То же содержимое под именем, которое запускается или ничего не говорит.
+        for name in [r"C:\x\notes.ps1", r"C:\x\notes.txt.vbs", r"C:\x\notes", r"C:\x\a.html", r"C:\x\a.exe:notes.txt", r"C:\x\notes.txt:a"] {
+            assert!(alarm(name, b"found: MARK"), "{name}");
+        }
+        // Имя текста не прячет программу, двоичные данные и сценарий.
+        for data in [&b"MZ MARK"[..], b"text\0 MARK", b"<?php MARK", b"\xEF\xBB\xBF\r\n<Script> MARK", b"#!/bin/sh\nMARK", &wide("<?php MARK")] {
+            assert!(alarm(r"C:\x\notes.txt", data), "{data:?}");
+        }
+        assert!(alarm(r"C:\x\eicar.txt", b"EICAR"));
+    }
+
+    #[test]
     fn hints_are_unusual_and_do_not_hide_a_sure_rule() {
         assert!(is_hint("SUSP_NET_NAME_ConfuserEx", Some(40)) && is_hint("Brooxml_Hunting", Some(70)));
         assert!(is_hint("Windows_VulnDriver_Cpuz_8e4b0e76", None) && is_hint("SUSP_X", None));
         assert!(!is_hint("SUSP_X", Some(80)) && !is_hint("webshell_php", Some(70)));
+        assert!(is_hint("VULN_KeePass_DB_Brute_Forcible", Some(60)) && !is_hint("VULN_PHP_Hack_Backdoored_Phpass_May21", Some(75)));
+        assert!(is_hint("PowerShell_Susp_Parameter_Combo", Some(60)) && !is_hint("PowerShell_Susp_Parameter_Combo", Some(80)));
+        assert!(is_hint("Cloaked_RAR_File", None) && !is_hint("EXE_cloaked_as_TXT", None));
         assert!(is_hint("Windows_Generic_MalCert_370fedab", None));
         assert!(is_hint("WEBSHELL_PHP_Generic_Callback", Some(60)) && !is_hint("WildNeutron_Sample_1", Some(60)));
         assert!(!is_hint("Windows_Generic_Threat_604a8763", None) && !is_hint("Windows_Trojan_CobaltStrike", None) && !is_hint("PoisonIvy", None));

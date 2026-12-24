@@ -101,7 +101,7 @@ pub(crate) fn fixed_drives() -> Vec<std::path::PathBuf> {
 /// Только для постоянных дисков: у флешки или сети чтение может оборваться, а ошибка
 /// чтения отображённой страницы завершает процесс. Пока отображение живо, менять файл
 /// никому нельзя; если он уже открыт на запись — `None`.
-pub(crate) fn map_file(file: &std::fs::File) -> Option<(memmap2::Mmap, std::fs::File)> {
+pub(crate) fn map_file(file: &std::fs::File) -> Option<(Mapped, std::fs::File)> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, GetFinalPathNameByHandleW, ReOpenFile};
@@ -125,7 +125,54 @@ pub(crate) fn map_file(file: &std::fs::File) -> Option<(memmap2::Mmap, std::fs::
     // SAFETY: отображение хранит копию описателя `locked`, поэтому запись в файл закрыта
     // для всех, пока оно живо.
     let map = unsafe { memmap2::Mmap::map(&locked) }.ok()?;
-    Some((map, locked))
+    MAPPED.lock().unwrap_or_else(|p| p.into_inner()).push((map.as_ptr() as usize, map.len()));
+    Some((Mapped(map), locked))
+}
+
+/// Все живые отображения: начало и длина.
+static MAPPED: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Файл, отображённый в память.
+pub(crate) struct Mapped(memmap2::Mmap);
+
+impl std::ops::Deref for Mapped {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // Из списка — раньше, чем отображение закроется.
+        let mut all = MAPPED.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = all.iter().position(|m| m.0 == self.0.as_ptr() as usize) {
+            all.swap_remove(n);
+        }
+    }
+}
+
+/// Отдаёт системе страницы отображённых файлов. Они остаются в кэше диска, но считаются
+/// свободной памятью; понадобятся снова — вернутся сами.
+pub(crate) fn release_mapped() {
+    use windows_sys::Win32::System::Memory::VirtualUnlock;
+    for &(start, len) in MAPPED.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        // SAFETY: пока список занят, отображение не закроется. Для незакреплённых страниц
+        // вызов лишь убирает их из рабочего набора и возвращает ошибку ERROR_NOT_LOCKED.
+        unsafe { VirtualUnlock(start as *const _, len) };
+    }
+}
+
+/// Свободная и вся память.
+pub(crate) fn memory() -> (u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: структура своя, размер указан, как требует функция.
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut m) != 0 { (m.ullAvailPhys, m.ullTotalPhys) } else { (0, 0) }
+    }
 }
 
 #[cfg(test)]
@@ -144,7 +191,8 @@ mod tests {
         drop(locked);
         drop(file);
         assert!(std::fs::OpenOptions::new().append(true).open(&path).is_err());
-        assert_eq!(&map[..], b"12345");
+        release_mapped();
+        assert_eq!(&map[..], b"12345", "отданное системе читается снова");
         drop(map);
         assert!(std::fs::OpenOptions::new().append(true).open(&path).is_ok());
         std::fs::remove_file(&path).unwrap();

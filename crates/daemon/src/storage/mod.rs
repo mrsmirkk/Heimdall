@@ -242,6 +242,29 @@ impl Storage {
         .await
     }
 
+    /// Записывает находку сканера вместо прежней о том же файле с тем же содержимым:
+    /// каждая новая проверка не должна добавлять строку. Возвращает её со счётчиком.
+    pub async fn replace_alert(&self, mut alert: SecurityAlert) -> anyhow::Result<SecurityAlert> {
+        let key = format!("{:?}", alert.dedup_key);
+        let old = self
+            .call(move |c| {
+                let old: (Option<i64>, u32) = c.query_row(
+                    "SELECT MIN(first_seen), COALESCE(SUM(count), 0) FROM alerts WHERE dedup_key = ?1",
+                    [&key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                c.execute("DELETE FROM alerts WHERE dedup_key = ?1", [&key])?;
+                Ok(old)
+            })
+            .await?;
+        if let (Some(first_seen), count) = old {
+            alert.first_seen = Timestamp(first_seen);
+            alert.count = alert.count.saturating_add(count);
+        }
+        self.insert_alert(alert.clone()).await?;
+        Ok(alert)
+    }
+
     pub async fn update_alert_count(
         &self,
         id: Uuid,
@@ -251,7 +274,7 @@ impl Storage {
     ) -> anyhow::Result<()> {
         self.call(move |c| {
             c.execute(
-                "UPDATE alerts SET count = ?2, last_seen = ?3,
+                "UPDATE alerts SET count = MAX(count, ?2), last_seen = ?3,
                         severity = MAX(severity, COALESCE(?4, severity))
                  WHERE id = ?1",
                 params![&id.as_bytes()[..], count, last_seen.0, escalated_to.map(severity_code)],
@@ -300,6 +323,22 @@ impl Storage {
         self.call(|c| Ok(c.query_row("SELECT COUNT(*) FROM alerts WHERE acknowledged = 0", [], |r| r.get(0))?))
             .await
     }
+}
+
+/// Ключи тревог, которые новая проверка может снять: только правила YARA. Совпадение по
+/// хешу и ответ ClamAV так не снимаются: базы может не быть сейчас.
+pub fn refutable_alerts(c: &Connection) -> anyhow::Result<std::collections::HashSet<String>> {
+    let mut stmt = c.prepare("SELECT dedup_key FROM alerts WHERE kind = 'YaraMatch' AND instr(dedup_key, 'rule: \"scan:') > 0")?;
+    let keys = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(keys)
+}
+
+pub fn withdraw_alerts(c: &Connection, keys: &[String]) -> anyhow::Result<()> {
+    let mut stmt = c.prepare("DELETE FROM alerts WHERE dedup_key = ?1 AND kind = 'YaraMatch'")?;
+    for key in keys {
+        stmt.execute([key])?;
+    }
+    Ok(())
 }
 
 // ───────────── Применение фидов (вызывается внутри транзакции) ─────────────

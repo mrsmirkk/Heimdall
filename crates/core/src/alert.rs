@@ -71,6 +71,15 @@ impl DedupKey {
             rule: rule.into(),
         }
     }
+
+    /// Находка сканера: этот файл с этим содержимым.
+    pub fn scan(path: &std::path::Path, sha256: &Sha256) -> Self {
+        Self::path_rule(path, format!("scan:{sha256}"))
+    }
+
+    pub fn is_scan(&self) -> bool {
+        matches!(self, Self::PathRule { rule, .. } if rule.starts_with("scan:"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

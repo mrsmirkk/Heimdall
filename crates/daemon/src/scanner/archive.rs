@@ -17,8 +17,8 @@ use std::borrow::Cow;
 use std::io::{Cursor, Read};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use heimdall_core::scan::{ArchiveScan, ArchiveStop};
 use memchr::memmem;
@@ -39,6 +39,12 @@ const MAX_DIRECTORY: usize = 1_000_000;
 const MAX_DEPTH: usize = 5;
 /// Сколько библиотеки берут сверх самого словаря.
 const DICTIONARY_SPARE: u64 = 16 * 1024 * 1024;
+/// Столько памяти оставляем другим программам, раскрывая архив с огромным словарём.
+const LEFT_FREE: u64 = 512 * 1024 * 1024;
+/// Сколько ждём, пока память освободится.
+const MEMORY_WAIT: Duration = Duration::from_secs(60);
+/// Такие архивы раскрываются по одному на всю службу.
+static HUGE_DICTIONARY: Mutex<()> = Mutex::new(());
 /// Длина имени файла в отчёте.
 const MAX_NAME: usize = 260;
 
@@ -76,14 +82,26 @@ pub fn containers(data: &[u8]) -> Vec<(Kind, Range<usize>)> {
 /// любое правило, поэтому совпадение по сырым данным ничего не значит.
 pub fn is_disk(data: &[u8]) -> bool {
     const VIRTUAL: [&[u8]; 5] = [b"vhdxfile", b"conectix", b"KDMV", b"QFI\xFB", b"<<< "];
-    VIRTUAL.iter().any(|m| data.starts_with(m)) || image::detect(data)
+    (binary(data) && VIRTUAL.iter().any(|m| data.starts_with(m))) || image::detect(data)
+}
+
+/// Нулевые байты в начале есть у любого двоичного формата, а в сценарии им не место:
+/// иначе он прикрылся бы чужой сигнатурой в первой строке.
+pub fn binary(data: &[u8]) -> bool {
+    data[..data.len().min(512)].contains(&0)
+}
+
+/// Сжатый архив: его сырые байты случайны, а файлы внутри проверяются отдельно.
+pub fn is_packed(data: &[u8]) -> bool {
+    binary(data) && matches!(detect(data), Some(Kind::Zip | Kind::SevenZip | Kind::Rar | Kind::Cab))
 }
 
 /// Снимок памяти Windows — всей системы или одной программы. В нём обрывки всего, что
 /// было в памяти, в том числе баз антивирусов, а запустить его нельзя.
 pub fn is_memory_dump(data: &[u8]) -> bool {
-    // У снимка программы за именем формата идёт его версия.
-    data.starts_with(b"PAGEDU64") || data.starts_with(b"PAGEDUMP") || (data.starts_with(b"MDMP") && data.get(4..6) == Some(b"\x93\xA7"))
+    // За именем формата идут его версия и у снимка программы — число разделов.
+    let system = [b"PAGEDU64", b"PAGEDUMP"].iter().any(|m| data.starts_with(*m)) && data.get(8..12) == Some(&[0x0F, 0, 0, 0]);
+    system || (data.starts_with(b"MDMP\x93\xA7") && data.get(10..12) == Some(&[0, 0]))
 }
 
 /// Архив по сигнатуре в начале: расширению верить нельзя.
@@ -113,6 +131,9 @@ pub struct Limits {
     pub max_held: u64,
     /// Память словаря распаковщика. Архив со словарём больше не читается.
     pub max_dictionary: u64,
+    /// Сколько памяти свободно. Если известно, 7z с большим словарём всё же раскрывается —
+    /// когда она есть.
+    pub free_memory: Option<fn() -> u64>,
     pub deadline: Instant,
     pub cancel: Arc<AtomicBool>,
 }
@@ -169,6 +190,10 @@ pub struct Walker<'a> {
     visitor: &'a mut dyn Visitor,
     /// Сам файл архива, если он отображён в память: библиотека RAR иначе скопирует его.
     pub source: Option<std::fs::File>,
+    /// Не хватило памяти: в другой раз результат может быть иным.
+    pub starved: bool,
+    /// Архив с огромным словарём уже раскрывает этот обход: он может лежать в таком же.
+    alone: bool,
 }
 
 /// Чем кончилось чтение одного файла.
@@ -198,9 +223,25 @@ impl<R: Read + ?Sized> Read for Guarded<'_, R> {
     }
 }
 
+/// Наибольший словарь архива 7z: заявленный и сколько памяти он займёт на деле. Память
+/// растёт вместе с распакованным, поэтому больше самих данных она не бывает.
+fn huge_dictionary(archive: &sevenz_rust2::Archive) -> (u64, u64) {
+    use sevenz_rust2::EncoderMethod;
+    let of = |c: &sevenz_rust2::Coder| match (c.encoder_method_id(), c.properties()) {
+        (EncoderMethod::ID_LZMA2, [40, ..]) => u64::from(u32::MAX),
+        (EncoderMethod::ID_LZMA2, [bits @ 0..40, ..]) => u64::from(2 | (bits & 1)) << (bits / 2 + 11),
+        (EncoderMethod::ID_LZMA, [_, a, b, c, d, ..]) => u64::from(u32::from_le_bytes([*a, *b, *c, *d])),
+        _ => 0,
+    };
+    archive.blocks.iter().fold((0, 0), |(declared, need), b| {
+        let dictionary = b.coders.iter().map(of).max().unwrap_or(0);
+        (declared.max(dictionary), need.max(dictionary.min(b.get_unpack_size())))
+    })
+}
+
 impl<'a> Walker<'a> {
     pub fn new(limits: Limits, visitor: &'a mut dyn Visitor) -> Self {
-        Self { left: limits.max_total, limits, held: 0, scan: ArchiveScan::default(), visitor, source: None }
+        Self { left: limits.max_total, limits, held: 0, scan: ArchiveScan::default(), visitor, source: None, starved: false, alone: false }
     }
 
     pub fn run(&mut self, containers: &[(Kind, Range<usize>)], data: &[u8]) {
@@ -402,9 +443,55 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Ждёт очереди и `need` байт свободной памяти.
+    fn reserve(&mut self, need: u64) -> Option<Option<MutexGuard<'static, ()>>> {
+        let free = self.limits.free_memory?;
+        let until = self.limits.deadline.min(Instant::now() + MEMORY_WAIT);
+        let mut turn = None;
+        loop {
+            if turn.is_none() && !self.alone {
+                turn = match HUGE_DICTIONARY.try_lock() {
+                    Ok(g) => Some(g),
+                    Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                    Err(TryLockError::WouldBlock) => None,
+                };
+            }
+            let ours = self.alone || turn.is_some();
+            if ours && free() >= need.saturating_add(LEFT_FREE) {
+                return Some(turn);
+            }
+            // Пока очередь занята, ждём столько, сколько дано на архив.
+            let until = if ours { until } else { self.limits.deadline };
+            if self.limits.cancel.load(Ordering::Relaxed) || Instant::now() >= until {
+                self.starved = true;
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn seven_zip(&mut self, data: &[u8], prefix: &str, depth: usize) {
-        use sevenz_rust2::{ArchiveReader, EntryDecision, Error, Password};
-        let reader = ArchiveReader::new_with_memory_limit(Cursor::new(data), Password::empty(), ((self.limits.max_dictionary + DICTIONARY_SPARE) / 1024) as usize);
+        use sevenz_rust2::{ArchiveReader, Password};
+        let open = |dictionary: u64| {
+            ArchiveReader::new_with_memory_limit(Cursor::new(data), Password::empty(), ((dictionary + DICTIONARY_SPARE) / 1024) as usize)
+        };
+        let mut reader = open(self.limits.max_dictionary);
+        let huge = reader.as_ref().ok().map(|r| huge_dictionary(r.archive())).filter(|(declared, _)| *declared > self.limits.max_dictionary);
+        if let Some((declared, need)) = huge
+            && let Some(turn) = self.reserve(need)
+        {
+            reader = open(declared);
+            let before = std::mem::replace(&mut self.alone, true);
+            self.seven_zip_entries(reader, prefix, depth);
+            self.alone = before;
+            drop(turn);
+            return;
+        }
+        self.seven_zip_entries(reader, prefix, depth);
+    }
+
+    fn seven_zip_entries(&mut self, reader: Result<sevenz_rust2::ArchiveReader<Cursor<&[u8]>>, sevenz_rust2::Error>, prefix: &str, depth: usize) {
+        use sevenz_rust2::{EntryDecision, Error};
         let mut reader = match reader {
             Ok(r) => r,
             // Зашифровано само оглавление: не видно даже имён.
@@ -854,6 +941,7 @@ pub(crate) mod tests {
             max_members: 20_000,
             max_held: 512 << 20,
             max_dictionary: 256 << 20,
+            free_memory: None,
             deadline: Instant::now() + Duration::from_secs(60),
             cancel: Arc::default(),
         }
@@ -874,6 +962,30 @@ pub(crate) mod tests {
             self.0.push((name.to_owned(), all));
             Ok(nested)
         }
+    }
+
+    #[test]
+    fn huge_dictionary_needs_free_memory_but_no_more_than_the_data() {
+        use sevenz_rust2::{encoder_options::Lzma2Options, ArchiveEntry, ArchiveWriter};
+        let mut w = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        let mut options = Lzma2Options::from_level(1);
+        options.set_dictionary_size(64 << 20);
+        w.set_content_methods(vec![options.into()]);
+        w.push_archive_entry(ArchiveEntry::new_file("a.txt"), Some(&b"hello"[..])).unwrap();
+        let data = w.finish().unwrap().into_inner();
+        let small = |free_memory| Limits { max_dictionary: 1 << 20, free_memory, ..limits() };
+
+        let reader = sevenz_rust2::ArchiveReader::new(Cursor::new(&data[..]), sevenz_rust2::Password::empty()).unwrap();
+        assert_eq!(huge_dictionary(reader.archive()), (64 << 20, 5));
+        let (scan, seen) = walk(&data, small(None));
+        assert_eq!((scan.skipped, seen.len()), (1, 0), "в защите на лету предел прежний");
+        let (scan, seen) = walk(&data, small(Some(|| LEFT_FREE + 5)));
+        assert_eq!((scan.skipped, seen.len()), (0, 1));
+
+        let mut seen = Seen::default();
+        let mut w = Walker::new(Limits { deadline: Instant::now() + Duration::from_millis(300), ..small(Some(|| LEFT_FREE)) }, &mut seen);
+        w.run(&containers(&data), &data);
+        assert!(w.starved && !w.scan.complete(), "памяти нет — в отчёте пропуск, а не «чисто»");
     }
 
     fn walk(data: &[u8], limits: Limits) -> (ArchiveScan, Vec<(String, Vec<u8>)>) {

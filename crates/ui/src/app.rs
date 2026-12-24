@@ -1239,7 +1239,13 @@ impl AppState {
         match ev {
             DaemonEvent::Alert(alert) => {
                 let alert = *alert;
-                self.alerts.retain(|a| a.id != alert.id);
+                // Повторная находка заменяет прежнюю строку о том же файле.
+                let same = |a: &SecurityAlert| a.id == alert.id || (alert.dedup_key.is_scan() && a.dedup_key == alert.dedup_key);
+                let replaced = self.alerts.iter().filter(|a| same(a) && !a.acknowledged).count() as u32;
+                self.alerts.retain(|a| !same(a));
+                if let Some(st) = self.status.as_mut() {
+                    st.unacknowledged_alerts = st.unacknowledged_alerts.saturating_sub(replaced);
+                }
                 if !alert.acknowledged {
                     self.notify_alert(&alert, cx);
                     if let Some(st) = self.status.as_mut() {
@@ -1288,6 +1294,10 @@ impl AppState {
                     self.scanner_info.clear();
                 }
                 self.scan_job = Some(*job);
+                if finished {
+                    // Проверка могла снять прежние тревоги.
+                    self.fetch_alerts(cx);
+                }
             }
         }
     }
