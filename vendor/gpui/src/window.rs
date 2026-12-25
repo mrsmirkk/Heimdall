@@ -1,3 +1,4 @@
+// Modified by the Heimdall project in 2026: glass panel rendering added. Original: version 0.3.0 from crates.io, Apache-2.0.
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]

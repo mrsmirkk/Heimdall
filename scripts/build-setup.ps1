@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     Установщик — это release-сборка heimdall.exe, к которой дописаны zip со службой
-    (heimdalld.exe) и хвост: 16 байт "HEIMDALL.PAYLOAD" и длина zip (u64 LE).
+    (heimdalld.exe) и текстами лицензий и хвост: 16 байт "HEIMDALL.PAYLOAD" и длина zip (u64 LE).
     Формат описан в crates/ui/src/setup/payload.rs.
 
     Сборка — в отдельной папке target\dist\build со статическим CRT: программе не нужен
@@ -38,6 +38,14 @@ try {
     $code = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     if ($code -ne 0) { throw "cargo build завершился с кодом $code" }
+
+    $staging = Join-Path $root 'target\dist\payload'
+    New-Item -ItemType Directory -Force $staging | Out-Null
+    $ErrorActionPreference = 'Continue'
+    & cargo run -q -p heimdall-core --example licenses -- (Join-Path $staging 'THIRD-PARTY-LICENSES.txt') 2>&1 | ForEach-Object { "$_" }
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($code -ne 0) { throw "список лицензий не собран: код $code" }
 } finally {
     Pop-Location
     $env:RUSTFLAGS = $saved.RUSTFLAGS
@@ -49,12 +57,12 @@ $bin = Join-Path $buildDir $profileDir
 $dist = Join-Path $root 'target\dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 
-$staging = Join-Path $dist 'payload'
-New-Item -ItemType Directory -Force $staging | Out-Null
 Copy-Item (Join-Path $bin 'heimdalld.exe') (Join-Path $staging 'heimdalld.exe') -Force
+Copy-Item (Join-Path $root 'LICENSE') (Join-Path $staging 'LICENSE.txt') -Force
 $zip = Join-Path $dist 'payload.zip'
 if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path (Join-Path $staging 'heimdalld.exe') -DestinationPath $zip -CompressionLevel Optimal
+$files = 'heimdalld.exe', 'LICENSE.txt', 'THIRD-PARTY-LICENSES.txt' | ForEach-Object { Join-Path $staging $_ }
+Compress-Archive -Path $files -DestinationPath $zip -CompressionLevel Optimal
 
 $suffix = if ($Debug) { '-debug' } else { '' }
 $out = Join-Path $dist "heimdall-setup-$version$suffix.exe"

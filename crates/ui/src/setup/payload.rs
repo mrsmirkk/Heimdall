@@ -195,6 +195,8 @@ mod tests {
         let b = Bundle::load(Path::new(&setup)).unwrap();
         assert_eq!(b.file("heimdalld.exe").unwrap(), daemon);
         assert_eq!(&b.ui_exe()[..2], b"MZ");
+        assert!(b.file(super::super::LICENSES[0]).unwrap().starts_with(b"                    GNU GENERAL PUBLIC LICENSE"));
+        assert!(b.file(super::super::LICENSES[1]).unwrap().starts_with(b"Heimdall is free software"));
         assert!(locate(Path::new(&setup)).unwrap().is_some());
     }
 

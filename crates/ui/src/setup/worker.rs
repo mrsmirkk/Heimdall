@@ -106,6 +106,12 @@ fn install_into(dir: &Path, bundle: &Bundle, daemon: &[u8], opts: &Options, log:
             return code::FILES;
         }
     }
+    // Без текстов лицензий программа работает, поэтому установку они не прерывают.
+    for name in super::LICENSES {
+        if let Err(e) = bundle.file(name).and_then(|text| place(&dir.join(name), &text, log)) {
+            log.line(format!("{name}: {e}"));
+        }
+    }
     log.line(tr!("файлы записаны в {}", "files written to {}", dir.display()));
     // Служба сверяет с этими хешами свои файлы (самозащита).
     if let Err(e) = super::protect::write_manifest(dir, &[(DAEMON_EXE, daemon), (UI_EXE, bundle.ui_exe())]) {

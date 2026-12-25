@@ -25,6 +25,8 @@ pub use view::run as run_window;
 pub const SERVICE_NAME: &str = "HeimdallDaemon";
 pub const DAEMON_EXE: &str = "heimdalld.exe";
 pub const UI_EXE: &str = "heimdall.exe";
+/// Лицензия Heimdall и лицензии вошедших в него библиотек: их полагается отдавать вместе с программой.
+pub const LICENSES: [&str; 2] = ["LICENSE.txt", "THIRD-PARTY-LICENSES.txt"];
 pub const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Heimdall";
 pub const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_VALUE: &str = "Heimdall";

@@ -1,3 +1,4 @@
+// Modified by the Heimdall project in 2026: glass panel rendering added. Original: version 0.3.0 from crates.io, Apache-2.0.
 // todo("windows"): remove
 #![cfg_attr(windows, allow(dead_code))]
 
