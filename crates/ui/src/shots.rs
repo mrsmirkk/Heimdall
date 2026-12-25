@@ -165,6 +165,68 @@ impl Tour<'_> {
         self.shot("b-after-click").await;
     }
 
+    /// «Защита от угроз»: все состояния и переходы.
+    async fn protection(&mut self) {
+        let done = |findings: u64, state: ScanJobState| {
+            let mut j = job(state, 14_622);
+            (j.findings_total, j.inside, j.total) = (findings as _, 261_705, Some(14_634));
+            j
+        };
+        self.state(|s| s.screen = Screen::Protection);
+        self.shot("p-first").await;
+        self.state(|s| {
+            s.scan_job = Some(done(0, ScanJobState::Completed));
+            s.scan_history = vec![done(0, ScanJobState::Completed); 7];
+        });
+        self.shot("p-safe").await;
+        for (x, y, screen) in [(372.0, 557.0, Screen::Scanner), (590.0, 557.0, Screen::ScanHistory), (810.0, 557.0, Screen::Quarantine), (1020.0, 557.0, Screen::Events), (480.0, 730.0, Screen::Settings)] {
+            self.click(x, y);
+            assert_eq!(self.state(|s| s.screen), screen, "нажатие в {x}, {y}");
+            self.state(|s| s.screen = Screen::Protection);
+            self.wait(700).await;
+        }
+        self.wheel(700.0, 400.0, 900.0);
+        self.shot("p-safe-end").await;
+        self.wheel(700.0, 400.0, -900.0);
+        self.state(|s| s.scan_job = Some(job(ScanJobState::Running, 63_000)));
+        self.shot("p-running").await;
+        self.state(|s| {
+            s.scan_job = Some(done(3, ScanJobState::Cancelled));
+            let st = s.status.as_mut().expect("состояние");
+            st.realtime.enabled = false;
+            st.feeds[1].last_error = Some(t("источник не отвечает", "the source does not respond").into());
+            (st.vt.enabled, st.vt.key_set, st.vt.requests_today, st.vt.daily_limit) = (true, true, 12, 500);
+        });
+        self.shot("p-off").await;
+        self.wheel(700.0, 400.0, 900.0);
+        self.shot("p-off-end").await;
+        self.wheel(700.0, 400.0, -900.0);
+        self.state(|s| {
+            s.alerts[2].acknowledged = false;
+            s.scan_job = Some(done(1, ScanJobState::Failed { message: t("диск отключён", "the disk was removed").into() }));
+        });
+        self.state(|s| s.ui_config.theme.mode = ThemeMode::Light);
+        self.shot("p-threat-light").await;
+        self.state(|s| {
+            (s.alerts[2].acknowledged, s.ui_config.theme.mode) = (true, ThemeMode::Dark);
+            s.status.as_mut().expect("состояние").realtime.enabled = true;
+            s.scan_job = Some(done(0, ScanJobState::Completed));
+        });
+        for (w, h, name) in [(720.0, 520.0, "s"), (980.0, 700.0, "m"), (1900.0, 1000.0, "l")] {
+            self.size(w, h).await;
+            self.shot(&format!("p-size-{name}")).await;
+            self.wheel(w * 0.6, h * 0.6, 430.0);
+            self.shot(&format!("p-size-{name}-2")).await;
+            self.wheel(w * 0.6, h * 0.6, -900.0);
+        }
+        self.size(1180.0, 760.0).await;
+        self.state(|s| s.ui_config.glass = GlassMode::Off);
+        self.shot("p-solid").await;
+        self.state(|s| (s.ui_config.glass, s.status, s.scan_job) = (GlassMode::Clear, None, None));
+        self.shot("p-unknown").await;
+        self.state(|s| s.status = sample().status);
+    }
+
     /// Боковое меню: кадры движения на одном листе и проверка, что по нему можно ходить.
     async fn menu(&mut self) {
         for (mode, name) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
@@ -361,7 +423,7 @@ impl Tour<'_> {
     }
 }
 
-/// `part` — только часть снимков: `icons`, `states`, `menu`, `behavior`, `sizes`, `solid` или `themes`. Части можно
+/// `part` — только часть снимков: `icons`, `states`, `protection`, `menu`, `behavior`, `sizes`, `solid` или `themes`. Части можно
 /// снимать одновременно. Язык, если не указан, — как у клиента: по языку Windows.
 pub fn take(dir: PathBuf, part: Option<String>, lang: Option<Lang>) {
     // `live` — видимое окно для замера нагрузки, данные меняются раз в две секунды;
@@ -406,6 +468,9 @@ pub fn take(dir: PathBuf, part: Option<String>, lang: Option<Lang>) {
             }
             if want("states") {
                 t.states().await;
+            }
+            if want("protection") {
+                t.protection().await;
             }
             if want("menu") {
                 t.menu().await;

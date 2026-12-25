@@ -494,8 +494,11 @@ impl AppState {
                 }
             }
             Screen::Events | Screen::Feeds => {}
-            // Ход и итог проверки — на карточке состояния.
-            Screen::Protection => self.fetch_scan_job(cx),
+            // Ход и итог проверки — вверху страницы, число проверок — на плитке истории.
+            Screen::Protection => {
+                self.fetch_scan_job(cx);
+                self.fetch_scan_history(cx);
+            }
             Screen::ScanHistory => self.fetch_scan_history(cx),
             Screen::Processes => {
                 self.system = crate::sysinfo::query();
