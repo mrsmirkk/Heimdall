@@ -17,7 +17,7 @@ default = []
 # Запуск образца в Песочнице Windows (.wsb) от имени пользователя.
 sandbox = []
 # Снимки экранов из скрытого окна на выдуманных данных: --shots <папка>.
-shots = ["gpui/test-support", "gpui_platform/test-support", "image/png"]
+shots = ["gpui/test-support", "gpui_platform/test-support", "image/png", "image/jpeg"]
 
 [dependencies]
 heimdall-core.workspace = true

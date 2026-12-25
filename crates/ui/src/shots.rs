@@ -637,6 +637,59 @@ impl Tour<'_> {
         self.size(1180.0, 760.0).await;
     }
 
+    /// Снимки для README: `docs/screenshots`.
+    async fn readme(&mut self) {
+        self.size(1280.0, 800.0).await;
+        self.point_at(700.0, 4.0);
+        self.state(|s| s.scan_job = Some(job(ScanJobState::Completed, 98_000)));
+        for (screen, name) in [(Screen::Protection, "protection"), (Screen::Scanner, "scanner"), (Screen::Events, "events")] {
+            self.state(|s| s.screen = screen);
+            self.wait(900).await;
+            let image = self.picture();
+            self.photo(name, image);
+        }
+        self.state(|s| (s.screen, s.selected_pid, s.details) = (Screen::Processes, Some(7312), Some(details())));
+        self.wait(900).await;
+        let image = self.picture();
+        self.photo("processes", image);
+        // Спокойное состояние: всё просмотрено, автозагрузка не менялась.
+        self.state(|s| {
+            (s.selected_pid, s.details, s.screen) = (None, None, Screen::Overview);
+            s.alerts.iter_mut().for_each(|a| a.acknowledged = true);
+            if let Some(st) = s.status.as_mut() {
+                (st.unacknowledged_alerts, st.baseline_changes, st.realtime.threats) = (0, 0, 0);
+            }
+            s.baseline.clear();
+        });
+        self.wait(900).await;
+        let image = self.picture();
+        self.photo("home", image);
+        let (w, h, gap) = (600, 375, 12);
+        let mut sheet = image::RgbaImage::from_pixel(3 * w + 2 * gap, 2 * h + gap, image::Rgba([128, 128, 132, 255]));
+        let picked = [
+            (ThemeFamily::RosePine, ThemeMode::Dark),
+            (ThemeFamily::Nord, ThemeMode::Dark),
+            (ThemeFamily::Gruvbox, ThemeMode::Dark),
+            (ThemeFamily::Default, ThemeMode::Light),
+            (ThemeFamily::Catppuccin, ThemeMode::Light),
+            (ThemeFamily::Everforest, ThemeMode::Light),
+        ];
+        for (i, theme) in (0..).zip(picked) {
+            self.state(|s| (s.ui_config.theme.family, s.ui_config.theme.mode) = theme);
+            self.wait(900).await;
+            let small = image::imageops::resize(&self.picture(), w, h, image::imageops::FilterType::Lanczos3);
+            image::imageops::replace(&mut sheet, &small, (i % 3 * (w + gap)).into(), (i / 3 * (h + gap)).into());
+        }
+        self.photo("themes", sheet);
+    }
+
+    /// Снимок в JPEG: из-за плавного фона PNG вышел бы в несколько раз больше.
+    fn photo(&self, name: &str, image: image::RgbaImage) {
+        let file = std::fs::File::create(self.dir.join(format!("{name}.jpg"))).expect("файл снимка");
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), 92);
+        image::DynamicImage::from(image).to_rgb8().write_with_encoder(encoder).expect("запись снимка");
+    }
+
     async fn solid(&mut self) {
         self.state(|s| s.ui_config.glass = GlassMode::Dense);
         for screen in [Screen::Overview, Screen::Processes, Screen::Settings] {
@@ -688,13 +741,15 @@ impl Tour<'_> {
     }
 }
 
-/// `part` — только часть снимков: `icons`, `states`, `protection`, `scanner`, `scanner-themes`, `menu`, `behavior`, `sizes`, `wide`, `solid` или `themes`. Части можно
+/// `part` — только часть снимков: `icons`, `states`, `protection`, `scanner`, `scanner-themes`, `menu`, `behavior`, `sizes`, `wide`, `readme`, `solid` или `themes`. Части можно
 /// снимать одновременно. Язык, если не указан, — как у клиента: по языку Windows.
 pub fn take(dir: PathBuf, part: Option<String>, lang: Option<Lang>) {
     // `live` — видимое окно для замера нагрузки, данные меняются раз в две секунды;
     // `live-solid` — то же без стекла, `live-still` — данные не меняются.
     let live = part.as_deref().is_some_and(|p| p.starts_with("live"));
     let (solid, still) = (part.as_deref() == Some("live-solid"), part.as_deref() == Some("live-still"));
+    // Меняет данные и размер окна, поэтому только по имени.
+    let part_is_readme = part.as_deref() == Some("readme");
     let want = move |name: &str| part.as_deref().is_none_or(|p| p == name);
     std::fs::create_dir_all(&dir).expect("папка снимков");
     i18n::set(lang.unwrap_or_else(|| i18n::detect_system(true)));
@@ -754,6 +809,9 @@ pub fn take(dir: PathBuf, part: Option<String>, lang: Option<Lang>) {
             }
             if want("wide") {
                 t.wide().await;
+            }
+            if part_is_readme {
+                t.readme().await;
             }
             if want("solid") {
                 t.solid().await;
