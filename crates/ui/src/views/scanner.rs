@@ -2,14 +2,15 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{div, prelude::*, px, AnyElement, Context, SharedString};
+use gpui::{div, prelude::*, px, AnyElement, Context, ExternalPaths, SharedString};
 use heimdall_core::ipc::VtVerdict;
-use heimdall_core::scan::{ArchiveScan, ModuleResult, ModuleState, ModuleVerdict, MultiScanReport, ScanJobState, ScanJobStatus, ScanModule, ScanTarget};
+use heimdall_core::scan::{ArchiveScan, ModuleResult, ModuleState, ModuleVerdict, MultiScanReport, ScanJobState, ScanJobStatus, ScanModule, ScanTarget, ScannerModuleInfo};
 
-use super::{Confirm, MainView};
-use crate::app::{now, AppState};
+use super::{protection, Confirm, MainView};
+use crate::app::{now, AppState, Screen};
 use crate::format;
-use crate::icons::Icon;
+use crate::glass::Pane;
+use crate::icons::{icon, Icon};
 use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
 
@@ -58,217 +59,379 @@ fn job_title(job: &ScanJobStatus) -> String {
     }
 }
 
-fn state_label(state: &ScanJobState) -> (Tone, String) {
-    match state {
-        ScanJobState::Collecting => (Tone::Info, t("Сбор списка файлов…", "Collecting files…").into()),
-        ScanJobState::Running => (Tone::Info, t("Идёт проверка", "Scanning").into()),
-        ScanJobState::Completed => (Tone::Safe, t("Завершена", "Finished").into()),
-        ScanJobState::Cancelled => (Tone::Warn, t("Остановлена", "Stopped").into()),
-        ScanJobState::Failed { message } => (Tone::Danger, tr!("Ошибка: {message}", "Error: {message}")),
-    }
+/// Что раскрыто на странице.
+#[derive(Default)]
+pub struct ScannerUi {
+    /// Подробности последней проверки.
+    pub details: bool,
+    /// Пояснение, как устроена проверка.
+    pub info: bool,
+}
+
+/// Проверить путь из поля ввода.
+pub fn scan_typed(this: &mut MainView, cx: &mut Context<MainView>) {
+    let text = this.scan_path.read(cx).text().to_owned();
+    this.state.update(cx, |s, cx| match parse_path(&text) {
+        Ok(path) => s.scan_path(path, cx),
+        Err(e) => {
+            s.set_notice(e, true);
+            cx.notify();
+        }
+    });
+}
+
+/// На окно бросили файл или папку.
+pub fn dropped(this: &mut MainView, paths: &ExternalPaths, cx: &mut Context<MainView>) {
+    this.state.update(cx, |s, cx| match paths.paths() {
+        [path] => s.scan_path(path.clone(), cx),
+        _ => {
+            s.set_notice(t("За один раз можно проверить один файл или одну папку", "Drop one file or one folder at a time"), true);
+            cx.notify();
+        }
+    });
 }
 
 pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
-    let running = state.scan_running();
+    let now = now();
+    let width = view.content_w;
+    let job = state.scan_job.as_ref();
+    let active = job.filter(|j| j.state.is_active());
+    let report = state.file_report.as_ref();
+    let inspector = |shown: bool| state.inspection.as_ref().filter(|_| shown).map(|i| super::inspector::card(c, state, i, cx));
+    // Структура файла открывается рядом с тем, откуда её попросили.
+    let from_finding = state.inspection.as_ref().is_some_and(|i| {
+        report.is_none_or(|(p, _)| *p != i.path) && job.is_some_and(|j| j.findings.iter().any(|f| f.path == i.path))
+    });
 
-    let actions = widgets::card(c)
-        .child(widgets::card_header(c, Icon::Scan, t("Проверить", "Scan"), Some(t("Быстрая или полная проверка, отдельный файл или папка", "Quick or full scan, a single file or a folder").into())))
-        .child(widgets::muted(
-            c,
-            t("Быстрая проверка смотрит запущенные программы и их библиотеки, автозагрузку, папки Windows, \
-             «Загрузки», «Рабочий стол», временные файлы и программы в папках данных. Полная — все файлы на всех дисках компьютера, вместе с содержимым архивов; первая может идти долго, следующие \
-             намного быстрее. Закрытые от вас папки служба читает сама и показывает из них только угрозы. Файлы и папки, которые вы выбираете сами, служба открывает \
-             с вашими правами: чужие файлы так прочитать нельзя. Содержимое файлов никуда не отправляется.", "A quick scan checks running programs and their libraries, autorun entries, Windows folders, Downloads, Desktop, temporary files and programs in app data folders. A full scan checks every file on all drives of this computer, including the contents of archives; the first one can take long, later ones are much faster. Folders closed to you are read by the service itself, and only threats from them are shown. Files and folders you choose yourself are opened by the service with your rights, so other users' files cannot be read this way. File contents are not sent anywhere."),
-        ))
+    let page = div().id("scanner").flex().flex_col().gap_4();
+    let page = match (active, job) {
+        (Some(job), _) => page
+            .child(progress(state, job, width, cx))
+            .child(widgets::card(c).child(protection::scan_numbers(c, job, now, width >= 760.)).children(findings(c, state, job, cx))),
+        (None, Some(job)) => page.child(result_card(view, c, state, job, cx)),
+        (None, None) => page,
+    };
+    page.children(inspector(from_finding))
+        .when(active.is_none(), |d| d.child(kinds(c, state, width, cx)))
+        .child(pick_card(view, c, active.is_some(), cx))
+        .children(report.map(|(path, report)| {
+            widgets::card(c)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().child(widgets::heading(c, t("Отчёт по файлу", "File report"))))
+                        .child(widgets::ghost_icon_button(c, "report-close", Icon::X, 28.).on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.file_report = None;
+                                cx.notify();
+                            })
+                        }))),
+                )
+                .child(report_view(c, state, path, report, None, cx))
+        }))
+        .children(inspector(!from_finding))
+        .child(modules(view, c, state, width, cx))
+        .into_any_element()
+}
+
+/// Два вида проверки. Файл и папка — не вид, а выбор: они ниже, в [`pick_card`].
+fn kinds(c: &ThemeColors, state: &AppState, width: f32, cx: &Context<MainView>) -> impl IntoElement {
+    let items = [
+        ("scan-quick", Icon::Zap, ScanTarget::Quick, t("Быстрая проверка", "Quick scan"), t("Места, где обычно прячутся угрозы", "The places where threats usually hide")),
+        ("scan-full", Icon::HardDrive, ScanTarget::Full, t("Полная проверка", "Full scan"), t("Все файлы на всех дисках", "Every file on all drives")),
+    ];
+    let glass = c.glass;
+    let hover = c.bg_hover();
+    div().grid().grid_cols(if width >= 520. { 2 } else { 1 }).gap_4().children(items.into_iter().map(|(id, ic, target, title, note)| {
+        let main = target == ScanTarget::Quick;
+        let (fill, fg) = if main { (c.accent, widgets::on_accent(c)) } else { (c.text_primary.with_alpha(0.09), c.text_primary) };
+        let last = last_run(state, &target).map(|(at, took)| tr!("Последняя: {at}, длилась {took}", "Last: {at}, took {took}"));
+        widgets::surface(div().id(id).flex().items_center().gap_4().p_5(), c, Pane::Link)
+            .cursor_pointer()
+            .hover(move |s| if glass { s } else { s.bg(hover) })
+            .child(div().flex().flex_shrink_0().items_center().justify_center().size(px(46.)).rounded_full().bg(fill).child(icon(ic, 22., fg)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(widgets::heading(c, title))
+                    .child(div().text_sm().text_color(c.text_muted).child(note))
+                    .children(last.map(|l| div().mt_1().truncate().text_xs().text_color(c.text_muted).child(l))),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let target = target.clone();
+                this.state.update(cx, |s, cx| s.start_scan(target, cx))
+            }))
+    }))
+}
+
+/// Когда такая проверка в последний раз дошла до конца и сколько длилась.
+fn last_run(state: &AppState, target: &ScanTarget) -> Option<(String, String)> {
+    let job = state.scan_history.iter().find(|j| j.target == *target && j.state == ScanJobState::Completed)?;
+    let at = job.finished_at?;
+    Some((format::when(at, now()), format::duration_full(at.duration_since(job.started_at)?)))
+}
+
+/// Свой файл или папка: бросить в окно, выбрать или вписать путь. Во время проверки
+/// остаётся только файл — ради него не нужно ждать её конца.
+fn pick_card(view: &MainView, c: &ThemeColors, running: bool, cx: &Context<MainView>) -> impl IntoElement {
+    let over = cx.has_active_drag();
+    let (title, note) = match (over, running) {
+        (true, _) => (t("Отпустите, чтобы проверить", "Drop to scan"), t("Файл проверится на вашем компьютере", "The file is checked on your computer")),
+        (_, true) => (t("Проверить файл, не дожидаясь конца", "Check a file without waiting"), t("Перетащите его сюда или выберите", "Drop it here or choose it")),
+        _ => (t("Перетащите сюда файл или папку", "Drop a file or folder here"), t("Или выберите их на диске", "Or choose one yourself")),
+    };
+    let ink = c.text_primary;
+    let zone = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_4()
+        .px_4()
+        .py_4()
+        .rounded(px(if c.glass { 16. } else { widgets::RADIUS_CONTROL }))
+        .border_1()
+        .border_dashed()
+        .border_color(if over { c.accent } else { ink.with_alpha(0.24) })
+        .bg(if over { c.accent.with_alpha(0.14) } else { ink.with_alpha(0.03) })
+        .child(icon(Icon::Download, 24., if over { c.accent } else { c.text_muted }))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(190.))
+                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child(title))
+                .child(div().text_xs().text_color(c.text_muted).child(note)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .gap_2()
+                .child(widgets::button_icon(c, "scan-pick-file", Icon::File, t("Выбрать файл…", "Choose file…"), Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |s, cx| s.pick_and_scan(false, cx))
+                })))
+                .when(!running, |d| {
+                    d.child(widgets::button_icon(c, "scan-pick-folder", Icon::Folder, t("Выбрать папку…", "Choose folder…"), Tone::Neutral).on_click(cx.listener(
+                        |this, _, _, cx| this.state.update(cx, |s, cx| s.pick_and_scan(true, cx)),
+                    )))
+                }),
+        );
+    widgets::card(c).child(zone).child(
+        div()
+            .flex()
+            .gap_2()
+            .child(div().flex_1().min_w_0().child(view.scan_path.clone()))
+            .child(widgets::button_icon(c, "scan-path", Icon::Search, t("Проверить", "Scan"), Tone::Neutral).on_click(cx.listener(|this, _, _, cx| scan_typed(this, cx)))),
+    )
+}
+
+/// Ход проверки: линза с долей пройденного и текущий файл прямо на фоне.
+fn progress(state: &AppState, job: &ScanJobStatus, width: f32, cx: &Context<MainView>) -> impl IntoElement {
+    let wall = widgets::wall_colors(cx);
+    let c = &wall;
+    let narrow = width < 620.;
+    let size = if narrow { 124. } else { 172. };
+    let share = widgets::scan_fraction(job);
+    let big = if job.total.is_some() { format!("{:.0}%", share * 100.) } else { "…".into() };
+    // Оставшееся время честно не посчитать: файлы слишком разные. Прошлый раз — факт.
+    let last = last_run(state, &job.target).map(|(_, took)| tr!("В прошлый раз длилась {took}", "Last time it took {took}"));
+    let line = |text: String| div().truncate().text_color(c.text_muted).child(text);
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(if narrow { 20. } else { 32. }))
+        .pt_2()
+        .pb_4()
+        .pl_1()
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .size(px(size))
+                .child(protection::dial(c, Some(share), c.accent))
+                .child(div().text_size(px(size * 0.17)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child(big)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(if narrow { 22. } else { 30. }))
+                        .line_height(gpui::relative(1.2))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c.text_primary)
+                        .child(job_title(job)),
+                )
+                .child(line(protection::scan_progress(job)).mt_1().text_sm())
+                .children(last.map(|l| line(l).text_sm()))
+                // Строка есть всегда: иначе кнопка под ней прыгала бы.
+                .child(line(job.current.as_ref().map_or_else(|| "\u{a0}".into(), |p| p.display().to_string())).mt_1().text_xs())
+                .child(div().flex().mt_4().child(
+                    widgets::wall_button(c, "scan-cancel", Icon::Stop, t("Остановить", "Stop"), Tone::Neutral)
+                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.cancel_scan(cx)))),
+                )),
+        )
+}
+
+/// Итог проверки одной фразой: тон и заголовок.
+fn verdict(job: &ScanJobStatus) -> (Tone, String) {
+    match &job.state {
+        _ if job.findings_total > 0 => (Tone::Danger, tr!("Найдено угроз: {}", "Threats found: {}", format::count(job.findings_total))),
+        ScanJobState::Failed { .. } => (Tone::Danger, t("Проверка прервалась", "The scan failed").into()),
+        ScanJobState::Cancelled => (Tone::Warn, t("Проверка остановлена", "Scan stopped").into()),
+        // Непроверенные архивы — не повод для зелёной отметки.
+        _ if job.unchecked_total > 0 => (Tone::Neutral, t("Угроз не найдено", "No threats found").into()),
+        _ => (Tone::Safe, t("Угроз не найдено", "No threats found").into()),
+    }
+}
+
+/// Последняя проверка: итог, находки и по нажатию — подробности.
+fn result_card(view: &MainView, c: &ThemeColors, state: &AppState, job: &ScanJobStatus, cx: &Context<MainView>) -> impl IntoElement {
+    let (tone, title) = verdict(job);
+    let mut facts = vec![job_title(job)];
+    if let Some(at) = job.finished_at {
+        facts.push(format::when(at, now()));
+        facts.extend(at.duration_since(job.started_at).map(format::duration_full));
+    }
+    facts.push(tr!("файлов: {}", "files: {}", format::count(job.scanned)));
+    if job.inside > 0 {
+        facts.push(tr!("внутри архивов: {}", "inside archives: {}", format::count(job.inside)));
+    }
+    let unfinished = matches!(job.state, ScanJobState::Cancelled | ScanJobState::Failed { .. });
+    let details = details(c, job);
+    let open = view.scanner.details;
+    let mut notes: Vec<(Tone, String)> = Vec::new();
+    if let ScanJobState::Failed { message } = &job.state {
+        notes.push((Tone::Danger, message.clone()));
+    }
+    if unfinished {
+        notes.push((
+            Tone::Warn,
+            if job.findings_total == 0 { t("До остановки угроз не нашлось, остальные файлы не проверены", "Nothing was found before it stopped; the remaining files were not checked") } else { t("Остальные файлы не проверены", "The remaining files were not checked") }.into(),
+        ));
+    }
+    if job.unchecked_total > 0 && !open {
+        notes.push((Tone::Warn, tr!("Архивов, проверенных не полностью: {}", "Archives not fully checked: {}", format::count(job.unchecked_total))));
+    }
+    widgets::card(c)
         .child(
             div()
                 .flex()
                 .flex_wrap()
-                .gap_2()
-                .child(widgets::button_icon(c, "scan-quick", Icon::Zap, t("Быстрая проверка", "Quick scan"), Tone::Accent).when(!running, |b| {
-                    b.on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.start_scan(ScanTarget::Quick, cx))))
-                }))
-                .child(widgets::button_icon(c, "scan-full", Icon::Scan, t("Полная проверка", "Full scan"), Tone::Neutral).when(!running, |b| {
-                    b.on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.start_scan(ScanTarget::Full, cx))))
-                }))
-                .child(widgets::button_icon(c, "scan-pick-file", Icon::File, t("Выбрать файл…", "Choose file…"), Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |s, cx| s.pick_and_scan(false, cx))
-                })))
-                .child(widgets::button_icon(c, "scan-pick-folder", Icon::Folder, t("Выбрать папку…", "Choose folder…"), Tone::Neutral).when(!running, |b| {
-                    b.on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.pick_and_scan(true, cx))))
-                })),
+                .items_center()
+                .gap_4()
+                .child(widgets::status_icon(c, Icon::Scan, tone, 28.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.))
+                        .child(widgets::heading(c, title))
+                        .child(widgets::muted(c, facts.join(" · "))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .when(!details.is_empty(), |d| {
+                            let label = if open { t("Скрыть подробности", "Hide details") } else { t("Подробности", "Details") };
+                            d.child(widgets::button(c, "scan-details", label, Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
+                                this.scanner.details = !this.scanner.details;
+                                cx.notify();
+                            })))
+                        })
+                        .when(unfinished, |d| {
+                            let target = job.target.clone();
+                            d.child(widgets::button_icon(c, "scan-again", Icon::Refresh, t("Запустить снова", "Run again"), Tone::Neutral).on_click(cx.listener(move |this, _, _, cx| {
+                                let target = target.clone();
+                                this.state.update(cx, |s, cx| s.start_scan(target, cx))
+                            })))
+                        }),
+                ),
         )
-        .child(
-            div()
-                .flex()
-                .gap_2()
-                .child(div().flex_1().child(view.scan_path.clone()))
-                .child(widgets::button_icon(c, "scan-path", Icon::Search, t("Проверить путь", "Scan path"), Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
-                    let text = this.scan_path.read(cx).text().to_owned();
-                    match parse_path(&text) {
-                        Ok(path) => this.state.update(cx, |s, cx| {
-                            if path.is_dir() {
-                                if !s.scan_running() {
-                                    s.start_scan(ScanTarget::Path(path), cx);
-                                }
-                            } else {
-                                s.scan_file(path, cx);
-                            }
-                        }),
-                        Err(e) => this.state.update(cx, |s, cx| {
-                            s.set_notice(e, true);
-                            cx.notify();
-                        }),
-                    }
-                }))),
-        );
-
-    div()
-        .id("scanner")
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(actions)
-        .children(state.scan_job.as_ref().map(|job| job_card(c, state, job, cx)))
-        .children(state.inspection.as_ref().map(|i| super::inspector::card(c, state, i, cx)))
-        .children(state.file_report.as_ref().map(|(path, report)| {
-            widgets::card(c)
-                .child(widgets::card_header(c, Icon::File, t("Отчёт по файлу", "File report"), None))
-                .child(report_view(c, state, path, report, None, cx))
-                .into_any_element()
-        }))
-        .child(modules_card(c, state))
-        .into_any_element()
-}
-
-fn job_card(c: &ThemeColors, state: &AppState, job: &ScanJobStatus, cx: &Context<MainView>) -> AnyElement {
-    let (tone, label) = state_label(&job.state);
-    let active = job.state.is_active();
-    let elapsed = job.finished_at.unwrap_or_else(now).0.saturating_sub(job.started_at.0).max(0) as u64 / 1000;
-    let progress = widgets::scan_fraction(job);
-
-    let mut card = widgets::card(c)
-        .child(
+        .children(notes.into_iter().map(|(tone, text)| {
             div()
                 .flex()
                 .items_center()
-                .gap_3()
-                .child(widgets::icon_tile(c, Icon::Scan, tone, 32.))
-                .child(div().flex_1().min_w_0().truncate().child(widgets::heading(c, job_title(job))))
-                .child(widgets::badge(c, tone, label))
-                .when(active, |d| {
-                    d.child(widgets::button_icon(c, "scan-cancel", Icon::Stop, t("Остановить", "Stop"), Tone::Danger).on_click(cx.listener(|this, _, _, cx| {
-                        this.state.update(cx, |s, cx| s.cancel_scan(cx))
-                    })))
-                }),
-        )
-        .child(widgets::progress_bar(c, progress))
-        .child(widgets::muted(c, {
-            // «Из скольких» имеет смысл, только пока проверка идёт.
-            let total = match job.total {
-                _ if !active => String::new(),
-                Some(t) => tr!(" из {}", " of {}", format::count(t)),
-                None if job.listed > 0 => tr!(" из {} (список ещё собирается)", " of {} (still collecting files)", format::count(job.listed)),
-                None => String::new(),
-            };
-            let mut counts = tr!("проверено файлов: {}{total}", "files scanned: {}{total}", format::count(job.scanned));
-            if job.inside > 0 {
-                counts.push_str(&tr!(" · внутри архивов: {}", " · inside archives: {}", format::count(job.inside)));
-            }
-            if job.skipped > 0 {
-                counts.push_str(&tr!(" · пропущено: {}", " · skipped: {}", format::count(job.skipped)));
-            }
-            counts.push_str(&tr!(" · найдено: {}", " · found: {}", job.findings_total));
-            let took = format::duration(std::time::Duration::from_secs(elapsed));
-            match job.finished_at.filter(|_| !active) {
-                // Как «Последняя проверка» в «Безопасности Windows»: когда и сколько длилась.
-                Some(at) => tr!("Закончена {} · длилась {took} · {counts}", "Finished {} · took {took} · {counts}", format::when(at, now())),
-                None => tr!("Идёт {took} · {counts}", "Running {took} · {counts}"),
-            }
+                .gap_2()
+                .text_sm()
+                .text_color(c.text_muted)
+                .child(widgets::dot(tone.color(c), 7.))
+                .child(div().flex_1().min_w_0().child(text))
         }))
-        .children(job.current.as_ref().filter(|_| active).map(|p| {
-            widgets::path_line(c, p.display().to_string())
-        }));
+        .children(findings(c, state, job, cx))
+        .when(open && !details.is_empty(), |d| d.child(widgets::divider(c)).children(details))
+}
 
-    if !active && job.unchanged > 0 {
-        card = card.child(widgets::muted(c, tr!(
-            "Не изменились с прошлой проверки: {}. Их хеши заново сверены с базой, повторный разбор не нужен.", "Unchanged since the last scan: {}. Their hashes were checked against the database again, no repeat analysis was needed.",
-            format::count(job.unchanged)
-        )));
+fn findings(c: &ThemeColors, state: &AppState, job: &ScanJobStatus, cx: &Context<MainView>) -> Vec<AnyElement> {
+    let mut out: Vec<AnyElement> = job.findings.iter().enumerate().map(|(i, f)| report_view(c, state, &f.path, &f.report, Some(i), cx)).collect();
+    if job.findings_total as usize > job.findings.len() && !job.findings.is_empty() {
+        out.push(widgets::muted(c, tr!("Показаны первые {} находок; остальные — в тревогах.", "Showing the first {} findings; the rest are in the events.", job.findings.len())).into_any_element());
     }
-    if !active && job.genuine > 0 {
-        card = card.child(widgets::muted(c, tr!(
-            "Подписаны Microsoft и не изменены: {}. Их хеши сверены с базой, правила на таких файлах не нужны.", "Signed by Microsoft and unmodified: {}. Their hashes were checked against the database, such files do not need the rules.",
-            format::count(job.genuine)
-        )));
-    }
-    if !active && job.skipped > 0 {
-        card = card.child(widgets::muted(c, tr!("Не удалось проверить: {}", "Could not be checked: {}", format::count(job.skipped))));
-        for (path, why) in &job.skipped_files {
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(widgets::path_line(c, path.display().to_string()))
-                    .child(div().text_xs().text_color(c.text_muted).child(why.clone())),
-            );
-        }
-        let more = job.skipped.saturating_sub(job.skipped_files.len() as u64);
-        if more > 0 && !job.skipped_files.is_empty() {
-            card = card.child(widgets::muted(c, tr!("и ещё {more}", "and {more} more")));
-        }
-    }
-    if !job.unchecked_archives.is_empty() {
-        card = card.child(
-            div().text_sm().text_color(c.status_warn).child(tr!(
-                "Архивы, проверенные не полностью: {}", "Archives not fully checked: {}",
-                format::count(job.unchecked_total)
-            )),
+    out
+}
+
+/// Подробности проверки: что пропущено и почему, что не потребовало разбора.
+fn details(c: &ThemeColors, job: &ScanJobStatus) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    let mut group = |title: String, files: &[(PathBuf, String)], total: u64| {
+        let more = total.saturating_sub(files.len() as u64);
+        out.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(widgets::muted(c, title))
+                .children(files.iter().map(|(path, why)| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(widgets::path_line(c, path.display().to_string()))
+                        .child(div().text_xs().text_color(c.text_muted).child(why.clone()))
+                }))
+                .children((more > 0 && !files.is_empty()).then(|| widgets::muted(c, tr!("и ещё {more}", "and {more} more"))))
+                .into_any_element(),
         );
-        for (path, why) in &job.unchecked_archives {
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(widgets::path_line(c, path.display().to_string()))
-                    .child(div().text_xs().text_color(c.text_muted).child(why.clone())),
-            );
-        }
-        let more = job.unchecked_total.saturating_sub(job.unchecked_archives.len() as u64);
-        if more > 0 {
-            card = card.child(widgets::muted(c, tr!("и ещё {more}", "and {more} more")));
-        }
+    };
+    if job.unchecked_total > 0 {
+        group(tr!("Архивы, проверенные не полностью: {}", "Archives not fully checked: {}", format::count(job.unchecked_total)), &job.unchecked_archives, job.unchecked_total);
+    }
+    if job.skipped > 0 {
+        group(tr!("Не удалось проверить: {}", "Could not be checked: {}", format::count(job.skipped)), &job.skipped_files, job.skipped);
     }
     if !job.notes.is_empty() {
-        card = card.child(widgets::muted(c, tr!(
+        let title = tr!(
             "Необычное, но не угроза: {}. Так выглядят и безопасные файлы, например упакованные программы, поэтому тревоги нет.", "Unusual, but not a threat: {}. Safe files such as packed programs look like this too, so there is no alert.",
             format::count(job.notes_total)
-        )));
-        for (path, why) in &job.notes {
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(widgets::path_line(c, path.display().to_string()))
-                    .child(div().text_xs().text_color(c.text_muted).child(why.clone())),
-            );
-        }
+        );
+        group(title, &job.notes, job.notes_total);
     }
-    if job.findings.is_empty() {
-        if job.state == ScanJobState::Completed {
-            // Непроверенные архивы — не повод для зелёной отметки.
-            let tone = if job.unchecked_total > 0 { Tone::Neutral } else { Tone::Safe };
-            card = card.child(div().flex().child(widgets::badge(c, tone, t("Угроз не найдено", "No threats found"))));
-        }
-    } else {
-        for (i, f) in job.findings.iter().enumerate() {
-            card = card.child(report_view(c, state, &f.path, &f.report, Some(i), cx));
-        }
-        if job.findings_total as usize > job.findings.len() {
-            card = card.child(widgets::muted(c, tr!("Показаны первые {} находок; остальные — в тревогах.", "Showing the first {} findings; the rest are in the events.", job.findings.len())));
-        }
+    if job.unchanged > 0 {
+        let title = tr!(
+            "Не изменились с прошлой проверки: {}. Их хеши заново сверены с базой, повторный разбор не нужен.", "Unchanged since the last scan: {}. Their hashes were checked against the database again, no repeat analysis was needed.",
+            format::count(job.unchanged)
+        );
+        group(title, &[], 0);
     }
-    card.into_any_element()
+    if job.genuine > 0 {
+        let title = tr!(
+            "Подписаны Microsoft и не изменены: {}. Их хеши сверены с базой, правила на таких файлах не нужны.", "Signed by Microsoft and unmodified: {}. Their hashes were checked against the database, such files do not need the rules.",
+            format::count(job.genuine)
+        );
+        group(title, &[], 0);
+    }
+    out
 }
 
 /// Отчёт по одному файлу: «N / M» и вердикт каждого модуля.
@@ -446,33 +609,128 @@ fn module_row(c: &ThemeColors, r: &ModuleResult) -> impl IntoElement {
         }))
 }
 
-fn modules_card(c: &ThemeColors, state: &AppState) -> AnyElement {
-    let mut card = widgets::card(c).child(widgets::card_header(c, Icon::Cpu, t("Модули сканера", "Scanner modules"), None));
-    if state.scanner_info.is_empty() {
-        card = card.child(widgets::muted(c, t("Загрузка…", "Loading…")));
+/// Состояние модуля в двух словах и страница, где недостающее можно добавить.
+fn module_brief(m: &ScannerModuleInfo) -> (Tone, String, Option<Screen>) {
+    match (&m.state, m.module) {
+        (ModuleState::Ready { .. }, ScanModule::StaticPe) => (Tone::Safe, t("Работает", "Working").into(), None),
+        (ModuleState::Ready { detail }, _) => (Tone::Safe, detail.clone(), None),
+        (_, ScanModule::HashDatabase) => (Tone::Neutral, t("Нужен ключ", "Needs a key").into(), Some(Screen::Settings)),
+        (_, ScanModule::Yara) => (Tone::Neutral, t("Правил пока нет", "No rules yet").into(), Some(Screen::Feeds)),
+        _ => (Tone::Neutral, t("Не запущен", "Not running").into(), None),
     }
-    for m in &state.scanner_info {
-        let (tone, text) = match &m.state {
-            ModuleState::Ready { detail } => (Tone::Safe, detail.clone()),
-            ModuleState::Unavailable { reason } => (Tone::Neutral, reason.clone()),
-        };
-        card = card.child(
+}
+
+/// Модули плитками и пояснение, как устроена проверка.
+fn modules(view: &MainView, c: &ThemeColors, state: &AppState, width: f32, cx: &Context<MainView>) -> impl IntoElement {
+    let wall = widgets::wall_colors(cx);
+    let open = view.scanner.info;
+    let glass = c.glass;
+    let (hover, bright) = (c.bg_hover(), wall.text_primary);
+    let header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .px_1()
+        .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(wall.text_primary).child(t("Модули сканера", "Scanner modules")))
+        .child(
             div()
+                .id("scan-info")
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(6.))
                 .text_sm()
-                .child(div().w(px(110.)).flex_shrink_0().text_color(c.text_muted).child(module_title(m.module)))
-                .child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(tone.color(c)))
-                .child(div().flex_1().min_w_0().child(text)),
+                .text_color(wall.text_muted)
+                .cursor_pointer()
+                .hover(move |s| s.text_color(bright))
+                .child(icon(Icon::Info, 15., wall.text_muted))
+                .child(if open { t("Скрыть пояснение", "Hide explanation") } else { t("Как работает проверка", "How scanning works") })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.scanner.info = !this.scanner.info;
+                    cx.notify();
+                })),
         );
-    }
-    card.child(widgets::muted(
-        c,
-        t("Вердикт «N / M»: сколько модулей сработало из участвовавших. Недоступный модуль не считается. \
-         Одна эвристика PE тревогу не поднимает: упаковщики встречаются и у честных программ.", "The \"N / M\" verdict: how many of the participating modules triggered. An unavailable module does not count. PE heuristics alone never raise an alarm: honest programs use packers too."),
-    ))
-    .into_any_element()
+    let tiles = state.scanner_info.iter().map(|m| {
+        let (tone, text, fix) = module_brief(m);
+        let tile = div().id(SharedString::from(format!("module-{:?}", m.module))).flex().items_center().gap_2().p_4();
+        widgets::surface(tile, c, if fix.is_some() { Pane::Link } else { Pane::Card })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child(module_title(m.module)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_xs()
+                            .text_color(c.text_muted)
+                            .child(widgets::dot(if tone == Tone::Safe { c.status_safe } else { c.text_muted }, 7.))
+                            .child(div().flex_1().min_w_0().truncate().child(text)),
+                    ),
+            )
+            .when_some(fix, |d, screen| {
+                d.cursor_pointer()
+                    .hover(move |s| if glass { s } else { s.bg(hover) })
+                    .child(icon(Icon::ChevronRight, 14., c.text_muted))
+                    .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.navigate(screen, cx))))
+            })
+    });
+    let cols = if width >= 860. { 4 } else if width >= 440. { 2 } else { 1 };
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(header)
+        .child(if state.scanner_info.is_empty() {
+            div().px_1().text_sm().text_color(wall.text_muted).child(t("Загрузка…", "Loading…"))
+        } else {
+            div().grid().grid_cols(cols).gap_4().children(tiles)
+        })
+        .when(open, |d| d.child(info_card(c, state)))
+}
+
+/// Что именно смотрит каждая проверка и как читать отчёт.
+fn info_card(c: &ThemeColors, state: &AppState) -> impl IntoElement {
+    let topics = [
+        (
+            t("Быстрая проверка", "Quick scan"),
+            t("Запущенные программы и их библиотеки, автозагрузка, папки Windows, «Загрузки», «Рабочий стол», временные файлы и программы в папках данных.",
+              "Running programs and their libraries, autorun entries, Windows folders, Downloads, Desktop, temporary files and programs in app data folders."),
+        ),
+        (
+            t("Полная проверка", "Full scan"),
+            t("Все файлы на всех дисках вместе с содержимым архивов. Первая может идти долго, следующие намного быстрее. Закрытые от вас папки служба читает сама и показывает из них только угрозы.",
+              "Every file on all drives, including the contents of archives. The first one can take long, later ones are much faster. Folders closed to you are read by the service itself, and only threats from them are shown."),
+        ),
+        (
+            t("Свой файл или папка", "Your own file or folder"),
+            t("Служба открывает их с вашими правами: чужие файлы так прочитать нельзя. Содержимое файлов никуда не отправляется.",
+              "The service opens them with your rights, so other users' files cannot be read this way. File contents are not sent anywhere."),
+        ),
+        (
+            t("Вердикт «N / M»", "The \"N / M\" verdict"),
+            t("Сколько модулей сработало из участвовавших. Недоступный модуль не считается. Одна эвристика PE тревогу не поднимает: упаковщики встречаются и у честных программ.",
+              "How many of the participating modules triggered. An unavailable module does not count. PE heuristics alone never raise an alarm: honest programs use packers too."),
+        ),
+    ];
+    let topic = |title: &'static str, text: String| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child(title))
+            .child(widgets::muted(c, text))
+    };
+    widgets::card(c)
+        .gap_4()
+        .children(topics.map(|(title, text)| topic(title, text.to_owned())))
+        // На плитке — два слова, здесь — причина целиком.
+        .children(state.scanner_info.iter().map(|m| match &m.state {
+            ModuleState::Ready { detail: s } | ModuleState::Unavailable { reason: s } => topic(module_title(m.module), s.clone()),
+        }))
 }
 
 #[cfg(test)]

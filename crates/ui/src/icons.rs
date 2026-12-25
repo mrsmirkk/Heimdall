@@ -42,6 +42,7 @@ icons! {
     Bell => "bell",
     Check => "check",
     CheckCircle => "check-circle",
+    ChevronDown => "chevron-down",
     ChevronRight => "chevron-right",
     Cloud => "cloud",
     Cpu => "cpu",

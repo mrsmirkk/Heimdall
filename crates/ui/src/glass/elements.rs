@@ -58,10 +58,15 @@ pub enum Pane {
     Dialog,
     /// Вопрос, выезжающий снизу.
     Question,
+    /// Меню, вырастающее из кнопки: доля раскрытия.
+    Menu(f32),
 }
 
 /// Поле высотой 34 с отступом 12: скругления панели и поля сходятся.
 const BAR_RADIUS: f32 = 29.0;
+
+/// Скругление раскрытого меню.
+pub const MENU_RADIUS: f32 = 26.0;
 
 pub fn pane(kind: Pane) -> impl IntoElement {
     cover(canvas(
@@ -73,10 +78,12 @@ pub fn pane(kind: Pane) -> impl IntoElement {
                 Pane::Sheet => Material::sheet(&look),
                 Pane::Bar => Material::over_list(&look),
                 Pane::Dialog | Pane::Question => Material::dialog(&look),
+                Pane::Menu(open) => Material::menu(&look, open),
             };
             let corner = Corner::Radius(match kind {
                 Pane::Bar => BAR_RADIUS,
                 Pane::Question => 32.0,
+                Pane::Menu(open) => lerp(19.0, MENU_RADIUS, open.clamp(0.0, 1.0)),
                 _ => RADIUS,
             });
             let mut glass = Glass::new(bounds.into(), corner, material);
@@ -294,6 +301,47 @@ pub fn knob(on: bool, enabled: bool, tint: Color) -> impl IntoElement {
             glass.bend = (s.pos.velocity / 1800.0).clamp(-0.35, 0.35);
             glass.paint(look, window);
         }
+    })
+}
+
+// ───────────── Капля в меню ─────────────
+
+/// Капля под строкой, на которую смотрит указатель: перетекает между строками, вытягиваясь по
+/// ходу, и набухает от нажатия. `rows` — верх и высота строк, кладётся под них.
+pub fn row_drop(rows: Vec<(f32, f32)>, inset: f32, active: bool) -> impl IntoElement {
+    #[derive(Default)]
+    struct State {
+        y: Spring,
+        seen: Spring,
+        press: Spring,
+    }
+    reactive(move |look, r, t, s: &mut State, dt, window, _| {
+        let row = rows.iter().find(|(y, h)| active && t.hovered && t.at.1 >= r.y + y && t.at.1 < r.y + y + h);
+        let height = rows.first().map_or(0.0, |r| r.1);
+        let mut moving = s.seen.step(f32::from(row.is_some()), Tuning::SNAP, dt);
+        if let Some((y, h)) = row {
+            let y = y + h * 0.5;
+            if s.seen.value < 0.1 {
+                s.y = Spring::new(y);
+            }
+            moving |= s.y.step_within(y, Tuning::new(0.34, 0.72), dt, POINTS);
+        }
+        moving |= s.press.step(f32::from(t.held && row.is_some()), Tuning::PRESS, dt);
+        if moving {
+            window.request_animation_frame();
+        }
+        let seen = s.seen.value.clamp(0.0, 1.0);
+        if seen < 0.01 {
+            return;
+        }
+        let (press, stretch) = (s.press.value, (s.y.velocity.abs() / 2600.0).tanh());
+        let w = (r.w - inset * 2.0 + 4.0 * press) * (1.0 - 0.05 * stretch);
+        let h = (height + 4.0 * press) * (1.0 + 0.32 * stretch) * (0.92 + 0.08 * seen);
+        let at = Rect::centered((r.center().0, r.y + s.y.value), w, h);
+        let mut glass = Glass::new(at, Corner::Radius(MENU_RADIUS - inset), Material::menu_drop(look));
+        glass.opacity = seen;
+        glass.glow = Some((t.at, seen * (0.22 + 0.5 * press.clamp(0.0, 1.0))));
+        glass.paint(look, window);
     })
 }
 

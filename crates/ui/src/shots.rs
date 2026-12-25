@@ -15,7 +15,7 @@ use heimdall_core::ipc::{DaemonResourceUsage, DaemonStatus, FeedStatus, FilesInt
 use heimdall_core::network::{ConnectionState, NetworkEvent, Protocol};
 use heimdall_core::process::{ProcessInfo, SignatureStatus};
 use heimdall_core::quarantine::QuarantineEntry;
-use heimdall_core::scan::{ModuleState, ScanJobState, ScanJobStatus, ScanModule, ScanTarget, ScannerModuleInfo};
+use heimdall_core::scan::{ModuleResult, ModuleState, ModuleVerdict, MultiScanReport, ScanJobState, ScanJobStatus, ScanModule, ScanTarget, ScannerModuleInfo};
 use heimdall_core::scoring::{RiskAssessment, RiskLevel, RuleCategory, RuleHit};
 use heimdall_core::theme::{ThemeFamily, ThemeMode};
 use heimdall_core::time::Timestamp;
@@ -179,12 +179,13 @@ impl Tour<'_> {
             s.scan_history = vec![done(0, ScanJobState::Completed); 7];
         });
         self.shot("p-safe").await;
-        for (x, y, screen) in [(372.0, 557.0, Screen::Scanner), (590.0, 557.0, Screen::ScanHistory), (810.0, 557.0, Screen::Quarantine), (1020.0, 557.0, Screen::Events), (480.0, 730.0, Screen::Settings)] {
+        for (x, y, screen) in [(372.0, 557.0, Screen::ScanHistory), (690.0, 557.0, Screen::Quarantine), (1020.0, 557.0, Screen::Events), (480.0, 730.0, Screen::Settings)] {
             self.click(x, y);
             assert_eq!(self.state(|s| s.screen), screen, "нажатие в {x}, {y}");
             self.state(|s| s.screen = Screen::Protection);
             self.wait(700).await;
         }
+        self.scan_menu().await;
         self.wheel(700.0, 400.0, 900.0);
         self.shot("p-safe-end").await;
         self.wheel(700.0, 400.0, -900.0);
@@ -225,6 +226,90 @@ impl Tour<'_> {
         self.state(|s| (s.ui_config.glass, s.status, s.scan_job) = (GlassMode::Clear, None, None));
         self.shot("p-unknown").await;
         self.state(|s| s.status = sample().status);
+    }
+
+    /// Меню «Параметры проверки»: движение, вид на разном фоне, выбор и закрытие. Пункты «файл»
+    /// и «папка» не нажимаются: они открыли бы настоящее окно Windows.
+    async fn scan_menu(&mut self) {
+        const BUTTON: (f32, f32) = (740.0, 242.0);
+        const MORE: (f32, f32) = (740.0, 433.0);
+        for (mode, name) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+            self.state(|s| s.ui_config.theme.mode = mode);
+            self.wait(900).await;
+            self.click(BUTTON.0, BUTTON.1);
+            self.strip_at(&format!("q-open-{name}"), (460, 190, 520, 320), 35).await;
+            self.shot(&format!("q-{name}")).await;
+            // Капля под указателем появляется и перетекает к последней строке.
+            self.point_at(MORE.0, 258.0);
+            self.strip_at(&format!("q-drop-{name}"), (460, 190, 520, 320), 60).await;
+            self.point_at(MORE.0, MORE.1);
+            self.strip_at(&format!("q-move-{name}"), (460, 190, 520, 320), 30).await;
+            self.click(300.0, 700.0);
+            self.strip_at(&format!("q-close-{name}"), (460, 190, 520, 320), 25).await;
+        }
+        self.state(|s| s.ui_config.theme.mode = ThemeMode::Dark);
+        self.wait(900).await;
+        // Закрытие: щелчок мимо не доходит до плитки, Esc.
+        for close in ["outside", "escape"] {
+            self.click(BUTTON.0, BUTTON.1);
+            self.wait(700).await;
+            match close {
+                "outside" => self.click(372.0, 557.0),
+                _ => self.escape(),
+            }
+            self.wait(700).await;
+            assert_eq!(self.state(|s| s.screen), Screen::Protection, "щелчок прошёл сквозь меню: {close}");
+            self.click(MORE.0, MORE.1);
+            assert_eq!(self.state(|s| s.screen), Screen::Protection, "меню не закрылось: {close}");
+        }
+        for (y, name) in [(258.0, "полная"), (MORE.1, "страница")] {
+            self.click(BUTTON.0, BUTTON.1);
+            self.wait(700).await;
+            self.point_at(MORE.0, y);
+            self.shot(if y < 300.0 { "q-hover-full" } else { "q-hover-more" }).await;
+            self.click(MORE.0, y);
+            assert_eq!(self.state(|s| s.screen), Screen::Scanner, "пункт «{name}»");
+            self.state(|s| s.screen = Screen::Protection);
+            self.wait(700).await;
+            // Службы в обходе нет: сообщение об этом сдвинуло бы страницу.
+            self.state(|s| s.notice = None);
+            self.wait(100).await;
+        }
+        // Меню закрывается при изменении размера окна и помещается в самое маленькое.
+        self.click(BUTTON.0, BUTTON.1);
+        self.wait(600).await;
+        self.size(720.0, 520.0).await;
+        self.shot("q-resized").await;
+        let at = self.window.update(self.cx, |v, _, _| v.scan_menu.button_at()).expect("окно открыто");
+        self.click(at.x.into(), at.y.into());
+        self.shot("q-small").await;
+        self.escape();
+        self.size(1180.0, 760.0).await;
+        for (glass, name) in [(GlassMode::Dense, "q-dense"), (GlassMode::Off, "q-solid")] {
+            self.state(|s| s.ui_config.glass = glass);
+            self.wait(500).await;
+            self.click(BUTTON.0, BUTTON.1);
+            self.shot(name).await;
+            self.escape();
+            self.wait(700).await;
+        }
+        self.state(|s| s.ui_config.glass = GlassMode::Clear);
+        self.wait(500).await;
+    }
+
+    fn escape(&mut self) {
+        self.frame(Some(PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse("escape").expect("клавиша"), is_held: false, prefer_character_input: false })));
+    }
+
+    /// Часть окна (x, y, ширина, высота) в восьми кадрах подряд, по четыре в ряд.
+    async fn strip_at(&mut self, name: &str, (x, y, w, h): (u32, u32, u32, u32), every: u64) {
+        let mut sheet = image::RgbaImage::new(4 * (w + 8), 2 * (h + 8));
+        for i in 0..8 {
+            self.wait(every).await;
+            let part = image::imageops::crop_imm(&self.picture(), x, y, w, h).to_image();
+            image::imageops::replace(&mut sheet, &part, i64::from(i % 4 * (w + 8)), i64::from(i / 4 * (h + 8)));
+        }
+        sheet.save(self.dir.join(format!("{name}.png"))).expect("запись снимка");
     }
 
     /// Боковое меню: кадры движения на одном листе и проверка, что по нему можно ходить.
@@ -322,7 +407,7 @@ impl Tour<'_> {
             match close {
                 "cancel" => self.click(482.0, 710.0),
                 "outside" => self.click(900.0, 300.0),
-                _ => self.frame(Some(PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse("escape").expect("клавиша"), is_held: false, prefer_character_input: false }))),
+                _ => self.escape(),
             }
             assert!(!self.asking(), "не закрылось: {close}");
             assert_eq!(self.state(|s| s.selected_pid), None, "щелчок прошёл сквозь вопрос: {close}");
@@ -379,6 +464,145 @@ impl Tour<'_> {
         self.size(1180.0, 760.0).await;
     }
 
+    fn drop_file(&mut self, event: gpui::FileDropEvent) {
+        self.frame(Some(PlatformInput::FileDrop(event)));
+    }
+
+    /// Страница проверки: покой, ход, итоги, отчёт, бросание файла, размеры.
+    async fn scanner(&mut self) {
+        let of = |target: ScanTarget, state: ScanJobState, minutes: u64| {
+            let mut j = job(state, 14_622);
+            (j.target, j.inside, j.started_at) = (target, 261_705, ago(3 + minutes));
+            j
+        };
+        let clean = |mut j: ScanJobStatus| {
+            (j.unchecked_total, j.skipped) = (0, 0);
+            j.unchecked_archives.clear();
+            j
+        };
+        self.state(|s| {
+            s.screen = Screen::Scanner;
+            s.scan_history = vec![of(ScanTarget::Quick, ScanJobState::Completed, 1), of(ScanTarget::Full, ScanJobState::Completed, 39)];
+        });
+        self.shot("s-first").await;
+        // Плитки запускают проверку: службы нет, поэтому виден отказ.
+        for (x, name) in [(480.0, "быстрая"), (900.0, "полная")] {
+            self.state(|s| s.notice = None);
+            self.wait(100).await;
+            self.click(x, 160.0);
+            self.wait(300).await;
+            assert!(self.state(|s| s.notice.is_some()), "плитка «{name}»");
+        }
+        self.state(|s| s.notice = None);
+        self.wait(100).await;
+        // Файл над окном и брошенный мимо рамки.
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        let file = || gpui::ExternalPaths([PathBuf::from(r"C:\no-such-folder\sample.bin")].into_iter().collect());
+        self.drop_file(gpui::FileDropEvent::Entered { position: at(700.0, 300.0), paths: file() });
+        self.shot("s-drop-over").await;
+        self.drop_file(gpui::FileDropEvent::Exited);
+        self.shot("s-drop-left").await;
+        self.drop_file(gpui::FileDropEvent::Entered { position: at(700.0, 300.0), paths: file() });
+        self.drop_file(gpui::FileDropEvent::Submit { position: at(1000.0, 60.0) });
+        assert!(self.state(|s| s.notice.is_some()), "брошенный файл ушёл на проверку");
+        // Отказ приходит не сразу: дождаться его, чтобы не принять за ответ на следующее.
+        self.wait(500).await;
+        self.state(|s| s.notice = None);
+        let two = gpui::ExternalPaths([PathBuf::from("a"), PathBuf::from("b")].into_iter().collect());
+        self.drop_file(gpui::FileDropEvent::Entered { position: at(700.0, 300.0), paths: two });
+        self.drop_file(gpui::FileDropEvent::Submit { position: at(700.0, 300.0) });
+        self.wait(300).await;
+        let text = self.state(|s| s.notice.as_ref().map(|n| n.text.to_string())).unwrap_or_default();
+        assert_eq!(text, t("За один раз можно проверить один файл или одну папку", "Drop one file or one folder at a time"));
+        self.shot("s-drop-two").await;
+
+        self.state(|s| (s.notice, s.scan_job) = (None, Some(clean(of(ScanTarget::Quick, ScanJobState::Completed, 1)))));
+        self.shot("s-clean").await;
+        self.state(|s| s.scan_job = Some(of(ScanTarget::Quick, ScanJobState::Cancelled, 0)));
+        self.shot("s-stopped").await;
+        self.window.update(self.cx, |v, _, cx| { (v.scanner.details, v.scanner.info) = (true, true); cx.notify(); }).expect("окно открыто");
+        self.shot("s-details").await;
+        self.wheel(700.0, 400.0, 1500.0);
+        self.shot("s-details-end").await;
+        self.wheel(700.0, 400.0, -1500.0);
+        self.window.update(self.cx, |v, _, cx| { (v.scanner.details, v.scanner.info) = (false, false); cx.notify(); }).expect("окно открыто");
+
+        let mut collecting = of(ScanTarget::Full, ScanJobState::Collecting, 0);
+        (collecting.total, collecting.listed, collecting.scanned, collecting.skipped) = (None, 41_200, 3_050, 0);
+        self.state(|s| s.scan_job = Some(collecting));
+        self.shot("s-collecting").await;
+        let mut running = job(ScanJobState::Running, 63_000);
+        running.target = ScanTarget::Full;
+        self.state(|s| s.scan_job = Some(running.clone()));
+        self.wait(800).await;
+        self.shot("s-running").await;
+        self.state(|s| s.ui_config.theme.mode = ThemeMode::Light);
+        self.shot("s-running-light").await;
+
+        // Находка и отчёт по файлу.
+        let report = |hit: bool| MultiScanReport {
+            sha256: hash(7),
+            size: 412_000,
+            scanned_at: ago(1),
+            results: vec![
+                ModuleResult { module: ScanModule::HashDatabase, verdict: ModuleVerdict::Clean, db_version: None },
+                ModuleResult {
+                    module: ScanModule::Yara,
+                    verdict: if hit { ModuleVerdict::Detected { name: "Example_Test_Rule".into(), details: vec![] } } else { ModuleVerdict::Clean },
+                    db_version: None,
+                },
+            ],
+            entropy: Some(6.4),
+            archive: None,
+            genuine: false,
+        };
+        let mut found = of(ScanTarget::Path(r"D:\Downloads".into()), ScanJobState::Completed, 2);
+        found.findings = vec![heimdall_core::scan::ScanFinding { path: r"D:\Downloads\setup_free.exe".into(), report: report(true) }];
+        found.findings_total = 1;
+        self.state(|s| s.scan_job = Some(found));
+        self.shot("s-found-light").await;
+        self.state(|s| {
+            s.scan_job = Some(clean(of(ScanTarget::Quick, ScanJobState::Completed, 1)));
+            s.file_report = Some((r"C:\Users\user\Downloads\notes.zip".into(), report(false)));
+        });
+        self.shot("s-report-light").await;
+        self.state(|s| (s.ui_config.theme.mode, s.file_report) = (ThemeMode::Dark, None));
+
+        for (w, h, name) in [(720.0, 520.0, "s"), (980.0, 700.0, "m"), (1900.0, 1000.0, "l")] {
+            self.size(w, h).await;
+            self.state(|s| s.scan_job = Some(of(ScanTarget::Quick, ScanJobState::Cancelled, 0)));
+            self.shot(&format!("s-size-{name}")).await;
+            self.wheel(w * 0.6, h * 0.6, 900.0);
+            self.shot(&format!("s-size-{name}-2")).await;
+            self.wheel(w * 0.6, h * 0.6, -900.0);
+            self.state(|s| s.scan_job = Some(running.clone()));
+            self.shot(&format!("s-size-{name}-run")).await;
+        }
+        self.size(1180.0, 760.0).await;
+        for (mode, name) in [(GlassMode::Dense, "dense"), (GlassMode::Off, "solid")] {
+            self.state(|s| (s.ui_config.glass, s.scan_job) = (mode, Some(of(ScanTarget::Quick, ScanJobState::Cancelled, 0))));
+            self.shot(&format!("s-{name}")).await;
+            self.state(|s| s.scan_job = Some(running.clone()));
+            self.shot(&format!("s-{name}-run")).await;
+        }
+        self.state(|s| (s.ui_config.glass, s.scan_job) = (GlassMode::Clear, None));
+    }
+
+    /// Страница проверки во всех темах, по листу на светлые и тёмные.
+    async fn scanner_themes(&mut self) {
+        self.state(|s| (s.screen, s.scan_job) = (Screen::Scanner, Some(job(ScanJobState::Cancelled, 14_622))));
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let mut sheet = image::RgbaImage::new(4 * 600, 4 * 390);
+            for (i, family) in (0..).zip(ThemeFamily::ALL) {
+                self.state(|s| (s.ui_config.theme.family, s.ui_config.theme.mode) = (family, mode));
+                self.wait(450).await;
+                let small = image::imageops::resize(&self.picture(), 590, 380, image::imageops::FilterType::Triangle);
+                image::imageops::replace(&mut sheet, &small, i % 4 * 600, i / 4 * 390);
+            }
+            sheet.save(self.dir.join(format!("themes-scanner-{mode:?}.png"))).expect("запись снимка");
+        }
+    }
+
     async fn sizes(&mut self) {
         for (w, h, name) in [(720.0, 520.0, "s"), (980.0, 640.0, "m"), (1900.0, 1000.0, "l")] {
             self.size(w, h).await;
@@ -420,10 +644,25 @@ impl Tour<'_> {
             }
             sheet.save(self.dir.join(format!("themes-{mode:?}.png"))).expect("запись снимка");
         }
+        // И выпадающее меню над карточкой.
+        self.state(|s| (s.screen, s.scan_job) = (Screen::Protection, Some(job(ScanJobState::Completed, 98_000))));
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let mut sheet = image::RgbaImage::new(4 * 500, 4 * 300);
+            for (i, family) in (0..).zip(ThemeFamily::ALL) {
+                self.state(|s| (s.ui_config.theme.family, s.ui_config.theme.mode) = (family, mode));
+                self.wait(450).await;
+                self.click(740.0, 242.0);
+                self.wait(700).await;
+                let part = image::imageops::crop_imm(&self.picture(), 470, 195, 492, 292).to_image();
+                image::imageops::replace(&mut sheet, &part, i % 4 * 500, i / 4 * 300);
+                self.escape();
+            }
+            sheet.save(self.dir.join(format!("themes-menu-{mode:?}.png"))).expect("запись снимка");
+        }
     }
 }
 
-/// `part` — только часть снимков: `icons`, `states`, `protection`, `menu`, `behavior`, `sizes`, `solid` или `themes`. Части можно
+/// `part` — только часть снимков: `icons`, `states`, `protection`, `scanner`, `scanner-themes`, `menu`, `behavior`, `sizes`, `solid` или `themes`. Части можно
 /// снимать одновременно. Язык, если не указан, — как у клиента: по языку Windows.
 pub fn take(dir: PathBuf, part: Option<String>, lang: Option<Lang>) {
     // `live` — видимое окно для замера нагрузки, данные меняются раз в две секунды;
@@ -471,6 +710,12 @@ pub fn take(dir: PathBuf, part: Option<String>, lang: Option<Lang>) {
             }
             if want("protection") {
                 t.protection().await;
+            }
+            if want("scanner") {
+                t.scanner().await;
+            }
+            if want("scanner-themes") {
+                t.scanner_themes().await;
             }
             if want("menu") {
                 t.menu().await;

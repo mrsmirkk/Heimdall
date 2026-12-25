@@ -1237,7 +1237,7 @@ pub struct GlassParams {
     pub light: [f32; 2],
     /// Added to the color of the face: brings the glass to the color of a theme.
     pub face_shift: [f32; 3],
-    pub reserved: f32,
+    pub clear_edge: f32,
 }
 
 impl From<PaintSurface> for Primitive {

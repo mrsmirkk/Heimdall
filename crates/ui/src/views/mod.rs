@@ -14,6 +14,7 @@ mod processes;
 mod protection;
 mod quarantine;
 mod question;
+mod scan_menu;
 mod scanner;
 mod settings;
 
@@ -103,6 +104,7 @@ pub struct MainView {
     pub confirm: Option<Confirm>,
     sheet: question::Sheet,
     menu: Menu,
+    pub scan_menu: scan_menu::ScanMenu,
     pub clear_dialog: Option<ClearDialog>,
     pub process_filter: Entity<TextField>,
     pub process_view: processes::View,
@@ -113,6 +115,7 @@ pub struct MainView {
     pub process_bar_h: std::rc::Rc<std::cell::Cell<f32>>,
     pub block_input: Entity<TextField>,
     pub scan_path: Entity<TextField>,
+    pub scanner: scanner::ScannerUi,
     pub settings: settings::SettingsFields,
     pub events: events::EventsUi,
     pub autorun: autorun::AutorunUi,
@@ -189,6 +192,11 @@ impl MainView {
                 this.rewind_processes();
                 cx.notify();
             }),
+            cx.subscribe(&scan_path, |this: &mut Self, _, e: &widgets::TextFieldEvent, cx| {
+                if matches!(e, widgets::TextFieldEvent::Submit) {
+                    scanner::scan_typed(this, cx);
+                }
+            }),
             cx.observe_window_appearance(window, |this, window, cx| {
                 this.appearance = appearance_of(window);
                 this.sync_theme(cx);
@@ -210,6 +218,7 @@ impl MainView {
             confirm: None,
             sheet: question::Sheet::default(),
             menu: Menu::default(),
+            scan_menu: scan_menu::ScanMenu::default(),
             clear_dialog: None,
             process_filter,
             process_view: processes::View::default(),
@@ -219,6 +228,7 @@ impl MainView {
             process_bar_h: std::rc::Rc::new(std::cell::Cell::new(94.)),
             block_input,
             scan_path,
+            scanner: scanner::ScannerUi::default(),
             events: events::EventsUi::default(),
             autorun: autorun::AutorunUi::default(),
             feeds: feeds::FeedsUi::new(cx),
@@ -681,7 +691,7 @@ impl Render for MainView {
         let c = widgets::colors(cx);
         self.sheet.step(self.confirm.as_ref(), window);
         // Открытый вопрос забирает клавиатуру: Esc закрывает его, а набор не уходит в поля под ним.
-        if (self.confirm.is_some() || self.clear_dialog.is_some()) && !self.focus.is_focused(window) {
+        if (self.confirm.is_some() || self.clear_dialog.is_some() || self.scan_menu.is_open()) && !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
         let backdrop = if c.glass {
@@ -706,6 +716,7 @@ impl Render for MainView {
         let wall = widgets::wall_colors(cx);
 
         self.menu.step(self.sidebar_collapsed(state), screen == Screen::Settings, window);
+        self.scan_menu.step(screen == Screen::Protection && state.connection != Connection::Offline && !state.scan_running(), window);
         let sidebar_w = self.menu.width(c.glass);
         let max_w = screen_max_width(screen);
         self.content_w = (vw - sidebar_w - PAGE_PAD_X * 2.).min(max_w.unwrap_or(f32::INFINITY)).max(0.);
@@ -741,16 +752,21 @@ impl Render for MainView {
 
         let sidebar = self.sidebar(&c, state, cx);
         let notice = self.notice_bar(&c, state, cx);
+        let scan_menu = self.scan_menu_layer(&c, window, cx);
         let question = self.question(&c, state, cx);
         let modal = self.clear_modal(&c, cx);
 
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" && (this.confirm.take().is_some() | this.clear_dialog.take().is_some()) {
+                if e.keystroke.key == "escape" && (this.confirm.take().is_some() | this.clear_dialog.take().is_some() | this.scan_menu.close()) {
                     cx.notify();
                 }
             }))
+            // Бросить файл можно в любое место окна, не целясь в рамку.
+            .when(screen == Screen::Scanner && state.connection != Connection::Offline && self.confirm.is_none(), |d| {
+                d.on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| scanner::dropped(this, paths, cx)))
+            })
             .relative()
             .flex()
             .size_full()
@@ -784,6 +800,7 @@ impl Render for MainView {
                         .child(div().flex().flex_col().flex_1().min_h_0().child(body)),
                 ),
             )
+            .children(scan_menu)
             .children(question)
             .children(modal)
     }

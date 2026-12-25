@@ -63,7 +63,7 @@ struct Glass {
     float2 light;
 
     float3 face_shift;
-    float reserved;
+    float clear_edge;
 };
 
 StructuredBuffer<Glass> glasses: register(t1);
@@ -249,7 +249,7 @@ float4 glass_fragment(GlassFragmentInput input): SV_Target {
         // How many backdrop pixels one screen pixel covers along the normal.
         float foot = abs(1.0 - glass_lens(g, depth + 0.5, side, 0.0) + glass_lens(g, max(depth - 0.5, 0.0), side, 0.0));
         // The rim of real glass stays clearer than its body.
-        float blur = g.blur * lerp(0.45, 1.0, smoothstep(0.0, max(g.inner_height, 1.0), depth));
+        float blur = g.blur * lerp(0.45 * (1.0 - g.clear_edge), 1.0, smoothstep(0.0, max(g.inner_height, 1.0), depth));
 
         float3 c;
         float spread = abs(shift * dispersion) + abs(corner) * 4.0 * step(depth, max(g.pinch_width, g.inner_height));

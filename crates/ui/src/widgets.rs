@@ -207,11 +207,6 @@ pub fn badge(c: &ThemeColors, tone: Tone, text: impl Into<SharedString>) -> Div 
         .child(text.into())
 }
 
-/// Полоса прогресса; `fraction` — от 0 до 1.
-pub fn progress_bar(c: &ThemeColors, fraction: f32) -> Div {
-    meter(c, fraction, c.accent)
-}
-
 /// Полоса уровня заданного цвета (здоровье батареи, ресурс диска).
 pub fn meter(c: &ThemeColors, fraction: f32, color: Rgba) -> Div {
     div()

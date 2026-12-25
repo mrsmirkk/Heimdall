@@ -519,6 +519,7 @@ impl AppState {
             Screen::Scanner => {
                 // Ход проверки приходит событиями; запрос — на случай переподключения.
                 self.fetch_scan_job(cx);
+                self.fetch_scan_history(cx);
                 if self.scanner_info.is_empty() {
                     self.fetch_scanner_info(cx);
                 }
@@ -841,6 +842,18 @@ impl AppState {
         });
     }
 
+    /// Проверяет файл или папку. Файл можно и во время другой проверки, папка ждёт её конца.
+    pub fn scan_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !path.is_dir() {
+            self.scan_file(path, cx);
+        } else if self.scan_running() {
+            self.set_notice(t("Проверка уже идёт. Папку можно проверить, когда она закончится", "A scan is already running. The folder can be scanned after it finishes"), true);
+            cx.notify();
+        } else {
+            self.start_scan(ScanTarget::Path(path), cx);
+        }
+    }
+
     /// Системный диалог выбора файла или папки, затем проверка.
     pub fn pick_and_scan(&mut self, folder: bool, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -853,6 +866,8 @@ impl AppState {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
             let _ = this.update(cx, |s, cx| {
+                // Ход проверки и отчёт — на странице проверки.
+                s.navigate(Screen::Scanner, cx);
                 if folder {
                     s.start_scan(ScanTarget::Path(path), cx);
                 } else {
@@ -1429,7 +1444,9 @@ pub fn describe_error(e: &ClientError) -> String {
             t("Недостаточно прав: служба разрешает это действие только для ваших процессов", "Insufficient rights: the service allows this only for your own processes").into()
         }
         ClientError::Daemon(IpcError::NotImplemented) => t("Эта функция ещё не реализована в службе", "This feature is not implemented in the service yet").into(),
-        other => other.to_string(),
+        ClientError::Disconnected => t("Нет связи со службой Heimdall", "No connection to the Heimdall service").into(),
+        ClientError::Protocol(what) => tr!("Ошибка протокола: {what}", "Protocol error: {what}"),
+        ClientError::Daemon(other) => other.to_string(),
     }
 }
 

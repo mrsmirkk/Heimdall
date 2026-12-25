@@ -23,7 +23,7 @@ use gpui::{App, Context, Global, IntoElement, RenderImage, Styled as _, TextRend
 use heimdall_core::config::GlassMode;
 
 pub use color::Color;
-pub use elements::{Pane, knob, mark, pane, pill, push_button, ring, round_lens};
+pub use elements::{MENU_RADIUS, Pane, knob, mark, pane, pill, push_button, ring, round_lens, row_drop};
 pub use material::DIM;
 pub use motion::{Spring, Tuning, rubber_band};
 pub use nav::Nav;

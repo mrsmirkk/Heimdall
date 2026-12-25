@@ -31,9 +31,9 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .flex()
         .flex_col()
         .gap_4()
-        .child(hero(state, now, view.content_w, cx))
+        .child(hero(view, state, now, view.content_w, cx))
         .children(state.scan_job.as_ref().map(|j| scan_card(c, j, now, wide)))
-        .child(shortcuts(c, state, wide, cx));
+        .child(shortcuts(c, state, view.content_w, cx));
     if let Some(st) = state.status.as_ref() {
         let column = || div().flex().flex_col().gap_4().min_w_0().when(wide, |d| d.flex_1());
         page = page.child(
@@ -85,7 +85,7 @@ fn scan_kind(job: &ScanJobStatus) -> String {
 }
 
 /// Сколько уже пройдено — строкой под вердиктом.
-fn scan_progress(job: &ScanJobStatus) -> String {
+pub(super) fn scan_progress(job: &ScanJobStatus) -> String {
     match job.total {
         Some(t) if t > 0 => tr!("Проверено {} из {} файлов", "Scanned {} of {} files", format::count(job.scanned), format::count(t)),
         _ if job.listed > 0 => tr!("Проверено {} из {} найденных · список файлов ещё собирается", "Scanned {} of {} found · still collecting files", format::count(job.scanned), format::count(job.listed)),
@@ -110,7 +110,7 @@ fn quick_scan(this: &mut MainView, cx: &mut Context<MainView>) {
 
 /// Главный блок: круглая линза и вердикт прямо на фоне. Во время проверки линза показывает
 /// её ход, нажатие на неё — то же, что главная кнопка проверки.
-fn hero(state: &AppState, now: Timestamp, width: f32, cx: &Context<MainView>) -> impl IntoElement {
+fn hero(view: &MainView, state: &AppState, now: Timestamp, width: f32, cx: &Context<MainView>) -> impl IntoElement {
     let wall = widgets::wall_colors(cx);
     let c = &wall;
     let narrow = width < 620.;
@@ -191,6 +191,7 @@ fn hero(state: &AppState, now: Timestamp, width: f32, cx: &Context<MainView>) ->
             if to_solve { Tone::Neutral } else { Tone::Accent },
             quick_scan,
         ))
+        .when(active.is_none(), |d| d.child(view.scan_menu_button(c, cx)))
         .when(active.is_some(), |d| d.child(act("prot-cancel", Icon::Stop, t("Остановить", "Stop"), Tone::Neutral, |this, cx| this.state.update(cx, |s, cx| s.cancel_scan(cx)))))
         .when(found && open == 0, |d| {
             d.child(act("prot-findings", Icon::List, t("Посмотреть находки", "View findings"), Tone::Neutral, |this, cx| this.state.update(cx, |s, cx| s.navigate(Screen::Scanner, cx))))
@@ -218,7 +219,7 @@ fn hero(state: &AppState, now: Timestamp, width: f32, cx: &Context<MainView>) ->
 }
 
 /// Круг с кольцом: на стекле — линза, без него — ровный диск.
-fn dial(c: &ThemeColors, share: Option<f32>, color: Rgba) -> AnyElement {
+pub(super) fn dial(c: &ThemeColors, share: Option<f32>, color: Rgba) -> AnyElement {
     if c.glass {
         return glass::round_lens(share, color.into(), c.accent.into()).into_any_element();
     }
@@ -235,7 +236,7 @@ fn dial(c: &ThemeColors, share: Option<f32>, color: Rgba) -> AnyElement {
 }
 
 /// Числа проверки крупно, как показатели на часах: что найдено, сколько пройдено и за какое время.
-fn scan_card(c: &ThemeColors, job: &ScanJobStatus, now: Timestamp, wide: bool) -> impl IntoElement {
+pub(super) fn scan_numbers(c: &ThemeColors, job: &ScanJobStatus, now: Timestamp, wide: bool) -> gpui::Div {
     let active = job.state.is_active();
     let until = if active { Some(now) } else { job.finished_at };
     let took = until.and_then(|f| f.duration_since(job.started_at)).map(format::duration_full);
@@ -252,6 +253,21 @@ fn scan_card(c: &ThemeColors, job: &ScanJobStatus, now: Timestamp, wide: bool) -
     if let Some(took) = took {
         stats.push((took, if active { t("Прошло", "Elapsed") } else { t("Длилась", "Duration") }, None));
     }
+    let size = if wide { 24. } else { 19. };
+    div().flex().flex_wrap().gap_x(px(if wide { 16. } else { 26. })).gap_y_3().children(stats.into_iter().map(|(value, label, color)| {
+        div()
+            .when(wide, |d| d.flex_1())
+            .flex()
+            .flex_col()
+            .whitespace_nowrap()
+            .child(div().text_size(px(size)).line_height(gpui::relative(1.25)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(color.unwrap_or(c.text_primary)).child(value))
+            .child(div().text_xs().text_color(c.text_muted).child(label))
+    }))
+}
+
+/// Последняя проверка: числа и что в ней не доделано.
+fn scan_card(c: &ThemeColors, job: &ScanJobStatus, now: Timestamp, wide: bool) -> impl IntoElement {
+    let active = job.state.is_active();
     let mut notes = Vec::new();
     match &job.state {
         ScanJobState::Cancelled => notes.push((Tone::Warn, t("Проверка остановлена до завершения", "The scan was stopped before it finished").to_owned())),
@@ -262,7 +278,6 @@ fn scan_card(c: &ThemeColors, job: &ScanJobStatus, now: Timestamp, wide: bool) -
         notes.push((Tone::Neutral, tr!("Архивов, проверенных не полностью: {}", "Archives not fully checked: {}", format::count(job.unchecked_total))));
     }
     let started = if active { tr!("начата {}", "started {}", format::when(job.started_at, now)) } else { format::when(job.finished_at.unwrap_or(job.started_at), now) };
-    let size = if wide { 24. } else { 19. };
     widgets::card(c)
         .gap_4()
         .child(
@@ -273,15 +288,7 @@ fn scan_card(c: &ThemeColors, job: &ScanJobStatus, now: Timestamp, wide: bool) -
                 .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(c.text_primary).child(capitalize(&scan_kind(job))))
                 .child(div().flex_shrink_0().text_sm().text_color(c.text_muted).child(started)),
         )
-        .child(div().flex().flex_wrap().gap_x(px(if wide { 16. } else { 26. })).gap_y_3().children(stats.into_iter().map(|(value, label, color)| {
-            div()
-                .when(wide, |d| d.flex_1())
-                .flex()
-                .flex_col()
-                .whitespace_nowrap()
-                .child(div().text_size(px(size)).line_height(gpui::relative(1.25)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(color.unwrap_or(c.text_primary)).child(value))
-                .child(div().text_xs().text_color(c.text_muted).child(label))
-        })))
+        .child(scan_numbers(c, job, now, wide))
         .children(notes.into_iter().map(|(tone, text)| {
             div()
                 .flex()
@@ -295,12 +302,11 @@ fn scan_card(c: &ThemeColors, job: &ScanJobStatus, now: Timestamp, wide: bool) -
 }
 
 /// Плитки-переходы на подстраницы.
-fn shortcuts(c: &ThemeColors, state: &AppState, wide: bool, cx: &Context<MainView>) -> impl IntoElement {
+fn shortcuts(c: &ThemeColors, state: &AppState, width: f32, cx: &Context<MainView>) -> impl IntoElement {
     let quarantined = state.status.as_ref().map_or(0, |s| s.quarantine_items) as usize;
     let unread = state.status.as_ref().map_or(0, |s| s.unacknowledged_alerts) as usize;
     let empty = || t("Пусто", "Empty").to_owned();
     let items = [
-        ("scan", Icon::Scan, t("Параметры проверки", "Scan options"), t("Быстрая, полная, папка", "Quick, full, folder").to_owned(), Screen::Scanner),
         (
             "history",
             Icon::List,
@@ -328,7 +334,7 @@ fn shortcuts(c: &ThemeColors, state: &AppState, wide: bool, cx: &Context<MainVie
     ];
     let glass = c.glass;
     let hover = c.bg_hover();
-    div().grid().grid_cols(if wide { 4 } else { 2 }).gap_4().children(items.into_iter().map(|(id, ic, title, note, screen)| {
+    div().grid().grid_cols(if width >= 480. { 3 } else { 1 }).gap_4().children(items.into_iter().map(|(id, ic, title, note, screen)| {
         widgets::surface(div().id(SharedString::from(format!("prot-link-{id}"))).flex().flex_col().gap_3().p_4(), c, Pane::Link)
             .cursor_pointer()
             .hover(move |s| if glass { s } else { s.bg(hover) })

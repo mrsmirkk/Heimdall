@@ -105,6 +105,8 @@ pub struct Material {
     pub response: f32,
     /// Доля, на которую скрадываются перепады фона: 0 — как есть, 1 — ровный цвет.
     pub cover: f32,
+    /// Чистая кромка: 0 — матовая, как середина, 1 — прозрачная, и преломление видно чётко.
+    pub clear_edge: f32,
 }
 
 /// Размытие, преломление и цветная кромка больших поверхностей.
@@ -143,6 +145,7 @@ impl Material {
         tint_follow: 1.0,
         response: 1.0,
         cover: 0.0,
+        clear_edge: 0.0,
     };
 
     pub(super) const CLEAR: Self = Self {
@@ -226,6 +229,37 @@ impl Material {
     pub fn dialog(look: &Look) -> Self {
         let page = look.scheme.wall_mid.lerp(look.scheme.card, 0.6).lerp(Color::gray(0.0), DIM);
         Self { back: Some(page), cover: 0.55, shadow: 0.40, ..Self::thick(look) }
+    }
+
+    /// Выпадающее меню: прозрачная капля над страницей. Середина едва матовая, чтобы строки
+    /// читались, а у чистых краёв всё, что под меню, загибается, как в линзе. `open` — насколько
+    /// оно раскрылось из кнопки: в начале это ещё сама кнопка.
+    pub fn menu(look: &Look, open: f32) -> Self {
+        let (s, t) = (&look.scheme, open.clamp(0.0, 1.0));
+        let full = Self {
+            refraction: BEND * 2.1,
+            depth: 32.0,
+            dispersion: 0.11,
+            blur: 4.6,
+            clear_edge: 1.0,
+            light_range: (0.46, 1.0),
+            dark_range: (0.06, 0.57),
+            rim: 1.0,
+            rim_width: 1.1,
+            rim_base: 0.46,
+            light_spill: 0.34,
+            inner_glow: 0.26,
+            shadow: 0.42,
+            ..Self::thick(look)
+        };
+        // В тёмной теме меню светлее карточек, иначе над ними его не видно.
+        let tone = if s.dark { s.card.lerp(s.on_card.text_primary.into(), 0.08) } else { s.raised.lerp(s.card, 0.7) };
+        Self { tone: Some(s.raised.lerp(tone, t)), back: Some(s.wall_mid.lerp(s.card, 0.6 * t)), ..Self::regular(look).lerp(&full, t) }
+    }
+
+    /// Капля под строкой меню. Матовее самого меню: сквозь неё не должны проступать буквы страницы.
+    pub fn menu_drop(look: &Look) -> Self {
+        Self { blur: 9.0, clear_edge: -0.6, refraction: BEND * 0.4, response: 0.0, ..Self::nav(look) }
     }
 
     /// Прозрачная линза над складками; `w` — её ширина.
@@ -339,6 +373,7 @@ impl Material {
             tint_follow: l(self.tint_follow, o.tint_follow),
             response: l(self.response, o.response),
             cover: l(self.cover, o.cover),
+            clear_edge: l(self.clear_edge, o.clear_edge),
         }
     }
 }
@@ -428,7 +463,7 @@ impl Glass {
             glow_pos: [glow_at.0 * s, glow_at.1 * s],
             light: [0.0, -1.0],
             face_shift: shift,
-            reserved: 0.0,
+            clear_edge: m.clear_edge,
         };
         let reach = m.shadow_radius * 2.0 + m.shadow_y.abs() + 3.0;
         window.paint_glass(self.rect.expand(reach).into(), params);
