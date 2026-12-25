@@ -121,7 +121,7 @@ pub struct MainView {
     pub autorun: autorun::AutorunUi,
     pub feeds: feeds::FeedsUi,
     /// Прокрутка страниц из карточек — своя у каждого экрана, с ползунком.
-    page_scroll: std::collections::HashMap<Screen, widgets::DivScroll>,
+    pub page_scroll: std::collections::HashMap<Screen, widgets::DivScroll>,
     /// Ширина области страницы в последнем кадре (для адаптивной вёрстки).
     pub content_w: f32,
     /// Высота окна в последнем кадре.
@@ -580,12 +580,28 @@ const STACK_BELOW: f32 = 760.;
 pub const MIN_WINDOW_W: f32 = 720.;
 pub const MIN_WINDOW_H: f32 = 520.;
 
-/// Страницы из карточек в широком окне не тянутся во всю ширину; таблицы — тянутся.
-fn screen_max_width(screen: Screen) -> Option<f32> {
-    match screen {
-        Screen::Processes | Screen::Network | Screen::Events | Screen::Autorun => None,
-        _ => Some(1180.),
+/// Таблицы прокручивают свои списки сами, страницы из карточек прокручиваются целиком.
+fn is_table(screen: Screen) -> bool {
+    matches!(screen, Screen::Processes | Screen::Network | Screen::Events | Screen::Autorun)
+}
+
+/// Во сколько колонок разложить карточки с настройками и сведениями: растянутую на всё
+/// окно строку, где подпись слева, а значение справа, читать тяжело.
+fn card_columns(width: f32) -> usize {
+    match width {
+        w if w >= 2100. => 3,
+        w if w >= 1200. => 2,
+        _ => 1,
     }
+}
+
+/// Карточки колонками: сверху вниз, колонки одной ширины, высота у каждой своя.
+fn in_columns(columns: impl IntoIterator<Item = Vec<AnyElement>>) -> gpui::Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_4()
+        .children(columns.into_iter().map(|cards| div().flex().flex_col().flex_1().min_w_0().gap_4().children(cards)))
 }
 /// Ширина свёрнутого меню: отступы 12 + кнопка 40 + 12.
 const SIDEBAR_COLLAPSED: f32 = 65.;
@@ -701,8 +717,8 @@ impl Render for MainView {
             self.backdrop.clear(window, cx);
             None
         };
-        // Адаптивная вёрстка: в узком окне меню сворачивается само, страницы
-        // с карточками в широком не растягиваются во всю ширину.
+        // Адаптивная вёрстка: в узком окне меню сворачивается само, в широком
+        // карточки раскладываются в несколько колонок.
         let vw = f32::from(window.viewport_size().width);
         self.viewport_h = f32::from(window.viewport_size().height);
         self.narrow = vw < NARROW_BELOW;
@@ -718,8 +734,7 @@ impl Render for MainView {
         self.menu.step(self.sidebar_collapsed(state), screen == Screen::Settings, window);
         self.scan_menu.step(screen == Screen::Protection && state.connection != Connection::Offline && !state.scan_running(), window);
         let sidebar_w = self.menu.width(c.glass);
-        let max_w = screen_max_width(screen);
-        self.content_w = (vw - sidebar_w - PAGE_PAD_X * 2.).min(max_w.unwrap_or(f32::INFINITY)).max(0.);
+        self.content_w = (vw - sidebar_w - PAGE_PAD_X * 2.).max(0.);
 
         let body: AnyElement = if state.connection == Connection::Offline && screen != Screen::Settings {
             offline_screen(&c)
@@ -744,7 +759,7 @@ impl Render for MainView {
         // (процессы, сеть, события, автозагрузка) прокручивают свои списки сами.
         let body = match self.page_scroll.get(&screen) {
             // Офлайн показывается заглушка, кроме «Настроек».
-            Some(scroll) if screen_max_width(screen).is_some() && (state.connection != Connection::Offline || screen == Screen::Settings) => {
+            Some(scroll) if !is_table(screen) && (state.connection != Connection::Offline || screen == Screen::Settings) => {
                 widgets::scroll_page(&c, SharedString::from(format!("page-{screen:?}")), body, scroll).into_any_element()
             }
             _ => body,
@@ -782,7 +797,6 @@ impl Render for MainView {
                         .flex_col()
                         .flex_1()
                         .min_w_0()
-                        .when_some(max_w, |d, w| d.max_w(px(w)))
                         .h_full()
                         .pt_6()
                         .pb(px(widgets::PAGE_PAD_BOTTOM))

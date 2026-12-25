@@ -11,7 +11,7 @@ use heimdall_core::ipc::{FilesIntegrity, ProcessEventSource};
 use heimdall_core::i18n::{Lang, LanguagePref};
 use heimdall_core::theme::{Appearance, ThemeFamily, ThemeMode};
 
-use super::MainView;
+use super::{card_columns, in_columns, MainView};
 use crate::app::AppState;
 use crate::glass;
 use crate::icons::{icon, Icon};
@@ -54,18 +54,18 @@ impl SettingsFields {
 }
 
 pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
-    div()
-        .id("settings")
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(realtime_card(c, state, cx))
-        .child(self_protection_card(c, state, cx))
-        .child(theme_card(view, c, state, cx))
-        .child(behaviour_card(c, state, cx))
-        .child(feeds_card(view, c, state, cx))
-        .child(vt_card(view, c, state, cx))
-        .into_any_element()
+    let realtime = realtime_card(c, state, cx).into_any_element();
+    let own = self_protection_card(c, state, cx).into_any_element();
+    let theme = theme_card(view, c, state, cx).into_any_element();
+    let behaviour = behaviour_card(c, state, cx).into_any_element();
+    let feeds = feeds_card(view, c, state, cx).into_any_element();
+    let vt = vt_card(view, c, state, cx).into_any_element();
+    in_columns(match card_columns(view.content_w) {
+        1 => vec![vec![realtime, own, theme, behaviour, feeds, vt]],
+        2 => vec![vec![realtime, behaviour, feeds], vec![own, theme, vt]],
+        _ => vec![vec![realtime, behaviour], vec![own, theme], vec![feeds, vt]],
+    })
+    .into_any_element()
 }
 
 fn realtime_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
@@ -482,15 +482,19 @@ fn behaviour_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> 
     widgets::card(c)
         .child(widgets::card_header(c, Icon::Bell, t("Уведомления и окно", "Notifications and window"), None))
         .child(
+            // Не хватает места рядом — выбор целиком уходит на строку ниже.
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap_4()
+                .gap_x_4()
+                .gap_y_2()
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .flex_1()
+                        .min_w(px(260.))
                         .child(div().text_sm().text_color(c.text_primary).child(t("Системные уведомления", "System notifications")))
                         .child(div().text_xs().text_color(c.text_muted).child(t("О каких тревогах сообщать всплывающим окном", "Which alerts to show as pop-up notifications"))),
                 )

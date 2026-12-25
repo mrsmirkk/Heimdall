@@ -611,6 +611,32 @@ impl Tour<'_> {
         self.size(1180.0, 760.0).await;
     }
 
+    /// Развёрнутое окно: страница занимает его целиком, ползунок стоит у края окна.
+    async fn wide(&mut self) {
+        for (w, h) in [(1536.0, 816.0), (1920.0, 1000.0), (2560.0, 1360.0), (3440.0, 1360.0)] {
+            self.size(w, h).await;
+            for (i, screen) in Screen::ALL.into_iter().enumerate() {
+                self.state(|s| s.screen = screen);
+                self.wait(200).await;
+                let page = self.window.update(self.cx, |v, _, _| v.page_scroll.get(&screen).map(|p| p.handle.bounds())).expect("окно открыто");
+                if let Some(page) = page.filter(|p| p.size.width > px(0.0)) {
+                    assert!((f32::from(page.right()) - w).abs() < 12.0, "{screen:?} в окне {w}: страница кончается на {:?}", page.right());
+                }
+                self.shot(&format!("w{w}-{i:02}-{screen:?}")).await;
+                if screen == Screen::Settings {
+                    self.wheel(w * 0.5, h * 0.5, 420.0);
+                    self.shot(&format!("w{w}-{i:02}-{screen:?}-mid")).await;
+                }
+                self.wheel(w * 0.5, h * 0.5, 4000.0);
+                if matches!(screen, Screen::Settings | Screen::Health | Screen::Protection | Screen::Overview) {
+                    self.shot(&format!("w{w}-{i:02}-{screen:?}-end")).await;
+                }
+                self.wheel(w * 0.5, h * 0.5, -4000.0);
+            }
+        }
+        self.size(1180.0, 760.0).await;
+    }
+
     async fn solid(&mut self) {
         self.state(|s| s.ui_config.glass = GlassMode::Dense);
         for screen in [Screen::Overview, Screen::Processes, Screen::Settings] {
@@ -662,7 +688,7 @@ impl Tour<'_> {
     }
 }
 
-/// `part` — только часть снимков: `icons`, `states`, `protection`, `scanner`, `scanner-themes`, `menu`, `behavior`, `sizes`, `solid` или `themes`. Части можно
+/// `part` — только часть снимков: `icons`, `states`, `protection`, `scanner`, `scanner-themes`, `menu`, `behavior`, `sizes`, `wide`, `solid` или `themes`. Части можно
 /// снимать одновременно. Язык, если не указан, — как у клиента: по языку Windows.
 pub fn take(dir: PathBuf, part: Option<String>, lang: Option<Lang>) {
     // `live` — видимое окно для замера нагрузки, данные меняются раз в две секунды;
@@ -725,6 +751,9 @@ pub fn take(dir: PathBuf, part: Option<String>, lang: Option<Lang>) {
             }
             if want("sizes") {
                 t.sizes().await;
+            }
+            if want("wide") {
+                t.wide().await;
             }
             if want("solid") {
                 t.solid().await;

@@ -6,7 +6,7 @@ use gpui::{div, prelude::*, px, AnyElement, Context, SharedString};
 use heimdall_core::health::{BatteryHealth, DeviceHealth, DeviceReport, DiskBus, DiskHealth, DiskMedia, HealthStatus, KernelIntegrity};
 
 use super::protection::{facts, section};
-use super::MainView;
+use super::{card_columns, in_columns, MainView};
 use crate::app::{now, AppState};
 use crate::format;
 use crate::icons::Icon;
@@ -18,20 +18,20 @@ use heimdall_core::tr;
 /// Ширина полос здоровья: на широком окне полоса во всю карточку читается хуже.
 const METER_WIDTH: f32 = 280.;
 
-pub fn render(_view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
-    let mut page = div()
-        .id("health")
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(summary_card(c, state, cx));
-    if let Some(h) = &state.device_health {
-        if !h.batteries.is_empty() {
-            page = page.child(battery_card(c, &h.batteries));
-        }
-        page = page.child(disks_card(c, &h.disks)).child(devices_card(c, h.devices.as_ref(), cx)).child(kernel_card(c, h.kernel, cx));
-    }
-    page.into_any_element()
+pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
+    let summary = summary_card(c, state, cx).into_any_element();
+    let Some(h) = &state.device_health else { return summary };
+    let battery = (!h.batteries.is_empty()).then(|| battery_card(c, &h.batteries).into_any_element());
+    let disks = disks_card(c, &h.disks).into_any_element();
+    let devices = devices_card(c, h.devices.as_ref(), cx).into_any_element();
+    let kernel = kernel_card(c, h.kernel, cx).into_any_element();
+    let first: Vec<_> = [Some(summary), battery].into_iter().flatten().collect();
+    let columns = match card_columns(view.content_w) {
+        1 => vec![first.into_iter().chain([disks, devices, kernel]).collect()],
+        2 => vec![first.into_iter().chain([devices]).collect(), vec![disks, kernel]],
+        _ => vec![first, vec![disks], vec![devices, kernel]],
+    };
+    in_columns(columns).into_any_element()
 }
 
 fn tone(s: HealthStatus) -> Tone {

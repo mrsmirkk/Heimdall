@@ -19,8 +19,13 @@ use heimdall_core::i18n::t;
 use heimdall_core::tr;
 pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
     let now = now();
-    // Узкая страница: кнопки вердикта под текстом, плитки в две колонки.
-    let narrow = view.content_w < 720.;
+    // Узкая страница: кнопки вердикта под текстом, плитки в две колонки. В широком окне все
+    // плитки встают в один ряд, и страница помещается без прокрутки.
+    let cols = match view.content_w {
+        w if w < 720. => 2,
+        w if w < WIDE_FROM => 3,
+        _ => 6,
+    };
 
     let unread: Vec<&SecurityAlert> = state.alerts.iter().filter(|a| !a.acknowledged).collect();
     let critical = unread.iter().filter(|a| a.severity == Severity::Critical).count();
@@ -32,10 +37,13 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .flex_col()
         .gap_4()
         .child(hero(state, critical, warnings, now, view.content_w, cx))
-        .children(state.status.as_ref().map(|st| monitor_card(c, state, st, cx)))
-        .children(state.status.as_ref().map(|st| tiles(c, state, st, now, if narrow { 2 } else { 3 }, cx)))
+        .children(state.status.as_ref().map(|st| monitor_card(c, state, st, view.content_w, cx)))
+        .children(state.status.as_ref().map(|st| tiles(c, state, st, now, cols, cx)))
         .into_any_element()
 }
+
+/// С какой ширины страницы шесть плиток помещаются в ряд.
+const WIDE_FROM: f32 = 1440.;
 
 /// Что делает главная кнопка общего вердикта.
 #[derive(Clone, Copy)]
@@ -283,7 +291,7 @@ fn glass_hero(
 }
 
 /// Мониторинг в реальном времени: живой график загрузки и текущие цифры.
-fn monitor_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, cx: &Context<MainView>) -> impl IntoElement {
+fn monitor_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, width: f32, cx: &Context<MainView>) -> impl IntoElement {
     let (tone, status) = if st.protection_active { (Tone::Safe, t("Включён", "On")) } else { (Tone::Danger, t("Выключен", "Off")) };
     let last = state.load.back().copied();
     let values: Vec<f32> = state.load.iter().map(|s| s.cpu).collect();
@@ -300,7 +308,7 @@ fn monitor_card(c: &ThemeColors, state: &AppState, st: &DaemonStatus, cx: &Conte
     };
     let hover = c.border_subtle.mix(c.text_primary, 0.3);
     let gridline = |top: f32| div().absolute().left_0().right_0().top(px(top)).h(px(1.)).bg(c.border_subtle.fade(0.6));
-    let chart_h = 112.;
+    let chart_h = if width >= WIDE_FROM { 200. } else { 112. };
 
     widgets::surface(div().id("monitor").flex().flex_col().gap_4().p_5(), c, Pane::Link)
         .cursor_pointer()
