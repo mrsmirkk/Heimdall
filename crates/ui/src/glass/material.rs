@@ -245,6 +245,26 @@ impl Material {
         m
     }
 
+    /// Капля под выбранным пунктом меню: выпуклое стекло поверх стекла самого меню.
+    pub fn nav(look: &Look) -> Self {
+        Self {
+            blur: 3.0,
+            refraction: BEND * 0.6,
+            dispersion: RAINBOW * 2.0,
+            tone: Some(look.scheme.nav()),
+            back: Some(look.scheme.card),
+            saturation: 1.0,
+            rim: 0.9,
+            rim_base: 0.28,
+            inner_glow: 0.20,
+            light_spill: 0.10,
+            shadow: 0.12,
+            shadow_radius: 9.0,
+            shadow_y: 3.0,
+            ..Self::REGULAR
+        }
+    }
+
     /// Главная кнопка: стекло, окрашенное в `color`.
     pub fn tinted(self, look: &Look, color: Color) -> Self {
         const COVER: f32 = 0.86;
@@ -328,6 +348,7 @@ pub struct Glass {
     pub corner: Corner,
     pub material: Material,
     pub brightness: f32,
+    pub opacity: f32,
     /// Поворот бликов, когда элемент тянут вбок.
     pub bend: f32,
     /// Свет под нажатием: место и сила.
@@ -336,7 +357,7 @@ pub struct Glass {
 
 impl Glass {
     pub fn new(rect: Rect, corner: Corner, material: Material) -> Self {
-        Self { rect, corner, material, brightness: 0.0, bend: 0.0, glow: None }
+        Self { rect, corner, material, brightness: 0.0, opacity: 1.0, bend: 0.0, glow: None }
     }
 
     /// Рисует стекло над всем, что уже нарисовано в окне.
@@ -383,7 +404,7 @@ impl Glass {
             dispersion: m.dispersion,
             blur: blur * s,
             magnify: m.magnify,
-            opacity: 1.0,
+            opacity: self.opacity,
             face_lo: lo,
             face_hi: hi,
             saturation: m.saturation,

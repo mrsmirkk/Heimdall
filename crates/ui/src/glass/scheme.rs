@@ -72,6 +72,16 @@ pub struct Scheme {
     pub on_wall: ThemeColors,
 }
 
+impl Scheme {
+    /// Цвет капли под выбранным пунктом меню: заметно отличается от меню, но надпись и значок
+    /// на ней читаются.
+    pub fn nav(&self) -> Color {
+        let [text, accent] = [self.on_card.text_primary, self.on_card.accent].map(Color::from);
+        let most = if self.dark { 13 } else { 10 };
+        (4..=most).rev().map(|i| self.card.lerp(text, 0.01 * i as f32)).find(|k| text.contrast(*k) >= 4.5 && accent.contrast(*k) >= 3.0).unwrap_or(self.card)
+    }
+}
+
 fn build(theme: &Theme) -> Scheme {
     let dark = theme.appearance == Appearance::Dark;
     let id = theme.id.as_str();
@@ -222,8 +232,13 @@ mod tests {
                 }
             }
             check("бегунок выбора", s.on_card.text_primary, s.knob, 4.5);
+            check("капля меню: текст", s.on_card.text_primary, s.nav(), 4.5);
+            check("капля меню: значок", s.on_card.accent, s.nav(), 3.0);
             for (name, fill) in [("кнопка", s.on_card.accent), ("красная кнопка", s.on_card.status_danger)] {
                 check(name, Color::on(fill.into()).into(), fill.into(), 3.0);
+            }
+            if s.nav().contrast(s.card) < 1.08 {
+                bad.push(format!("{id}: капля меню сливается с меню"));
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));

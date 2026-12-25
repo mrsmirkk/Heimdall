@@ -165,6 +165,53 @@ impl Tour<'_> {
         self.shot("b-after-click").await;
     }
 
+    /// Боковое меню: кадры движения на одном листе и проверка, что по нему можно ходить.
+    async fn menu(&mut self) {
+        for (mode, name) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+            self.state(|s| (s.ui_config.theme.mode, s.screen) = (mode, Screen::Overview));
+            self.wait(900).await;
+            self.click(120.0, 354.0);
+            self.strip(&format!("m-far-{name}"), 236).await;
+            self.click(120.0, 312.0);
+            self.strip(&format!("m-near-{name}"), 236).await;
+            self.click(120.0, 716.0);
+            self.strip(&format!("m-settings-{name}"), 236).await;
+            // Свернуть и развернуть. Не щелчком по кнопке: она записала бы настройки пользователя.
+            self.state(|s| s.ui_config.sidebar_collapsed = true);
+            self.strip(&format!("m-close-{name}"), 236).await;
+            self.click(44.0, 228.0);
+            self.strip(&format!("m-small-{name}"), 236).await;
+            self.state(|s| s.ui_config.sidebar_collapsed = false);
+            self.strip(&format!("m-open-{name}"), 236).await;
+        }
+        self.state(|s| s.ui_config.theme.mode = ThemeMode::Dark);
+        self.point_at(120.0, 186.0);
+        self.shot("m-hover").await;
+        for collapsed in [false, true] {
+            self.state(|s| s.ui_config.sidebar_collapsed = collapsed);
+            self.wait(900).await;
+            for (y, screen) in [(144.0, Screen::Protection), (270.0, Screen::Network), (716.0, Screen::Settings), (102.0, Screen::Overview)] {
+                self.click(44.0, y);
+                assert_eq!(self.state(|s| s.screen), screen, "меню свёрнуто: {collapsed}");
+                // Следующий щелчок — не дожидаясь конца движения.
+                self.wait(60).await;
+            }
+        }
+        self.state(|s| s.ui_config.sidebar_collapsed = false);
+        self.wait(900).await;
+    }
+
+    /// Левый край окна в семи кадрах подряд.
+    async fn strip(&mut self, name: &str, width: u32) {
+        let mut sheet = image::RgbaImage::new(7 * (width + 8), 760);
+        for i in 0..7 {
+            self.wait(if i < 5 { 45 } else { 260 }).await;
+            let part = image::imageops::crop_imm(&self.picture(), 0, 0, width, 760).to_image();
+            image::imageops::replace(&mut sheet, &part, i64::from(i * (width + 8)), 0);
+        }
+        sheet.save(self.dir.join(format!("{name}.png"))).expect("запись снимка");
+    }
+
     fn ask(&mut self, q: Confirm) {
         self.window
             .update(self.cx, |v, _, cx| {
@@ -314,7 +361,7 @@ impl Tour<'_> {
     }
 }
 
-/// `part` — только часть снимков: `icons`, `states`, `behavior`, `sizes`, `solid` или `themes`. Части можно
+/// `part` — только часть снимков: `icons`, `states`, `menu`, `behavior`, `sizes`, `solid` или `themes`. Части можно
 /// снимать одновременно. Язык, если не указан, — как у клиента: по языку Windows.
 pub fn take(dir: PathBuf, part: Option<String>, lang: Option<Lang>) {
     // `live` — видимое окно для замера нагрузки, данные меняются раз в две секунды;
@@ -359,6 +406,9 @@ pub fn take(dir: PathBuf, part: Option<String>, lang: Option<Lang>) {
             }
             if want("states") {
                 t.states().await;
+            }
+            if want("menu") {
+                t.menu().await;
             }
             if want("behavior") {
                 t.behavior().await;

@@ -16,15 +16,15 @@ use super::motion::{POINTS, Spring, SpringRect, Tuning, lerp, rubber_band};
 use super::{Look, RADIUS};
 use crate::theme::Rgba;
 
-fn look(cx: &App) -> Option<Look> {
+pub(super) fn look(cx: &App) -> Option<Look> {
     cx.try_global::<Look>().copied()
 }
 
-fn cover<T: 'static>(c: gpui::Canvas<T>) -> gpui::Canvas<T> {
+pub(super) fn cover<T: 'static>(c: gpui::Canvas<T>) -> gpui::Canvas<T> {
     c.absolute().top_0().left_0().size_full()
 }
 
-fn paint_fill(window: &mut Window, r: Rect, radius: f32, color: Color) {
+pub(super) fn paint_fill(window: &mut Window, r: Rect, radius: f32, color: Color) {
     if color.a > 0.0 {
         window.paint_quad(fill(r, Hsla::from(color)).corner_radii(px(radius.min(r.w * 0.5).min(r.h * 0.5).max(0.0))));
     }
@@ -32,10 +32,10 @@ fn paint_fill(window: &mut Window, r: Rect, radius: f32, color: Color) {
 
 /// Время с прошлого кадра. После долгого покоя — как после обычного кадра.
 #[derive(Default)]
-struct Clock(Option<Instant>);
+pub(super) struct Clock(Option<Instant>);
 
 impl Clock {
-    fn step(&mut self) -> f32 {
+    pub(super) fn step(&mut self) -> f32 {
         let now = Instant::now();
         let dt = self.0.map_or(0.0, |t| (now - t).as_secs_f32().min(1.0 / 24.0));
         self.0 = Some(now);
@@ -96,17 +96,9 @@ thread_local! {
     static SPOT: RefCell<Rc<Cell<Option<Rect>>>> = RefCell::default();
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Fill {
-    /// Пункт меню: ровная заливка.
-    Menu,
-    /// Вкладка: выпуклый бегунок со светлой кромкой.
-    Tab,
-}
-
-/// Бегунок под выбранным пунктом: переезжает к новому, а не прыгает. Кладётся первым в
+/// Бегунок под выбранной вкладкой: переезжает к новому, а не прыгает. Кладётся первым в
 /// контейнер, пункт отмечает себя [`mark`].
-pub fn pill(fill: Fill) -> impl IntoElement {
+pub fn pill() -> impl IntoElement {
     #[derive(Default)]
     struct State {
         at: Option<SpringRect>,
@@ -134,13 +126,8 @@ pub fn pill(fill: Fill) -> impl IntoElement {
                 window.request_animation_frame();
             }
             let r = Rect::new(r.x + base.x, r.y + base.y, r.w, r.h);
-            match fill {
-                Fill::Menu => paint_fill(window, r, 19.0, Color::from(look.scheme.on_card.bg_active())),
-                Fill::Tab => {
-                    paint_fill(window, r, r.h * 0.5, look.scheme.knob);
-                    Glass::new(r, Corner::Capsule, Material::tab(&look)).paint(&look, window);
-                }
-            }
+            paint_fill(window, r, r.h * 0.5, look.scheme.knob);
+            Glass::new(r, Corner::Capsule, Material::tab(&look)).paint(&look, window);
         },
     ))
 }

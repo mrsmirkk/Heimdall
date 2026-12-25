@@ -457,7 +457,7 @@ pub fn panel_width<E: Styled>(e: E, full: bool) -> E {
 pub fn segmented(c: &ThemeColors, id: impl Into<ElementId>) -> Stateful<Div> {
     let d = div().id(id).flex().flex_wrap().min_w_0().gap(px(2.)).p(px(3.));
     if c.glass {
-        return d.relative().rounded(px(17.)).bg(c.text_primary.with_alpha(0.08)).child(glass::pill(glass::Fill::Tab));
+        return d.relative().rounded(px(17.)).bg(c.text_primary.with_alpha(0.08)).child(glass::pill());
     }
     d.rounded(px(RADIUS_CONTROL + 2.))
         .bg(c.bg_base.mix(c.text_primary, 0.05))

@@ -12,6 +12,7 @@ mod color;
 mod elements;
 mod material;
 mod motion;
+mod nav;
 mod scheme;
 mod wallpaper;
 
@@ -22,9 +23,10 @@ use gpui::{App, Context, Global, IntoElement, RenderImage, Styled as _, TextRend
 use heimdall_core::config::GlassMode;
 
 pub use color::Color;
-pub use elements::{Fill, Pane, knob, mark, pane, pill, push_button, ring, round_lens};
+pub use elements::{Pane, knob, mark, pane, pill, push_button, ring, round_lens};
 pub use material::DIM;
 pub use motion::{Spring, Tuning, rubber_band};
+pub use nav::Nav;
 pub use scheme::{Scheme, scheme, swatch};
 
 use crate::theme::{Theme, ThemeColors};

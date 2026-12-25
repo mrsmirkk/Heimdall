@@ -18,12 +18,13 @@ mod scanner;
 mod settings;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Entity, FocusHandle, SharedString, Subscription, Window,
+    div, prelude::*, px, AnyElement, Context, Entity, FocusHandle, SharedString, Subscription, Transformation, Window,
 };
 use heimdall_core::theme::Appearance;
+use std::time::Instant;
 
 use crate::app::{AppState, Connection, Screen};
-use crate::glass::{self, Backdrop, Look, Pane};
+use crate::glass::{self, Backdrop, Look, Pane, Spring, Tuning};
 use crate::icons::{icon, Icon};
 use crate::theme::{Rgba, ThemeColors};
 use crate::widgets::{self, Colors, TextField, Tone};
@@ -101,6 +102,7 @@ pub struct MainView {
     backdrop: Backdrop,
     pub confirm: Option<Confirm>,
     sheet: question::Sheet,
+    menu: Menu,
     pub clear_dialog: Option<ClearDialog>,
     pub process_filter: Entity<TextField>,
     pub process_view: processes::View,
@@ -131,6 +133,42 @@ fn appearance_of(window: &Window) -> Appearance {
     match window.appearance() {
         gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark => Appearance::Dark,
         _ => Appearance::Light,
+    }
+}
+
+/// Движение бокового меню.
+#[derive(Default)]
+struct Menu {
+    nav: glass::Nav,
+    /// 1 — развёрнуто, 0 — свёрнуто до значков.
+    open: Spring,
+    /// Поворот шестерёнки: 1 — открыты «Настройки».
+    gear: Spring,
+    last: Option<Instant>,
+}
+
+impl Menu {
+    /// Шаг движения. Вызывается в каждом кадре до вёрстки.
+    fn step(&mut self, collapsed: bool, settings: bool, window: &Window) {
+        let now = Instant::now();
+        let dt = self.last.map_or(0.0, |t| (now - t).as_secs_f32().min(1.0 / 24.0));
+        self.last = Some(now);
+        let opening = self.open.step(f32::from(!collapsed), Tuning::new(0.40, 0.88), dt);
+        let turning = self.gear.step(f32::from(settings), Tuning::new(0.75, 0.72), dt);
+        if opening || turning {
+            window.request_animation_frame();
+        }
+    }
+
+    fn width(&self, glass: bool) -> f32 {
+        let (from, to) = (sidebar_width(true, glass), sidebar_width(false, glass));
+        from + (to - from) * self.open.value
+    }
+
+    /// Видимость надписи: `row` — номер строки. Надписи появляются сверху вниз одна за другой.
+    fn label(&self, row: usize) -> f32 {
+        let from = 0.30 + 0.05 * row.min(8) as f32;
+        ((self.open.value - from) / 0.30).clamp(0., 1.)
     }
 }
 
@@ -171,6 +209,7 @@ impl MainView {
             backdrop: Backdrop::default(),
             confirm: None,
             sheet: question::Sheet::default(),
+            menu: Menu::default(),
             clear_dialog: None,
             process_filter,
             process_view: processes::View::default(),
@@ -210,6 +249,9 @@ impl MainView {
         let quarantined = state.status.as_ref().map(|s| s.quarantine_items).unwrap_or(0);
         let collapsed = self.sidebar_collapsed(state);
         let hover = c.bg_hover();
+        let menu = &self.menu;
+        // Надпись выезжает из-за значка.
+        let slide = |d: gpui::Div, seen: f32| d.relative().left(px(-10. * (1. - seen))).opacity(seen);
         let toggle = widgets::ghost_icon_button(c, "sidebar-toggle", Icon::Menu, 40.)
             .tooltip(tip(c, if collapsed { t("Развернуть меню", "Expand menu") } else { t("Свернуть меню", "Collapse menu") }))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -221,7 +263,7 @@ impl MainView {
                     this.state.update(cx, |s, cx| s.update_ui_config(cx, |u| u.sidebar_collapsed = !collapsed))
                 }
             }));
-        let nav_item = |screen: Screen| {
+        let nav_item = |(row, screen): (usize, Screen)| {
                 // Подстраницы («Сканер», «Карантин») подсвечивают свой раздел.
                 let selected = state.screen == screen || state.screen.parent() == Some(screen);
                 let (counter, tone) = match screen {
@@ -233,18 +275,29 @@ impl MainView {
                 let fg = if selected || c.glass { c.text_primary } else { c.text_muted };
                 let glyph_color = if selected && c.glass { c.accent } else { fg };
                 let text_hover = c.text_primary;
+                let mut glyph_icon = icon(screen_icon(screen), 18., glyph_color);
+                let grown = if selected && c.glass { 1. + 0.12 * menu.nav.lift() } else { 1. };
+                if screen == Screen::Settings {
+                    // У шестерёнки восемь зубцов: после четверти оборота она выглядит так же.
+                    let turn = Transformation::rotate(gpui::percentage((menu.gear.value * 0.25).rem_euclid(1.))).with_scaling(gpui::size(grown, grown));
+                    glyph_icon = glyph_icon.with_transformation(turn);
+                } else if grown != 1. {
+                    glyph_icon = glyph_icon.with_transformation(Transformation::scale(gpui::size(grown, grown)));
+                }
+                let dot = (1. - menu.open.value / 0.5).clamp(0., 1.);
                 let glyph = div()
                     .relative()
                     .flex_shrink_0()
-                    .child(icon(screen_icon(screen), 18., glyph_color))
+                    .child(glyph_icon)
                     // Свёрнутое меню: счётчик — точкой на углу иконки.
-                    .when(collapsed && counter > 0 && tone != Tone::Neutral, |d| {
+                    .when(dot > 0. && counter > 0 && tone != Tone::Neutral, |d| {
                         d.child(
                             div()
                                 .absolute()
                                 .top(px(-3.))
                                 .right(px(-4.))
                                 .size(px(9.))
+                                .opacity(dot)
                                 .rounded_full()
                                 .bg(tone.color(c))
                                 .border_2()
@@ -264,17 +317,25 @@ impl MainView {
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .text_color(fg)
-                    .when(selected && c.glass, |d| d.font_weight(gpui::FontWeight::SEMIBOLD).child(glass::mark()))
+                    .when(c.glass, |d| d.child(menu.nav.spot(row)))
+                    .when(selected && c.glass, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
                     .when(selected && !c.glass, |d| {
                         d.bg(c.bg_active()).font_weight(gpui::FontWeight::SEMIBOLD).child(
                             div().absolute().left(px(0.)).top(px(11.)).w(px(3.)).h(px(18.)).rounded_full().bg(c.accent),
                         )
                     })
-                    .when(!selected, |d| d.hover(move |s| s.bg(hover).text_color(text_hover)))
+                    .when(!selected && !c.glass, |d| d.hover(move |s| s.bg(hover).text_color(text_hover)))
                     .child(glyph)
-                    .when(!collapsed, |d| {
-                        d.child(div().flex_1().child(screen.title()))
-                            .when(counter > 0, |d| d.child(counter_pill(c, counter, tone, selected)))
+                    .when(menu.label(row) > 0., |d| {
+                        let label = div()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(div().flex_1().child(screen.title()))
+                            .when(counter > 0, |d| d.child(counter_pill(c, counter, tone, selected)));
+                        d.child(slide(label, menu.label(row)))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.confirm = None;
@@ -287,20 +348,23 @@ impl MainView {
                 }
                 item
             };
-        let width = sidebar_width(collapsed, c.glass);
-        let menu = div().id("sidebar").flex().flex_col().flex_shrink_0();
+        let screens: Vec<Screen> = Screen::ALL.into_iter().filter(|s| *s != Screen::Settings && s.parent().is_none()).collect();
+        let last = screens.len();
+        let chosen = screens.iter().position(|s| state.screen == *s || state.screen.parent() == Some(*s)).unwrap_or(last);
+        let width = menu.width(c.glass);
+        let panel = div().id("sidebar").flex().flex_col().flex_shrink_0();
         // Стеклянное меню парит над фоном, обычное — полоса во всю высоту окна.
-        let menu = if c.glass {
-            menu.relative()
+        let panel = if c.glass {
+            panel.relative()
                 .my(px(MENU_GAP))
                 .ml(px(MENU_GAP))
                 .w(px(width - MENU_GAP))
                 .child(glass::pane(Pane::Card))
-                .child(glass::pill(glass::Fill::Menu))
+                .child(menu.nav.below(chosen))
         } else {
-            menu.w(px(width)).h_full().overflow_hidden().bg(c.bg_base).border_r_1().border_color(c.border_subtle)
+            panel.w(px(width)).h_full().overflow_hidden().bg(c.bg_base).border_r_1().border_color(c.border_subtle)
         };
-        menu.px_3()
+        panel.px_3()
             .pt_3()
             .pb_3()
             .gap(px(2.))
@@ -312,15 +376,25 @@ impl MainView {
                     .gap_2()
                     .pb_4()
                     .child(toggle)
-                    .when(!collapsed, |d| {
-                        d.child(gpui::img(app_logo()).size(px(22.)).flex_shrink_0())
-                            .child(div().text_base().font_weight(gpui::FontWeight::BOLD).text_color(c.text_primary).child("Heimdall"))
+                    .when(menu.label(0) > 0., |d| {
+                        let name = div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(gpui::img(app_logo()).size(px(22.)).flex_shrink_0())
+                            .child(div().text_base().font_weight(gpui::FontWeight::BOLD).text_color(c.text_primary).child("Heimdall"));
+                        d.child(slide(name, menu.label(0)))
                     }),
             )
-            .children(Screen::ALL.into_iter().filter(|s| *s != Screen::Settings && s.parent().is_none()).map(nav_item))
+            .children(screens.into_iter().enumerate().map(&nav_item))
             // «Настройки» — внизу меню, как в «Безопасности Windows».
             .child(div().flex_1())
-            .child(nav_item(Screen::Settings))
+            .child(nav_item((last, Screen::Settings)))
+            .when(c.glass, |d| d.child(menu.nav.above()))
     }
 
     fn sidebar_collapsed(&self, state: &AppState) -> bool {
@@ -617,12 +691,6 @@ impl Render for MainView {
             self.backdrop.clear(window, cx);
             None
         };
-        let cx: &Context<Self> = cx;
-        let state = self.state.clone();
-        let state = state.read(cx);
-        let screen = state.screen;
-        let wall = widgets::wall_colors(cx);
-
         // Адаптивная вёрстка: в узком окне меню сворачивается само, страницы
         // с карточками в широком не растягиваются во всю ширину.
         let vw = f32::from(window.viewport_size().width);
@@ -631,7 +699,14 @@ impl Render for MainView {
         if !self.narrow {
             self.narrow_menu = false;
         }
-        let sidebar_w = sidebar_width(self.sidebar_collapsed(state), c.glass);
+        let cx: &Context<Self> = cx;
+        let state = self.state.clone();
+        let state = state.read(cx);
+        let screen = state.screen;
+        let wall = widgets::wall_colors(cx);
+
+        self.menu.step(self.sidebar_collapsed(state), screen == Screen::Settings, window);
+        let sidebar_w = self.menu.width(c.glass);
         let max_w = screen_max_width(screen);
         self.content_w = (vw - sidebar_w - PAGE_PAD_X * 2.).min(max_w.unwrap_or(f32::INFINITY)).max(0.);
 
