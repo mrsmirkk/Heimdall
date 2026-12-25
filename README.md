@@ -72,77 +72,38 @@ things only:
 
 ## Install
 
-There are no ready-made releases yet, so build the installer yourself (see below for what you
-need):
+You need 64-bit Windows. Heimdall is developed and tested on Windows 11.
+
+1. Download `heimdall-setup-0.1.0.exe` from the [latest release](../../releases/latest).
+2. Run it and confirm the administrator prompt. The installer is not signed yet, so Windows may
+   warn you about an unknown publisher: choose **More info**, then **Run anyway**.
+3. Open Heimdall and add your [abuse.ch](https://auth.abuse.ch/) key in Settings, if you have one.
+
+To make sure the file is the one that was published, compare its SHA-256 with the
+`heimdall-setup-0.1.0.exe.sha256` file from the same release:
 
 ```powershell
-.\scripts\build-setup.ps1
+Get-FileHash .\heimdall-setup-0.1.0.exe
 ```
 
-The result is a single file, `target\dist\heimdall-setup-0.1.0.exe`, with its SHA-256 next to
-it. The program goes to `C:\Program Files\Heimdall`, and the service starts with Windows.
-Because the installer is not signed, Windows may show a warning.
+To update, run the newer installer. To remove Heimdall, use Windows Settings; quarantine and
+settings in `C:\ProgramData\Heimdall` are kept unless you choose to delete them.
 
-For a scripted installation without a window:
+Without a window, for example from a script run as administrator:
 
 ```powershell
-heimdall-setup-0.1.0.exe --quiet [--no-autostart] [--no-shortcut]
+.\heimdall-setup-0.1.0.exe --quiet [--no-autostart] [--no-shortcut]
 ```
 
-Remove Heimdall in Windows Settings, or with
-`"C:\Program Files\Heimdall\heimdall.exe" --uninstall`. Quarantine and settings in
-`C:\ProgramData\Heimdall` are kept unless you choose to delete them.
-
-## Build and develop
-
-You need 64-bit Windows, Visual Studio Build Tools with the C++ workload and a Windows SDK, and
-[rustup](https://rustup.rs/), which installs the right Rust version from `rust-toolchain.toml`.
-Heimdall is developed and tested on Windows 11.
-
-```powershell
-cargo test --workspace
-```
-
-Run the service in a console, without administrator rights and with its own data folder:
-
-```powershell
-$env:HEIMDALL_DATA_DIR = "$PWD\devdata"; cargo run -p heimdall-daemon -- --console
-```
-
-Then the interface, in a second terminal:
-
-```powershell
-cargo run -p heimdall-ui
-```
-
-Without administrator rights firewall rules are saved but not applied, and scheduled tasks are
-not tracked. Self-protection works only in the installed service.
-
-Retake the screenshots on this page:
-
-```powershell
-cargo run -p heimdall-ui --features shots -- --shots docs\screenshots readme en
-```
-
-### How it is built
-
-```
-crates/
-  core/     shared types, IPC protocol, configuration, risk scoring
-  daemon/   heimdalld: the Windows service (scanner, monitoring, quarantine, firewall, updates)
-  ui/       heimdall: the window, tray icon, notifications and installer, built with GPUI
-docs/       platform notes (in Russian), sample theme, screenshots
-vendor/     gpui and gpui_renderer_d3d11 0.3.0 with glass rendering added
-demos/      separate experiments, not part of the program
-```
+## How it works
 
 The service runs as SYSTEM and the interface as an ordinary user. They talk over a named pipe,
 and the service checks who is asking: a file or folder you choose is opened with your rights,
 not the service's, so Heimdall cannot be used to read or delete what you could not reach
 yourself.
 
-The [Russian README](README.ru.md) describes the internals in much more detail. Code comments
-and commit messages are in Russian too.
+The [Russian README](README.ru.md) describes the internals in much more detail, and there are
+[notes for developers](docs/development.md), also in Russian.
 
 ## License
 

@@ -18,7 +18,7 @@ crates/
             мониторинг процессов/сети, Baseline автозагрузки, фаервол WFP
             (весь unsafe Win32 — в src/win/)
   ui/       heimdall: окно на GPUI, трей, системные уведомления, IPC-клиент, темы
-docs/       план платформенного слоя, пример пользовательской темы, снимки экрана
+docs/       заметки для разработчиков, план платформенного слоя, пример темы, снимки экрана
 vendor/     копии gpui и gpui_renderer_d3d11 0.3.0 (Apache-2.0) с добавленным рисованием стекла
 demos/      отдельные пробные окна, в сборку программы не входят
 ```
@@ -30,14 +30,21 @@ demos/      отдельные пробные окна, в сборку прог
 
 ## Установка
 
-Дистрибутив — один файл `heimdall-setup-<версия>.exe`:
+Нужна 64-разрядная Windows; Heimdall разрабатывается и проверяется на Windows 11.
+
+1. Скачайте `heimdall-setup-0.1.0.exe` из [последнего выпуска](../../releases/latest).
+2. Запустите его и подтвердите запрос прав администратора. Установщик пока не подписан,
+   поэтому Windows может предупредить о неизвестном издателе: «Подробнее» → «Выполнить в любом
+   случае».
+3. Если у вас есть ключ [abuse.ch](https://auth.abuse.ch/), введите его в «Настройках».
+
+Рядом с установщиком лежит `heimdall-setup-0.1.0.exe.sha256`. С ним можно сверить скачанный файл:
 
 ```powershell
-.\scripts\build-setup.ps1
+Get-FileHash .\heimdall-setup-0.1.0.exe
 ```
 
-Результат и его SHA-256 — в `target\dist`. Дистрибутив собирается со статическим CRT
-(Visual C++ Redistributable не нужен) в отдельной папке `target\dist\build`. Установщик — это сам `heimdall.exe`
+Дистрибутив — один файл, Visual C++ Redistributable не нужен. Установщик — это сам `heimdall.exe`
 с дописанной нагрузкой (zip со службой), поэтому окно установки в той же теме, что и
 интерфейс. Окно работает без прав администратора; права (запрос UAC) нужны только
 рабочему процессу, который:
@@ -116,83 +123,6 @@ heimdall-setup-0.1.0.exe --quiet [--no-autostart] [--no-shortcut]
 
 ```powershell
 & "C:\Program Files\Heimdall\heimdall.exe" --uninstall --quiet [--remove-data]
-```
-
-## Разработка
-
-Нужен Rust 1.100.1 (закреплён в `rust-toolchain.toml`; rustup поставит его сам):
-gpui 0.3 использует `mem::DropGuard`, стабильный с 1.100.
-
-```powershell
-cargo test --workspace
-```
-
-Снимки всех экранов на выдуманных данных (без службы и без настроек пользователя):
-
-```powershell
-cargo run -p heimdall-ui --features shots -- --shots target\shots
-```
-
-Снимки для README (`docs/screenshots`), на английском:
-
-```powershell
-cargo run -p heimdall-ui --features shots -- --shots docs\screenshots readme en
-```
-
-Демон в консоли, без прав администратора, с отдельным каталогом данных:
-
-```powershell
-$env:HEIMDALL_DATA_DIR = "$PWD\devdata"; cargo run -p heimdall-daemon -- --console
-```
-
-Проверка IPC (во втором терминале, пока демон работает):
-
-```powershell
-cargo run -p heimdall-daemon --example ipc_ping
-```
-
-Фаервол WFP и задачи Планировщика требуют прав администратора: без них демон
-работает, но правила только сохраняются в БД, а задачи не попадают в Baseline.
-Проверка WFP из повышенной консоли:
-
-```powershell
-cargo test -p heimdall-daemon wfp -- --ignored
-```
-
-Ключ abuse.ch (MalwareBazaar, URLhaus, ThreatFox) задаётся запросом
-`SetFeedAuthKey`; он шифруется DPAPI и подставляется в URL выгрузки, в логи не попадает.
-
-Сканер, карантин и VirusTotal из консоли (`info`, `update-feeds`, `file <путь>`,
-`folder <путь>`, `quick`, `full`, `quarantine <путь>`, `qlist`, `restore <id>`, `delete <id>`,
-`vt <sha256>`, `status`):
-
-```powershell
-cargo run -p heimdall-daemon --example ipc_scan -- file C:\Windows\System32\notepad.exe
-```
-
-Служба требует Rust 1.95+ (yara-x 1.25). ClamAV необязателен: если на `127.0.0.1:3310`
-слушает clamd, он подключается как ещё один модуль. Адрес меняется в `scanner.clamd_address`
-и принимается только локальный (loopback) — содержимое файлов не уходит с машины.
-
-Интерфейс (во втором терминале, пока демон работает):
-
-```powershell
-cargo run -p heimdall-ui
-```
-
-С запуском образцов в Песочнице Windows (компонент Windows Pro/Enterprise):
-
-```powershell
-cargo run -p heimdall-ui --features sandbox
-```
-
-Повторный запуск не открывает второй экземпляр, а показывает окно первого. Закрытие
-окна сворачивает в трей (настраивается); выход — из меню значка в трее.
-
-Темы:
-
-```powershell
-cargo run -p heimdall-ui -- --list-themes
 ```
 
 ## Состояние
@@ -425,6 +355,7 @@ Setup, образы VHD/VHDX, многотомные RAR и CAB, ClamAV пров
 (для ключей и адресов этого хватает). Если в Windows включён режим «Не беспокоить»,
 уведомление не всплывает баннером, а сразу попадает в центр уведомлений.
 
+Сборка из исходников, запуск без установки и проверки — в [docs/development.md](docs/development.md).
 Платформенный план и находки — в [docs/step-2-platform-plan.md](docs/step-2-platform-plan.md).
 
 ## Лицензия
@@ -437,11 +368,7 @@ Heimdall распространяется по [GNU GPL версии 3](LICENSE)
 Библиотеки, которые в неё входят, остаются под своими лицензиями (MIT, Apache-2.0, BSD и
 другие, совместимые с GPL). Их полный список с текстами собирает `scripts/build-setup.ps1`;
 установщик кладёт его и лицензию Heimdall рядом с программой: `THIRD-PARTY-LICENSES.txt` и
-`LICENSE.txt`. Отдельно список собирается так:
-
-```powershell
-cargo run -p heimdall-core --example licenses -- THIRD-PARTY-LICENSES.txt
-```
+`LICENSE.txt`.
 
 Правила YARA и другие базы угроз в поставку не входят: служба скачивает их из источников,
 у которых свои условия.

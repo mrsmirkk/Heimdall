@@ -10,6 +10,10 @@
     Сборка — в отдельной папке target\dist\build со статическим CRT: программе не нужен
     Visual C++ Redistributable, а обычные сборки для разработки не пересобираются.
 
+    Компилятор вставляет в программу пути исходников, а в них — имя пользователя. Здесь
+    они заменяются на короткие (cargo\..., heimdall\...); если путь этого компьютера всё же
+    остался, сборка останавливается с ошибкой.
+
 .PARAMETER Debug
     Собрать из debug-сборки (быстрее; только для проверки установщика).
 
@@ -25,8 +29,15 @@ $cargoArgs = @('build', '-p', 'heimdall-daemon', '-p', 'heimdall-ui', '--feature
 if (-not $Debug) { $cargoArgs += '--release' }
 
 $buildDir = Join-Path $root 'target\dist\build'
-$saved = @{ RUSTFLAGS = $env:RUSTFLAGS; CARGO_TARGET_DIR = $env:CARGO_TARGET_DIR }
-$env:RUSTFLAGS = '-C target-feature=+crt-static'
+$saved = @{ CARGO_ENCODED_RUSTFLAGS = $env:CARGO_ENCODED_RUSTFLAGS; CARGO_TARGET_DIR = $env:CARGO_TARGET_DIR }
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+# Подходит последняя совпавшая замена, поэтому частные пути идут после общих.
+$flags = '-Ctarget-feature=+crt-static',
+    "--remap-path-prefix=$env:USERPROFILE=home",
+    "--remap-path-prefix=$cargoHome=cargo",
+    "--remap-path-prefix=$root=heimdall"
+# Не RUSTFLAGS: там пробел разделяет ключи, а он бывает и в самих путях.
+$env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
 $env:CARGO_TARGET_DIR = $buildDir
 
 Push-Location $root
@@ -48,12 +59,30 @@ try {
     if ($code -ne 0) { throw "список лицензий не собран: код $code" }
 } finally {
     Pop-Location
-    $env:RUSTFLAGS = $saved.RUSTFLAGS
+    $env:CARGO_ENCODED_RUSTFLAGS = $saved.CARGO_ENCODED_RUSTFLAGS
     $env:CARGO_TARGET_DIR = $saved.CARGO_TARGET_DIR
 }
 
 $version = (Select-String -Path "$root\Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 $bin = Join-Path $buildDir $profileDir
+
+# Пути этого компьютера в программах: в обычных строках и в UTF-16, с любыми разделителями.
+$latin = [Text.Encoding]::GetEncoding(28591)
+foreach ($exe in 'heimdall.exe', 'heimdalld.exe') {
+    $text = $latin.GetString([IO.File]::ReadAllBytes((Join-Path $bin $exe)))
+    foreach ($path in $env:USERPROFILE, $cargoHome, $root) {
+        foreach ($form in $path, $path.Replace('\', '/'), $path.Replace('\', '\\')) {
+            foreach ($needle in $latin.GetString([Text.Encoding]::UTF8.GetBytes($form)), $latin.GetString([Text.Encoding]::Unicode.GetBytes($form))) {
+                $at = $text.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase)
+                if ($at -ge 0) {
+                    $around = $text.Substring($at, [Math]::Min(160, $text.Length - $at)) -replace '[^ -~]', '.'
+                    throw "в $exe остался путь этого компьютера: $around"
+                }
+            }
+        }
+    }
+}
+
 $dist = Join-Path $root 'target\dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 
