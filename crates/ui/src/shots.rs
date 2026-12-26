@@ -603,6 +603,42 @@ impl Tour<'_> {
         }
     }
 
+    /// Вкладка «Брандмауэр Windows»: состояния, вопрос, размеры и светлая тема. Включать и
+    /// менять ничего не нажимаем: за переключателями настоящий брандмауэр компьютера.
+    async fn firewall(&mut self) {
+        use crate::firewall::{Change, FirewallState, Profile};
+        use crate::views::network::Tab;
+        self.state(|s| s.screen = Screen::Network);
+        self.shot("fw-connections").await;
+        self.window.update(self.cx, |v, _, cx| { v.network_tab = Tab::Firewall; cx.notify(); }).expect("окно открыто");
+        self.wait(500).await;
+        self.shot("fw").await;
+        self.state(|s| s.firewall = Some(Some(FirewallState::sample().with(Profile::Private, Change::Enabled(false)))));
+        self.state(|s| s.firewall_pending = Some(Profile::Public));
+        self.wait(500).await;
+        self.shot("fw-off-pending").await;
+        self.state(|s| (s.firewall_pending, s.ui_config.theme.mode) = (None, ThemeMode::Light));
+        self.window.update(self.cx, |v, _, _| v.confirm = Some(Confirm::FirewallOff { profile: Profile::Public })).expect("окно открыто");
+        self.wait(900).await;
+        self.shot("fw-question").await;
+        self.window.update(self.cx, |v, _, _| v.confirm = None).expect("окно открыто");
+        self.wait(700).await;
+        self.shot("fw-light").await;
+        self.state(|s| (s.firewall, s.ui_config.theme.mode) = (Some(None), ThemeMode::Dark));
+        self.wait(300).await;
+        self.shot("fw-unavailable").await;
+        self.state(|s| s.firewall = Some(Some(FirewallState::sample())));
+        for (w, h, name) in [(720.0, 520.0, "s"), (980.0, 640.0, "m"), (1900.0, 1000.0, "l")] {
+            self.size(w, h).await;
+            self.shot(&format!("fw-{name}")).await;
+        }
+        self.size(1180.0, 760.0).await;
+        self.state(|s| s.ui_config.glass = GlassMode::Off);
+        self.shot("fw-solid").await;
+        self.state(|s| s.ui_config.glass = GlassMode::Clear);
+        self.window.update(self.cx, |v, _, _| v.network_tab = Tab::Connections).expect("окно открыто");
+    }
+
     async fn sizes(&mut self) {
         for (w, h, name) in [(720.0, 520.0, "s"), (980.0, 640.0, "m"), (1900.0, 1000.0, "l")] {
             self.size(w, h).await;
@@ -741,7 +777,7 @@ impl Tour<'_> {
     }
 }
 
-/// `part` — только часть снимков: `icons`, `states`, `protection`, `scanner`, `scanner-themes`, `menu`, `behavior`, `sizes`, `wide`, `readme`, `solid` или `themes`. Части можно
+/// `part` — только часть снимков: `icons`, `states`, `protection`, `scanner`, `scanner-themes`, `menu`, `firewall`, `behavior`, `sizes`, `wide`, `readme`, `solid` или `themes`. Части можно
 /// снимать одновременно. Язык, если не указан, — как у клиента: по языку Windows.
 pub fn take(dir: PathBuf, part: Option<String>, lang: Option<Lang>) {
     // `live` — видимое окно для замера нагрузки, данные меняются раз в две секунды;
@@ -800,6 +836,9 @@ pub fn take(dir: PathBuf, part: Option<String>, lang: Option<Lang>) {
             }
             if want("menu") {
                 t.menu().await;
+            }
+            if want("firewall") {
+                t.firewall().await;
             }
             if want("behavior") {
                 t.behavior().await;

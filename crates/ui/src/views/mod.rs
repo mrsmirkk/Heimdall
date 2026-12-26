@@ -8,7 +8,7 @@ mod events;
 mod feeds;
 mod health;
 mod inspector;
-mod network;
+pub(crate) mod network;
 mod overview;
 mod processes;
 mod protection;
@@ -45,6 +45,7 @@ pub enum Confirm {
     DeleteAutorun { entry: Box<heimdall_core::AutorunEntry> },
     DeleteFeed { id: String, name: String },
     BlockApp { path: std::path::PathBuf, name: String },
+    FirewallOff { profile: crate::firewall::Profile },
     Quarantine { path: std::path::PathBuf, alert_id: Option<uuid::Uuid> },
     Restore { id: uuid::Uuid, path: std::path::PathBuf },
     DeleteQuarantine { id: uuid::Uuid, name: String },

@@ -191,6 +191,8 @@ pub struct AppState {
     /// Память и скорость сети машины — для процентов на «Процессах».
     pub system: crate::sysinfo::SystemInfo,
     firewall_polled: Option<Instant>,
+    /// Профиль, изменение которого ждёт ответа на запрос прав администратора.
+    pub firewall_pending: Option<crate::firewall::Profile>,
     pub baseline: Vec<BaselineDiff>,
     /// Все записи автозагрузки (редактор); `None` — ещё не получены.
     pub autorun: Option<Vec<heimdall_core::AutorunItem>>,
@@ -295,6 +297,7 @@ impl AppState {
             rules: Vec::new(),
             firewall: None,
             firewall_polled: None,
+            firewall_pending: None,
             system: crate::sysinfo::query(),
             baseline: Vec::new(),
             autorun: None,
@@ -574,7 +577,7 @@ impl AppState {
 
     /// Состояние брандмауэра Windows — не чаще раза в [`FIREWALL_POLL`], в фоновом потоке.
     fn poll_firewall(&mut self, cx: &mut Context<Self>) {
-        if self.firewall_polled.is_some_and(|t| t.elapsed() < FIREWALL_POLL) {
+        if self.firewall_pending.is_some() || self.firewall_polled.is_some_and(|t| t.elapsed() < FIREWALL_POLL) {
             return;
         }
         self.firewall_polled = Some(Instant::now());
@@ -582,10 +585,34 @@ impl AppState {
         cx.spawn(async move |this, cx| {
             let state = task.await;
             let _ = this.update(cx, |s, cx| {
-                if s.firewall != Some(state) {
+                // Пока шёл опрос, началось изменение: оно само перечитает состояние.
+                if s.firewall_pending.is_none() && s.firewall != Some(state) {
                     s.firewall = Some(state);
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Меняет настройку брандмауэра Windows. Права администратора спрашивает сама Windows.
+    pub fn change_firewall(&mut self, profile: crate::firewall::Profile, change: crate::firewall::Change, cx: &mut Context<Self>) {
+        if self.firewall_pending.is_some() {
+            return;
+        }
+        self.firewall_pending = Some(profile);
+        cx.notify();
+        let task = cx.background_executor().spawn(async move { (crate::firewall::change(profile, change), crate::firewall::query()) });
+        cx.spawn(async move |this, cx| {
+            let (result, state) = task.await;
+            let _ = this.update(cx, |s, cx| {
+                (s.firewall_pending, s.firewall_polled, s.firewall) = (None, Some(Instant::now()), Some(state));
+                match result {
+                    Ok(true) => s.set_notice(change.done(profile), false),
+                    Ok(false) => s.set_notice(t("Запрос прав администратора отклонён, ничего не изменилось", "The administrator rights request was declined; nothing changed"), false),
+                    Err(e) => s.set_notice(e, true),
+                }
+                cx.notify();
             });
         })
         .detach();

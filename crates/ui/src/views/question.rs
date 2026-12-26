@@ -136,6 +136,15 @@ fn text(q: &Confirm, state: &AppState) -> Text {
             ),
             t("Заблокировать", "Block"),
         ),
+        Confirm::FirewallOff { profile } => danger(
+            Icon::Globe,
+            t("Выключить брандмауэр?", "Turn off the firewall?"),
+            Some(profile.title().to_owned()),
+            t("Windows перестанет проверять входящие подключения в таких сетях, и другие устройства смогут обращаться к программам на этом \
+             компьютере. Блокировки самого Heimdall продолжат работать. Windows спросит права администратора.", "Windows will stop filtering incoming connections on these networks, and other devices will be able to reach programs on this computer. Heimdall's own blocks keep working. Windows will ask for administrator rights.")
+                .into(),
+            t("Выключить", "Turn off"),
+        ),
         Confirm::DeleteFeed { name, .. } => danger(
             Icon::Trash,
             t("Удалить источник?", "Delete the source?"),
@@ -348,6 +357,7 @@ impl MainView {
             Confirm::AcceptBaseline { .. } => s.accept_baseline(cx),
             Confirm::DeleteAutorun { entry } => s.edit_autorun(&entry, heimdall_core::AutorunAction::Delete, cx),
             Confirm::BlockApp { path, .. } => s.block_app(path, cx),
+            Confirm::FirewallOff { profile } => s.change_firewall(profile, crate::firewall::Change::Enabled(false), cx),
             Confirm::DeleteFeed { id, .. } => s.remove_feed(id, cx),
             Confirm::Quarantine { path, alert_id } => s.quarantine_file(path, alert_id, cx),
             Confirm::Restore { id, .. } => s.restore_quarantine(id, cx),

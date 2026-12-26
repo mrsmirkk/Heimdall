@@ -55,9 +55,6 @@ enum Act {
     FirewallSettings,
 }
 
-/// Страница брандмауэра в «Безопасности Windows»: Heimdall его только читает.
-pub const FIREWALL_URI: &str = "windowsdefender://network/";
-
 fn run(act: Act, this: &mut MainView, cx: &mut Context<MainView>) {
     match act {
         Act::Open(screen) => this.state.update(cx, |s, cx| s.navigate(screen, cx)),
@@ -71,7 +68,10 @@ fn run(act: Act, this: &mut MainView, cx: &mut Context<MainView>) {
             s.navigate(Screen::Scanner, cx);
         }),
         Act::UpdateFeeds => this.state.update(cx, |s, cx| s.update_feeds(cx)),
-        Act::FirewallSettings => cx.open_url(FIREWALL_URI),
+        Act::FirewallSettings => {
+            this.network_tab = super::network::Tab::Firewall;
+            this.state.update(cx, |s, cx| s.navigate(Screen::Network, cx));
+        }
     }
 }
 

@@ -10,7 +10,7 @@ use heimdall_core::network::NetworkEvent;
 
 use super::MainView;
 use crate::app::{now, AppState};
-use crate::firewall::Profile;
+use crate::firewall::{Change, FirewallState, Profile};
 use crate::format;
 use crate::icons::Icon;
 use crate::theme::ThemeColors;
@@ -22,7 +22,12 @@ use heimdall_core::tr;
 pub enum Tab {
     Connections,
     Rules,
+    /// Настройки брандмауэра Windows.
+    Firewall,
 }
+
+/// Страница брандмауэра в «Безопасности Windows»: там правила для отдельных программ.
+const FIREWALL_URI: &str = "windowsdefender://network/";
 
 /// `203.0.113.7`, `198.51.100.0/24`, `2001:db8::/32`. Проверку допустимости
 /// (не loopback, не слишком широкая подсеть) делает служба — здесь только синтаксис.
@@ -62,25 +67,33 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
                     this.network_tab = Tab::Rules;
                     cx.notify();
                 })),
+        )
+        .child(
+            widgets::segment(wall, "tab-firewall", t("Брандмауэр Windows", "Windows Firewall"), view.network_tab == Tab::Firewall)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.network_tab = Tab::Firewall;
+                    cx.notify();
+                })),
         );
     let body = match view.network_tab {
         Tab::Connections => connections(view, c, state, cx),
         Tab::Rules => rules(view, c, state, cx),
+        Tab::Firewall => firewall(view, c, state, cx),
     };
     div()
         .flex()
         .flex_col()
         .gap_4()
         .size_full()
-        .child(firewall_card(c, state, cx))
+        .child(firewall_card(c, state, view.network_tab == Tab::Firewall, cx))
         .child(div().flex().child(tabs))
         .child(body)
         .into_any_element()
 }
 
-/// Брандмауэр Windows по профилям сети, как в «Безопасности Windows». Только
-/// показ: правила Heimdall живут в WFP и от этих переключателей не зависят.
-fn firewall_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> impl IntoElement {
+/// Брандмауэр Windows коротко. Кнопка ведёт на его вкладку, а с неё (`open`) — в
+/// «Безопасность Windows», где настраиваются отдельные программы.
+fn firewall_card(c: &ThemeColors, state: &AppState, open: bool, cx: &Context<MainView>) -> impl IntoElement {
     let (tone, summary) = match state.firewall {
         None => (Tone::Neutral, t("Проверяется…", "Checking…").to_string()),
         Some(None) => (Tone::Neutral, t("Состояние недоступно: служба брандмауэра остановлена или его заменяет другой сетевой экран", "Status unavailable: the firewall service is stopped or replaced by another firewall").to_string()),
@@ -122,11 +135,118 @@ fn firewall_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> i
                     .child(div().text_sm().text_color(c.text_muted).child(summary))
                     .children(profiles.map(|p| p.pt_1())),
             )
-            .child(
-                widgets::button_icon(c, "fw-settings", Icon::Settings, t("Параметры", "Settings"), Tone::Neutral)
-                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(super::overview::FIREWALL_URI))),
-            ),
+            .child(if open {
+                widgets::button_icon(c, "fw-windows", Icon::Shield, t("Программы", "Allowed apps"), Tone::Neutral)
+                    .tooltip(super::tip(c, t("Откроется «Безопасность Windows»", "Opens Windows Security")))
+                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(FIREWALL_URI)))
+            } else {
+                widgets::button_icon(c, "fw-settings", Icon::Settings, t("Настроить", "Manage"), Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
+                    this.network_tab = Tab::Firewall;
+                    cx.notify();
+                }))
+            }),
     )
+}
+
+/// Настройки брандмауэра по видам сетей.
+fn firewall(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
+    let wall = &widgets::wall_colors(cx);
+    let Some(f) = state.firewall.flatten() else {
+        // Почему недоступно, сказано в карточке выше.
+        return widgets::muted(wall, t("Настройки сетей появятся здесь, когда брандмауэр ответит.", "Network settings will appear here once the firewall responds.")).into_any_element();
+    };
+    let cards = Profile::ALL.into_iter().map(|p| profile_card(c, f, p, state.firewall_pending, cx).into_any_element());
+    // Три вида сетей рядом, пока подписи помещаются; иначе друг под другом.
+    let cards = if view.content_w >= 780. {
+        div().flex().gap_4().children(cards.map(|card| div().flex().flex_col().flex_1().min_w_0().child(card)))
+    } else {
+        div().flex().flex_col().gap_4().children(cards)
+    };
+    let about = if f.managed() {
+        t("Брандмауэром управляет политика организации: изменения здесь могут не подействовать.", "The firewall is managed by your organization's policy: changes here may have no effect.")
+    } else {
+        t("На каждое изменение Windows спрашивает права администратора. Какие программы пускать, настраивается в «Безопасности Windows».", "Windows asks for administrator rights for every change. Which programs are allowed through is set in Windows Security.")
+    };
+    // Ползунок стоит за краем страницы, место под него не нужно: карточки вровень с верхней.
+    // Запас сверху — под тень карточек: иначе её срезала бы граница прокрутки.
+    let page = div().pt(px(12.)).mr(px(-widgets::SCROLLBAR_GUTTER)).flex().flex_col().gap_4().child(cards).child(widgets::muted(wall, about));
+    match view.page_scroll.get(&crate::app::Screen::Network) {
+        Some(scroll) => widgets::scroll_page(c, "firewall-page", page, scroll).mt(px(-12.)).into_any_element(),
+        None => page.into_any_element(),
+    }
+}
+
+fn profile_card(c: &ThemeColors, f: FirewallState, p: Profile, pending: Option<Profile>, cx: &Context<MainView>) -> impl IntoElement {
+    let (on, block) = (f.enabled(p), f.blocks_inbound(p));
+    let about = match p {
+        Profile::Domain => t("Сеть организации, к которой подключён компьютер", "The network of an organization this computer has joined"),
+        Profile::Private => t("Дом или работа: устройствам вокруг вы доверяете", "Home or work: you trust the devices around you"),
+        Profile::Public => t("Кафе, аэропорт, гостиница: вокруг чужие устройства", "Cafe, airport, hotel: you don't know the devices around"),
+    };
+    let waiting = pending == Some(p);
+    let (dot, state) = match (waiting, f.is_active(p)) {
+        (true, _) => (c.status_info, t("Ждёт вашего разрешения", "Waiting for your approval")),
+        (_, true) => (if on { c.status_safe } else { c.status_warn }, t("Подключена сейчас", "Connected now")),
+        (_, false) => (c.text_muted, t("Не подключена", "Not connected")),
+    };
+    let row = |title: &'static str, hint: &'static str, switch: gpui::Stateful<gpui::Div>| {
+        div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().text_color(c.text_primary).child(title))
+                    .child(div().text_xs().text_color(c.text_muted).child(hint)),
+            )
+            .child(switch)
+    };
+    // Запрос прав может быть только один: до ответа на него переключатели не нажимаются.
+    let free = pending.is_none();
+    let main = widgets::switch(c, SharedString::from(format!("fw-on-{p:?}")), on, free).when(free, |d| {
+        d.on_click(cx.listener(move |this, _, _, cx| {
+            if on {
+                this.confirm = Some(super::Confirm::FirewallOff { profile: p });
+                cx.notify();
+            } else {
+                this.state.update(cx, |s, cx| s.change_firewall(p, Change::Enabled(true), cx));
+            }
+        }))
+    });
+    // У выключенного брандмауэра этот запрет не действует.
+    let strict = widgets::switch(c, SharedString::from(format!("fw-block-{p:?}")), on && block, free && on)
+        .when(free && on, |d| d.on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.change_firewall(p, Change::BlockInbound(!block), cx)))));
+    let mark = match p {
+        Profile::Domain => Icon::Lock,
+        Profile::Private => Icon::Home,
+        Profile::Public => Icon::Globe,
+    };
+    widgets::card(c)
+        .flex_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(widgets::status_icon(c, mark, if on { Tone::Safe } else { Tone::Warn }, 26.))
+                .child(
+                    div().flex().flex_col().flex_1().min_w_0().child(widgets::heading(c, p.title())).child(
+                        div().flex().items_center().gap(px(6.)).text_xs().text_color(c.text_muted).child(widgets::dot(dot, 6.)).child(state),
+                    ),
+                ),
+        )
+        .child(widgets::muted(c, about))
+        .child(widgets::divider(c))
+        .child(row(t("Брандмауэр", "Firewall"), t("Проверяет входящие", "Filters incoming connections"), main))
+        .child(row(
+            t("Блокировать все входящие", "Block all incoming"),
+            t("Без исключений", "Even for allowed programs"),
+            strict,
+        ))
 }
 
 fn connections(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {

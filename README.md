@@ -27,8 +27,9 @@ telemetry, no account. It explains what it found and why, and leaves the decisio
 - **Tracks autorun.** Registry keys, Startup folders, scheduled tasks and services are compared
   with a baseline, so a new entry is noticed. An ordinary update signed by the same publisher is
   accepted silently.
-- **Controls the network.** Shows connections by process and blocks an address, a subnet or a
-  program through the Windows Filtering Platform. Command-and-control addresses from the threat
+- **Controls the network.** Shows connections by process, turns Windows Firewall on or off for
+  domain, private and public networks, and blocks an address, a subnet or a program through the
+  Windows Filtering Platform. Command-and-control addresses from the threat
   lists are blocked automatically.
 - **Quarantines safely.** Files are stored encrypted and can be restored.
 - **Checks device health.** Battery wear, disk SMART data, faulty devices and kernel protection.

@@ -39,6 +39,14 @@ use theme::{Appearance, ThemeRegistry, BUILTIN_FAMILIES};
 fn main() {
     #[cfg(windows)]
     restrict_dll_search();
+    // Повышенный процесс не читает ни конфиг, ни темы: они лежат в папке пользователя.
+    #[cfg(windows)]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|a| a == firewall::WORKER_ARG) {
+            std::process::exit(firewall::worker(&args[1..]));
+        }
+    }
     #[cfg(feature = "shots")]
     {
         let mut args = std::env::args().skip_while(|a| a != "--shots").skip(1);
