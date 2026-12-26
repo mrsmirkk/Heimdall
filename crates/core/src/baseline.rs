@@ -240,6 +240,42 @@ fn expired(entry: &AutorunEntry, current: &[AutorunEntry]) -> bool {
     }
 }
 
+/// Часть пути без номеров версий и сами номера: `app-1.2.3` → (`app-*`, `[[1, 2, 3]]`).
+/// Версией считаются только числа через точку: одиночное число бывает и частью имени.
+fn split_versions(part: &str) -> (String, Vec<Vec<u64>>) {
+    let (mut shape, mut versions) = (String::new(), Vec::new());
+    let mut rest = part;
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        let (text, tail) = rest.split_at(start);
+        shape.push_str(text);
+        let run = &tail[..tail.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(tail.len())];
+        let run = run.trim_end_matches('.');
+        match run.split('.').map(|n| n.parse().ok()).collect::<Option<Vec<u64>>>() {
+            Some(v) if v.len() > 1 => {
+                shape.push('*');
+                versions.push(v);
+            }
+            _ => shape.push_str(run),
+        }
+        rest = &tail[run.len()..];
+    }
+    shape.push_str(rest);
+    (shape.to_lowercase(), versions)
+}
+
+/// Тот же файл на прежнем месте или в соседней папке не более старой версии:
+/// `…\OneDrive\26.1.0\OneDrive.exe` → `…\OneDrive\26.2.0\OneDrive.exe`.
+fn same_or_newer_place(before: &str, after: &str) -> bool {
+    let ((old, was), (new, now)) = (split_versions(before), split_versions(after));
+    old == new && was.len() == now.len() && now >= was
+}
+
+/// Команда без пути к программе: то, что стоит до него и после.
+fn around_image<'a>(command: &'a str, image: &str) -> Option<(&'a str, &'a str)> {
+    let at = command.to_ascii_lowercase().find(&image.to_ascii_lowercase())?;
+    Some((&command[..at], &command[at + image.len()..]))
+}
+
 /// Изменение относительно эталона — показывается как «было → стало».
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BaselineDiff {
@@ -249,6 +285,26 @@ pub enum BaselineDiff {
 }
 
 impl BaselineDiff {
+    /// Обычное обновление программы: запись та же, файл новый, а издатель прежний.
+    ///
+    /// Подпись должна быть действительной и до, и после. Одного издателя мало: у
+    /// Microsoft подписан и `powershell.exe`, поэтому имя файла, место и аргументы
+    /// тоже должны совпасть. В пути может вырасти только номер версии — возврат к
+    /// старой, уязвимой версии остаётся изменением.
+    pub fn is_signed_update(&self) -> bool {
+        let Self::Modified { before, after, .. } = self else { return false };
+        let (SignatureStatus::Valid { signer: was }, SignatureStatus::Valid { signer: now }) = (&before.signature, &after.signature) else {
+            return false;
+        };
+        let (Some(old), Some(new)) = (&before.image_path, &after.image_path) else { return false };
+        // Без хеша неизвестно, к какому файлу относится подпись.
+        if was.is_empty() || was != now || before.sha256.is_none() || after.sha256.is_none() || !same_or_newer_place(old, new) {
+            return false;
+        }
+        before.command == after.command
+            || matches!((around_image(&before.command, old), around_image(&after.command, new)), (Some(a), Some(b)) if a == b)
+    }
+
     /// Сравнивает эталонный и текущий снимки. Порядок результата детерминирован.
     ///
     /// Записи, которым Windows каждый раз даёт новое имя, сопоставляются по постоянной
@@ -345,6 +401,50 @@ mod tests {
         assert!(diff.iter().any(|d| matches!(d, BaselineDiff::Modified { .. })));
         assert!(diff.iter().any(|d| matches!(d, BaselineDiff::Removed { entry, .. } if entry.name == "Old")));
         assert!(diff.iter().any(|d| matches!(d, BaselineDiff::Added { entry, .. } if entry.name == "Updater")));
+    }
+
+    #[test]
+    fn signed_update_is_told_from_a_swap() {
+        let at = |image: &str, args: &str, hash: u8, signature: SignatureStatus| AutorunEntry {
+            image_path: Some(image.into()),
+            sha256: Some(Sha256([hash; 32])),
+            signature,
+            ..entry("App", &format!("\"{image}\"{args}"))
+        };
+        let by = |signer: &str| SignatureStatus::Valid { signer: signer.into() };
+        let update = |before: &AutorunEntry, after: &AutorunEntry| {
+            let d = BaselineDiff::compute(std::slice::from_ref(before), std::slice::from_ref(after), Timestamp(1));
+            assert_eq!(d.len(), 1, "изменение должно быть видно сравнению");
+            d[0].is_signed_update()
+        };
+        let old = at(r"C:\App\26.9.0\app.exe", " --tray", 1, by("Vendor"));
+
+        // Файл заменён на месте; папка версии выросла (10 больше 9); пакет Магазина.
+        assert!(update(&old, &at(r"C:\App\26.9.0\app.exe", " --tray", 2, by("Vendor"))));
+        assert!(update(&old, &at(r"c:\app\26.10.0\App.exe", " --tray", 2, by("Vendor"))));
+        let store = |v: &str, hash| at(&format!(r"C:\Program Files\WindowsApps\Vendor.App_{v}_x64__2p2nqsd0c76g0\app.exe"), "", hash, by("Vendor"));
+        assert!(update(&store("26.1215.5372.0", 1), &store("26.1218.6710.0", 2)));
+
+        // Издатель другой, подписи нет, она недействительна или её не было раньше.
+        for signature in [by("Vendor Inc"), by(""), SignatureStatus::Unsigned, SignatureStatus::Unknown, SignatureStatus::Invalid { reason: String::new() }] {
+            assert!(!update(&old, &at(r"C:\App\26.9.0\app.exe", " --tray", 2, signature.clone())), "{signature:?}");
+            assert!(!update(&at(r"C:\App\26.9.0\app.exe", " --tray", 1, signature), &at(r"C:\App\26.9.0\app.exe", " --tray", 2, by("Vendor"))));
+        }
+        // Другие аргументы, другая программа того же издателя, другая папка, откат версии.
+        assert!(!update(&old, &at(r"C:\App\26.9.0\app.exe", " --tray --load evil.dll", 2, by("Vendor"))));
+        assert!(!update(&old, &at(r"C:\App\26.9.0\shell.exe", " --tray", 2, by("Vendor"))));
+        assert!(!update(&old, &at(r"C:\Users\u\26.9.0\app.exe", " --tray", 2, by("Vendor"))));
+        assert!(!update(&old, &at(r"C:\App\26.8.0\app.exe", " --tray", 2, by("Vendor"))));
+        assert!(!update(&at(r"C:\App1\app.exe", "", 1, by("Vendor")), &at(r"C:\App2\app.exe", "", 2, by("Vendor"))));
+        // Команда та же, но короткое имя теперь находит файл в другом месте.
+        let bare = |image: &str, hash| AutorunEntry { command: "app.exe".into(), ..at(image, "", hash, by("Vendor")) };
+        assert!(!update(&bare(r"C:\Windows\app.exe", 1), &bare(r"C:\Users\u\app.exe", 2)));
+        // Файл не прочитан — подписи верить не к чему.
+        let unread = AutorunEntry { sha256: None, ..at(r"C:\App\26.10.0\app.exe", " --tray", 2, by("Vendor")) };
+        assert!(!update(&old, &unread));
+        let now = Timestamp(1);
+        assert!(!BaselineDiff::Added { entry: old.clone(), detected_at: now }.is_signed_update());
+        assert!(!BaselineDiff::Removed { entry: old, detected_at: now }.is_signed_update());
     }
 
     #[test]

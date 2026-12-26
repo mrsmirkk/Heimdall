@@ -9,6 +9,8 @@
 //!   команде) или добавление его записи установщиком молча входит в эталон. Изменённая
 //!   команда и удаление записи Heimdall по-прежнему тревога: так выглядит попытка
 //!   отключить защиту.
+//! * Так же молча принимается обновление любой программы с прежней действительной
+//!   подписью (условия — в [`BaselineDiff::is_signed_update`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -380,18 +382,18 @@ impl BaselineService {
         let base: Vec<AutorunEntry> = base_entries.iter().filter(comparable).cloned().collect();
         let cur: Vec<AutorunEntry> = current.entries.iter().filter(comparable).cloned().collect();
 
-        let (own, diffs): (Vec<_>, Vec<_>) =
-            BaselineDiff::compute(&base, &cur, now).into_iter().partition(|d| self.is_own_update(d));
-        if !own.is_empty() {
-            for d in &own {
+        let (updates, diffs): (Vec<_>, Vec<_>) =
+            BaselineDiff::compute(&base, &cur, now).into_iter().partition(|d| self.is_own_update(d) || d.is_signed_update());
+        if !updates.is_empty() {
+            for d in &updates {
                 let (BaselineDiff::Added { entry, .. } | BaselineDiff::Modified { after: entry, .. }) = d else { continue };
                 base_entries.retain(|e| e.key() != entry.key());
                 base_entries.push(entry.clone());
+                tracing::info!(name = %entry.name, command = %entry.command, signature = %entry.signature, "обновление программы принято в эталон автозагрузки");
             }
             self.storage
-                .save_baseline(base_entries.clone(), base_unavailable.clone(), Some(t("обновление Heimdall", "Heimdall update").into()), false)
+                .save_baseline(base_entries.clone(), base_unavailable.clone(), Some(t("обновление программ", "program updates").into()), false)
                 .await?;
-            tracing::info!(entries = own.len(), "записи автозагрузки Heimdall обновлены в эталоне");
         }
         let mut next = HashMap::with_capacity(diffs.len());
         let mut view = Vec::with_capacity(diffs.len());
@@ -744,6 +746,43 @@ mod tests {
         assert!(base.entries.iter().any(|x| x.sha256 == Some(heimdall_core::Sha256([2; 32]))));
         svc.poll(&mut reported, &tx).await.unwrap();
         assert_eq!(rx.try_recv().unwrap().kind, AlertKind::AutorunChanged);
+    }
+
+    #[tokio::test]
+    async fn signed_update_is_accepted_silently() {
+        // Несуществующий путь: настоящий файл снимок перехешировал бы.
+        let app = |version: &str, sha: u8, signer: &str| {
+            let image = format!(r"C:\Heimdall-test-absent\{version}\app.exe");
+            AutorunEntry {
+                sha256: Some(heimdall_core::Sha256([sha; 32])),
+                signature: SignatureStatus::Valid { signer: signer.into() },
+                image_path: Some(image.clone()),
+                ..e("App", &format!("\"{image}\" --tray"))
+            }
+        };
+        let storage = Storage::open_in_memory().unwrap();
+        let (mut svc, view) = service(
+            Script(vec![
+                snap(vec![app("1.0.0", 1, "Vendor")], vec![]),
+                snap(vec![app("1.0.1", 2, "Vendor")], vec![]),
+                snap(vec![app("1.0.1", 3, "Vendor")], vec![]),
+                // Издатель сменился: сравнение идёт уже с принятым обновлением.
+                snap(vec![app("1.0.1", 4, "Other")], vec![]),
+            ]),
+            &storage,
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut reported = HashMap::new();
+        for _ in 0..3 {
+            svc.poll(&mut reported, &tx).await.unwrap();
+            assert!(rx.try_recv().is_err(), "обновление с той же подписью — без тревог");
+            assert!(view.load().is_empty());
+        }
+        let base = storage.active_baseline().await.unwrap().unwrap();
+        assert_eq!(base.entries, [app("1.0.1", 3, "Vendor")]);
+        svc.poll(&mut reported, &tx).await.unwrap();
+        assert_eq!(rx.try_recv().unwrap().severity, Severity::Warning);
+        assert_eq!(view.load().len(), 1);
     }
 
     #[test]

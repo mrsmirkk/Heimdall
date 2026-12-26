@@ -7,7 +7,7 @@ telemetry, no account. It explains what it found and why, and leaves the decisio
 
 ![Heimdall home page](docs/screenshots/home.jpg)
 
-> **Early version (0.1.0).** Heimdall has not been tested by independent labs, and its
+> **Early version (0.1.1).** Heimdall has not been tested by independent labs, and its
 > installer is not signed yet. Use it next to Microsoft Defender, not instead of it: Heimdall
 > does not turn Defender off.
 
@@ -25,7 +25,8 @@ telemetry, no account. It explains what it found and why, and leaves the decisio
 - **Scores processes.** Each process gets a risk score with the reasons listed: signature,
   disguise, entropy, autorun, connections, signs of a miner.
 - **Tracks autorun.** Registry keys, Startup folders, scheduled tasks and services are compared
-  with a baseline, so a new entry is noticed.
+  with a baseline, so a new entry is noticed. An ordinary update signed by the same publisher is
+  accepted silently.
 - **Controls the network.** Shows connections by process and blocks an address, a subnet or a
   program through the Windows Filtering Platform. Command-and-control addresses from the threat
   lists are blocked automatically.
@@ -74,16 +75,16 @@ things only:
 
 You need 64-bit Windows. Heimdall is developed and tested on Windows 11.
 
-1. Download `heimdall-setup-0.1.0.exe` from the [latest release](../../releases/latest).
+1. Download `heimdall-setup-0.1.1.exe` from the [latest release](../../releases/latest).
 2. Run it and confirm the administrator prompt. The installer is not signed yet, so Windows may
    warn you about an unknown publisher: choose **More info**, then **Run anyway**.
 3. Open Heimdall and add your [abuse.ch](https://auth.abuse.ch/) key in Settings, if you have one.
 
 To make sure the file is the one that was published, compare its SHA-256 with the
-`heimdall-setup-0.1.0.exe.sha256` file from the same release:
+`heimdall-setup-0.1.1.exe.sha256` file from the same release:
 
 ```powershell
-Get-FileHash .\heimdall-setup-0.1.0.exe
+Get-FileHash .\heimdall-setup-0.1.1.exe
 ```
 
 To update, run the newer installer. To remove Heimdall, use Windows Settings; quarantine and
@@ -92,7 +93,7 @@ settings in `C:\ProgramData\Heimdall` are kept unless you choose to delete them.
 Without a window, for example from a script run as administrator:
 
 ```powershell
-.\heimdall-setup-0.1.0.exe --quiet [--no-autostart] [--no-shortcut]
+.\heimdall-setup-0.1.1.exe --quiet [--no-autostart] [--no-shortcut]
 ```
 
 ## How it works
