@@ -34,11 +34,13 @@ use crate::time::Timestamp;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\heimdall.ipc.v1";
 /// 2 — сканер по запросу (шаг 4).
-pub const PROTOCOL_VERSION: u16 = 12;
+pub const PROTOCOL_VERSION: u16 = 13;
 /// Верхняя граница кадра: защищает демон от выделения гигабайт памяти по
 /// злонамеренному заголовку.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const FRAME_HEADER_LEN: usize = 4;
+/// Сколько файлов принимает один [`ClientRequest::CheckSignatures`].
+pub const MAX_SIGNATURE_PATHS: usize = 256;
 
 // ───────────────────────────── Привилегии ─────────────────────────────
 
@@ -139,6 +141,9 @@ pub enum ClientRequest {
     GetScannerInfo,
     /// Структура файла (PE, подпись, энтропия) для инспектора и отчёта.
     InspectFile { path: PathBuf },
+    /// Цифровые подписи программ (список брандмауэра). Файлы открываются от имени
+    /// клиента; недоступный получает `Unknown`, остальных это не касается.
+    CheckSignatures { paths: Vec<PathBuf> },
 
     ListQuarantine,
     /// Переместить файл в карантин. Файл открывается от имени клиента с правом
@@ -220,6 +225,7 @@ impl ClientRequest {
             | ClearAutorunHistory
             | ScanFile { .. }
             | InspectFile { .. }
+            | CheckSignatures { .. }
             | StartScan { .. }
             | CancelScan
             | VtCheckHash { .. }
@@ -449,6 +455,8 @@ pub enum ResponseBody {
     DeviceHealth(Option<Box<crate::health::DeviceHealth>>),
     ScannerInfo(Vec<ScannerModuleInfo>),
     Inspection(Box<crate::inspect::FileInspection>),
+    /// В порядке запроса.
+    Signatures(Vec<crate::process::SignatureStatus>),
     Quarantine(Vec<QuarantineEntry>),
     Baseline(Vec<BaselineDiff>),
     Autorun(Vec<crate::baseline::AutorunItem>),

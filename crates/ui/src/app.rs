@@ -25,10 +25,13 @@ use heimdall_core::quarantine::QuarantineEntry;
 use heimdall_core::report::FileReport;
 use heimdall_core::Sha256;
 use heimdall_core::network::NetworkEvent;
+use heimdall_core::process::SignatureStatus;
 use heimdall_core::scan::{MultiScanReport, ScanJobState, ScanJobStatus, ScanTarget, ScannerModuleInfo};
 use heimdall_core::time::Timestamp;
 use uuid::Uuid;
 
+use crate::firewall::FirewallState;
+use crate::firewall::apps::{FirewallApps, Presence};
 use crate::ipc_client::{ClientError, ClientEvent, IpcClient};
 use crate::theme::{Appearance, Theme, ThemeRegistry};
 use crate::views::MainView;
@@ -87,6 +90,8 @@ pub enum Screen {
     Events,
     Processes,
     Network,
+    /// Брандмауэр Windows для одного вида сетей.
+    Firewall(crate::firewall::Profile),
     Scanner,
     Autorun,
     Quarantine,
@@ -97,12 +102,15 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 12] = [
+    pub const ALL: [Screen; 15] = [
         Screen::Overview,
         Screen::Protection,
         Screen::Events,
         Screen::Processes,
         Screen::Network,
+        Screen::Firewall(crate::firewall::Profile::Domain),
+        Screen::Firewall(crate::firewall::Profile::Private),
+        Screen::Firewall(crate::firewall::Profile::Public),
         Screen::Scanner,
         Screen::Autorun,
         Screen::Quarantine,
@@ -119,6 +127,7 @@ impl Screen {
             Screen::Events => t("События", "Events"),
             Screen::Processes => t("Процессы", "Processes"),
             Screen::Network => t("Сеть и фаервол", "Network and firewall"),
+            Screen::Firewall(p) => p.title(),
             Screen::Scanner => t("Сканер", "Scanner"),
             Screen::Autorun => t("Автозагрузка", "Autorun"),
             Screen::Quarantine => t("Карантин", "Quarantine"),
@@ -134,6 +143,7 @@ impl Screen {
     pub fn parent(self) -> Option<Screen> {
         match self {
             Screen::Scanner | Screen::Quarantine | Screen::ScanHistory | Screen::Feeds => Some(Screen::Protection),
+            Screen::Firewall(_) => Some(Screen::Network),
             _ => None,
         }
     }
@@ -169,7 +179,11 @@ enum Fetch {
     ScannerInfo,
     Quarantine,
     Health,
+    Signatures,
 }
+
+/// Путь программы и время изменения файла.
+pub type SignatureKey = (PathBuf, Option<std::time::SystemTime>);
 
 pub struct AppState {
     client: IpcClient,
@@ -187,12 +201,18 @@ pub struct AppState {
     pub connections: Vec<NetworkEvent>,
     pub rules: Vec<FirewallRuleInfo>,
     /// Брандмауэр Windows: `None` — ещё не опрошен, `Some(None)` — недоступен.
-    pub firewall: Option<Option<crate::firewall::FirewallState>>,
+    pub firewall: Option<Option<FirewallState>>,
     /// Память и скорость сети машины — для процентов на «Процессах».
     pub system: crate::sysinfo::SystemInfo,
     firewall_polled: Option<Instant>,
-    /// Профиль, изменение которого ждёт ответа на запрос прав администратора.
-    pub firewall_pending: Option<crate::firewall::Profile>,
+    /// Действие, которое ждёт ответа на запрос прав администратора.
+    pub firewall_pending: Option<crate::firewall::Request>,
+    /// Программы с разрешёнными входящими подключениями. `None` — ещё не прочитаны.
+    pub firewall_apps: Option<FirewallApps>,
+    /// Программы, доступ которых меняли за этот сеанс, и в какой сети.
+    pub firewall_touched: Vec<(PathBuf, crate::firewall::Profile)>,
+    /// Подписи этих программ: проверяет служба, помним до изменения файла.
+    pub firewall_signatures: HashMap<SignatureKey, SignatureStatus>,
     pub baseline: Vec<BaselineDiff>,
     /// Все записи автозагрузки (редактор); `None` — ещё не получены.
     pub autorun: Option<Vec<heimdall_core::AutorunItem>>,
@@ -298,6 +318,9 @@ impl AppState {
             firewall: None,
             firewall_polled: None,
             firewall_pending: None,
+            firewall_apps: None,
+            firewall_touched: Vec::new(),
+            firewall_signatures: HashMap::new(),
             system: crate::sysinfo::query(),
             baseline: Vec::new(),
             autorun: None,
@@ -518,6 +541,7 @@ impl AppState {
                 });
                 self.fetch_rules(cx);
             }
+            Screen::Firewall(_) => self.poll_firewall(cx),
             Screen::Autorun => self.fetch_baseline(cx),
             Screen::Scanner => {
                 // Ход проверки приходит событиями; запрос — на случай переподключения.
@@ -575,40 +599,99 @@ impl AppState {
         });
     }
 
+    /// Снимки делаются на выдуманных данных: настоящий брандмауэр не опрашивается, даже
+    /// когда тур переходит между экранами.
+    #[cfg(feature = "shots")]
+    pub fn freeze_firewall(&mut self) {
+        self.firewall_polled = Some(Instant::now() + Duration::from_secs(24 * 3600));
+    }
+
     /// Состояние брандмауэра Windows — не чаще раза в [`FIREWALL_POLL`], в фоновом потоке.
     fn poll_firewall(&mut self, cx: &mut Context<Self>) {
         if self.firewall_pending.is_some() || self.firewall_polled.is_some_and(|t| t.elapsed() < FIREWALL_POLL) {
             return;
         }
         self.firewall_polled = Some(Instant::now());
-        let task = cx.background_executor().spawn(async { crate::firewall::query() });
+        // Список программ нужен только на экранах сети.
+        let with_apps = matches!(self.screen, Screen::Network | Screen::Firewall(_));
+        let task = cx.background_executor().spawn(async move { (crate::firewall::query(), with_apps.then(crate::firewall::apps::query)) });
         cx.spawn(async move |this, cx| {
-            let state = task.await;
+            let (state, apps) = task.await;
             let _ = this.update(cx, |s, cx| {
                 // Пока шёл опрос, началось изменение: оно само перечитает состояние.
-                if s.firewall_pending.is_none() && s.firewall != Some(state) {
-                    s.firewall = Some(state);
-                    cx.notify();
+                if s.firewall_pending.is_none() {
+                    s.set_firewall(state, apps, cx);
                 }
             });
         })
         .detach();
     }
 
-    /// Меняет настройку брандмауэра Windows. Права администратора спрашивает сама Windows.
-    pub fn change_firewall(&mut self, profile: crate::firewall::Profile, change: crate::firewall::Change, cx: &mut Context<Self>) {
+    fn set_firewall(&mut self, state: Option<FirewallState>, apps: Option<Option<FirewallApps>>, cx: &mut Context<Self>) {
+        if self.firewall != Some(state) {
+            self.firewall = Some(state);
+            cx.notify();
+        }
+        if let Some(apps) = apps
+            && self.firewall_apps != apps
+        {
+            self.firewall_apps = apps;
+            cx.notify();
+        }
+        self.fetch_firewall_signatures(cx);
+    }
+
+    /// Узнаёт у службы подписи программ, о которых ещё ничего не известно.
+    fn fetch_firewall_signatures(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<SignatureKey> = self
+            .firewall_apps
+            .iter()
+            .flat_map(|l| &l.apps)
+            .filter(|a| a.presence == Presence::Present)
+            .map(|a| (a.path.clone(), a.modified))
+            .filter(|k| !self.firewall_signatures.contains_key(k))
+            .take(heimdall_core::ipc::MAX_SIGNATURE_PATHS)
+            .collect();
+        if keys.is_empty() || !self.in_flight.insert(Fetch::Signatures) {
+            return;
+        }
+        let paths = keys.iter().map(|(p, _)| p.clone()).collect();
+        self.request(ClientRequest::CheckSignatures { paths }, cx, move |s, result, cx| {
+            s.in_flight.remove(&Fetch::Signatures);
+            // Служба не ответила: программы показываем, честно говоря, что подпись не проверена.
+            let mut found = match result {
+                Ok(ResponseBody::Signatures(list)) => list,
+                _ => Vec::new(),
+            };
+            found.resize(keys.len(), SignatureStatus::Unknown);
+            s.firewall_signatures.extend(keys.into_iter().zip(found));
+            s.fetch_firewall_signatures(cx);
+        });
+    }
+
+    /// Меняет настройки брандмауэра Windows. Права администратора спрашивает сама Windows.
+    pub fn change_firewall(&mut self, request: crate::firewall::Request, cx: &mut Context<Self>) {
         if self.firewall_pending.is_some() {
             return;
         }
-        self.firewall_pending = Some(profile);
+        if let crate::firewall::Request::App { path, network, .. } = &request
+            && !self.firewall_touched.iter().any(|(p, n)| p == path && n == network)
+        {
+            self.firewall_touched.push((path.clone(), *network));
+        }
+        self.firewall_pending = Some(request.clone());
         cx.notify();
-        let task = cx.background_executor().spawn(async move { (crate::firewall::change(profile, change), crate::firewall::query()) });
+        let task = cx.background_executor().spawn(async move {
+            let result = crate::firewall::run(&request);
+            (result, request, crate::firewall::query(), crate::firewall::apps::query())
+        });
         cx.spawn(async move |this, cx| {
-            let (result, state) = task.await;
+            let (result, request, state, apps) = task.await;
             let _ = this.update(cx, |s, cx| {
-                (s.firewall_pending, s.firewall_polled, s.firewall) = (None, Some(Instant::now()), Some(state));
+                (s.firewall_pending, s.firewall_polled) = (None, Some(Instant::now()));
+                s.set_firewall(state, Some(apps), cx);
                 match result {
-                    Ok(true) => s.set_notice(change.done(profile), false),
+                    Ok(true) => s.set_notice(request.done(), false),
                     Ok(false) => s.set_notice(t("Запрос прав администратора отклонён, ничего не изменилось", "The administrator rights request was declined; nothing changed"), false),
                     Err(e) => s.set_notice(e, true),
                 }

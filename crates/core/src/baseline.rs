@@ -265,7 +265,7 @@ fn split_versions(part: &str) -> (String, Vec<Vec<u64>>) {
 
 /// Тот же файл на прежнем месте или в соседней папке не более старой версии:
 /// `…\OneDrive\26.1.0\OneDrive.exe` → `…\OneDrive\26.2.0\OneDrive.exe`.
-fn same_or_newer_place(before: &str, after: &str) -> bool {
+pub fn same_or_newer_place(before: &str, after: &str) -> bool {
     let ((old, was), (new, now)) = (split_versions(before), split_versions(after));
     old == new && was.len() == now.len() && now >= was
 }

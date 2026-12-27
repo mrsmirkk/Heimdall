@@ -7,12 +7,15 @@ use std::rc::Rc;
 use gpui::{div, prelude::*, px, uniform_list, AnyElement, Context, SharedString};
 use heimdall_core::ipc::FirewallRuleOrigin;
 use heimdall_core::network::NetworkEvent;
+use heimdall_core::process::SignatureStatus;
 
 use super::MainView;
-use crate::app::{now, AppState};
-use crate::firewall::{Change, FirewallState, Profile};
+use crate::app::{now, AppState, Screen};
+use crate::firewall::apps::{FirewallApp, Presence};
+use crate::firewall::{Change, FirewallState, Profile, Request};
 use crate::format;
-use crate::icons::Icon;
+use crate::glass::Pane;
+use crate::icons::{icon, Icon};
 use crate::theme::ThemeColors;
 use crate::widgets::{self, Tone};
 
@@ -26,7 +29,7 @@ pub enum Tab {
     Firewall,
 }
 
-/// Страница брандмауэра в «Безопасности Windows»: там правила для отдельных программ.
+/// Страница брандмауэра в «Безопасности Windows»: там приложения магазина и части самой Windows.
 const FIREWALL_URI: &str = "windowsdefender://network/";
 
 /// `203.0.113.7`, `198.51.100.0/24`, `2001:db8::/32`. Проверку допустимости
@@ -91,8 +94,7 @@ pub fn render(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<M
         .into_any_element()
 }
 
-/// Брандмауэр Windows коротко. Кнопка ведёт на его вкладку, а с неё (`open`) — в
-/// «Безопасность Windows», где настраиваются отдельные программы.
+/// Брандмауэр Windows коротко. Кнопка ведёт на его вкладку (`open` — мы уже на ней).
 fn firewall_card(c: &ThemeColors, state: &AppState, open: bool, cx: &Context<MainView>) -> impl IntoElement {
     let (tone, summary) = match state.firewall {
         None => (Tone::Neutral, t("Проверяется…", "Checking…").to_string()),
@@ -135,59 +137,284 @@ fn firewall_card(c: &ThemeColors, state: &AppState, open: bool, cx: &Context<Mai
                     .child(div().text_sm().text_color(c.text_muted).child(summary))
                     .children(profiles.map(|p| p.pt_1())),
             )
-            .child(if open {
-                widgets::button_icon(c, "fw-windows", Icon::Shield, t("Программы", "Allowed apps"), Tone::Neutral)
-                    .tooltip(super::tip(c, t("Откроется «Безопасность Windows»", "Opens Windows Security")))
-                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(FIREWALL_URI)))
-            } else {
-                widgets::button_icon(c, "fw-settings", Icon::Settings, t("Настроить", "Manage"), Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
+            .when(!open, |d| {
+                d.child(widgets::button_icon(c, "fw-settings", Icon::Settings, t("Настроить", "Manage"), Tone::Neutral).on_click(cx.listener(|this, _, _, cx| {
                     this.network_tab = Tab::Firewall;
                     cx.notify();
-                }))
+                })))
             }),
     )
 }
 
-/// Настройки брандмауэра по видам сетей.
+/// Виды сетей: каждая плитка ведёт на страницу с настройками своей сети.
 fn firewall(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
-    let wall = &widgets::wall_colors(cx);
     let Some(f) = state.firewall.flatten() else {
-        // Почему недоступно, сказано в карточке выше.
-        return widgets::muted(wall, t("Настройки сетей появятся здесь, когда брандмауэр ответит.", "Network settings will appear here once the firewall responds.")).into_any_element();
+        return unavailable(cx);
     };
-    let cards = Profile::ALL.into_iter().map(|p| profile_card(c, f, p, state.firewall_pending, cx).into_any_element());
+    let rows = app_rows(state);
+    let tiles = Profile::ALL.into_iter().map(|p| {
+        let programs = rows.as_ref().map(|r| r.iter().filter(|(.., a)| a.accepts_in(p)).count());
+        profile_tile(c, f, p, programs, cx)
+    });
     // Три вида сетей рядом, пока подписи помещаются; иначе друг под другом.
-    let cards = if view.content_w >= 780. {
-        div().flex().gap_4().children(cards.map(|card| div().flex().flex_col().flex_1().min_w_0().child(card)))
+    let tiles = if view.content_w >= 700. {
+        div().flex().gap_4().children(tiles.map(|tile| tile.flex_1().min_w_0()))
     } else {
-        div().flex().flex_col().gap_4().children(cards)
+        div().flex().flex_col().gap_4().children(tiles)
     };
-    let about = if f.managed() {
-        t("Брандмауэром управляет политика организации: изменения здесь могут не подействовать.", "The firewall is managed by your organization's policy: changes here may have no effect.")
-    } else {
-        t("На каждое изменение Windows спрашивает права администратора. Какие программы пускать, настраивается в «Безопасности Windows».", "Windows asks for administrator rights for every change. Which programs are allowed through is set in Windows Security.")
-    };
-    // Ползунок стоит за краем страницы, место под него не нужно: карточки вровень с верхней.
-    // Запас сверху — под тень карточек: иначе её срезала бы граница прокрутки.
-    let page = div().pt(px(12.)).mr(px(-widgets::SCROLLBAR_GUTTER)).flex().flex_col().gap_4().child(cards).child(widgets::muted(wall, about));
-    match view.page_scroll.get(&crate::app::Screen::Network) {
+    // Ползунок стоит за краем страницы, место под него не нужно: плитки вровень с верхней карточкой.
+    // Запас сверху — под их тень: иначе её срезала бы граница прокрутки.
+    let page = div().pt(px(12.)).mr(px(-widgets::SCROLLBAR_GUTTER)).flex().flex_col().gap_4().child(tiles).children(leftovers_card(c, state, cx));
+    match view.page_scroll.get(&Screen::Network) {
         Some(scroll) => widgets::scroll_page(c, "firewall-page", page, scroll).mt(px(-12.)).into_any_element(),
         None => page.into_any_element(),
     }
 }
 
-fn profile_card(c: &ThemeColors, f: FirewallState, p: Profile, pending: Option<Profile>, cx: &Context<MainView>) -> impl IntoElement {
-    let (on, block) = (f.enabled(p), f.blocks_inbound(p));
-    let about = match p {
+/// Настроек нет: почему, сказано на экране сети в карточке брандмауэра.
+fn unavailable(cx: &Context<MainView>) -> AnyElement {
+    widgets::muted(&widgets::wall_colors(cx), t("Настройки сетей появятся здесь, когда брандмауэр ответит.", "Network settings will appear here once the firewall responds.")).into_any_element()
+}
+
+pub fn profile_icon(p: Profile) -> Icon {
+    match p {
+        Profile::Domain => Icon::Lock,
+        Profile::Private => Icon::Home,
+        Profile::Public => Icon::Globe,
+    }
+}
+
+pub fn profile_about(p: Profile) -> &'static str {
+    match p {
         Profile::Domain => t("Сеть организации, к которой подключён компьютер", "The network of an organization this computer has joined"),
         Profile::Private => t("Дом или работа: устройствам вокруг вы доверяете", "Home or work: you trust the devices around you"),
         Profile::Public => t("Кафе, аэропорт, гостиница: вокруг чужие устройства", "Cafe, airport, hotel: you don't know the devices around"),
+    }
+}
+
+/// Точка и подпись: подключена ли сеть сейчас.
+fn connected(c: &ThemeColors, f: FirewallState, p: Profile) -> gpui::Div {
+    let (dot, text) = match (f.is_active(p), f.enabled(p)) {
+        (true, true) => (c.status_safe, t("Подключена сейчас", "Connected now")),
+        (true, false) => (c.status_warn, t("Подключена сейчас", "Connected now")),
+        (false, _) => (c.text_muted, t("Не подключена", "Not connected")),
     };
-    let waiting = pending == Some(p);
-    let (dot, state) = match (waiting, f.is_active(p)) {
-        (true, _) => (c.status_info, t("Ждёт вашего разрешения", "Waiting for your approval")),
-        (_, true) => (if on { c.status_safe } else { c.status_warn }, t("Подключена сейчас", "Connected now")),
-        (_, false) => (c.text_muted, t("Не подключена", "Not connected")),
+    div().flex().items_center().gap(px(6.)).text_xs().text_color(c.text_muted).child(widgets::dot(dot, 6.)).child(text)
+}
+
+fn profile_tile(c: &ThemeColors, f: FirewallState, p: Profile, programs: Option<usize>, cx: &Context<MainView>) -> gpui::Stateful<gpui::Div> {
+    let hover = c.border_subtle.mix(c.text_primary, 0.3);
+    let (hover_bg, glass) = (c.bg_hover(), c.glass);
+    let on = f.enabled(p);
+    let state = match (on, f.blocks_inbound(p), programs) {
+        (false, ..) => t("Выключен: подключения не проверяются", "Off: connections are not filtered").to_owned(),
+        (true, true, _) => t("Включён · все входящие заблокированы", "On · all incoming connections blocked").to_owned(),
+        (true, false, Some(n)) => tr!("Включён · программ с доступом: {n}", "On · allowed programs: {n}"),
+        (true, false, None) => t("Включён", "On").to_owned(),
+    };
+    let tile = div().id(SharedString::from(format!("fw-tile-{p:?}"))).flex().flex_col().gap_3().p_5();
+    widgets::surface(tile, c, Pane::Link)
+        .cursor_pointer()
+        .hover(move |s| if glass { s } else { s.border_color(hover).bg(hover_bg) })
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .child(widgets::status_icon(c, profile_icon(p), if on { Tone::Safe } else { Tone::Warn }, 30.))
+                .child(icon(Icon::ChevronRight, 16., c.text_muted)),
+        )
+        .child(div().flex().flex_col().gap(px(3.)).child(widgets::heading(c, p.title())).child(connected(c, f, p)))
+        .child(widgets::muted(c, profile_about(p)))
+        .child(div().flex_1())
+        .child(div().text_sm().text_color(if on { c.text_primary } else { c.status_warn }).child(state))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.firewall_closed_shown = false;
+            this.state.update(cx, |s, cx| s.navigate(Screen::Firewall(p), cx));
+        }))
+}
+
+/// Страница одной сети: переключатели и программы, которым в ней разрешены подключения.
+pub fn render_profile(view: &MainView, c: &ThemeColors, state: &AppState, p: Profile, cx: &Context<MainView>) -> AnyElement {
+    let Some(f) = state.firewall.flatten() else {
+        return unavailable(cx);
+    };
+    let settings = profile_card(c, f, p, state.firewall_pending.as_ref(), cx);
+    let apps = apps_card(view, c, state, f, p, cx);
+    // Переключатели сбоку от списка, пока программам хватает места.
+    if view.content_w >= 800. {
+        div()
+            .flex()
+            .items_start()
+            .gap_4()
+            .child(div().w(px(320.)).flex_shrink_0().child(settings))
+            .child(div().flex_1().min_w_0().child(apps))
+            .into_any_element()
+    } else {
+        div().flex().flex_col().gap_4().child(settings).child(apps).into_any_element()
+    }
+}
+
+/// Программа в списке: на неё стоит взглянуть, что о ней сказать, сама программа.
+type AppRow<'a> = (bool, String, &'a FirewallApp);
+
+/// Кто может принимать подключения в этой сети.
+fn apps_card(view: &MainView, c: &ThemeColors, state: &AppState, f: FirewallState, network: Profile, cx: &Context<MainView>) -> AnyElement {
+    let card = widgets::card(c);
+    let header = |hint: String| widgets::card_header(c, Icon::List, t("Программы с доступом", "Allowed programs"), Some(hint.into()));
+    let Some(rows) = app_rows(state) else {
+        return card.child(header(t("Читаем правила и проверяем подписи…", "Reading the rules and checking signatures…").into())).into_any_element();
+    };
+    // Только что закрытая программа остаётся на месте, чтобы её можно было тут же вернуть.
+    let (open, closed): (Vec<AppRow>, Vec<AppRow>) =
+        rows.into_iter().partition(|(.., a)| a.accepts_in(network) || state.firewall_touched.iter().any(|(path, p)| *p == network && *path == a.path));
+    let (hidden, show_closed) = (closed.len(), view.firewall_closed_shown);
+    let note = match (f.enabled(network), f.blocks_inbound(network)) {
+        (false, _) => Some(t("Брандмауэр для этой сети выключен: подключения принимает любая программа, список не действует.", "The firewall is off for this network: any program can accept connections and the list has no effect.")),
+        (true, true) => Some(t("В этой сети заблокированы все входящие подключения: список подействует, когда блокировка будет снята.", "All incoming connections are blocked on this network: the list takes effect once the block is removed.")),
+        _ => None,
+    };
+    let row = |row: AppRow| app_row(c, row, network, state.firewall_pending.as_ref(), cx);
+
+    let count = open.iter().filter(|(.., a)| a.accepts_in(network)).count();
+    card.child(header(tr!("Могут принимать входящие подключения в этой сети: {count}", "Can accept incoming connections on this network: {count}")))
+        .child(widgets::divider(c))
+        .children(note.map(|n| widgets::muted(c, n)))
+        .when(open.is_empty(), |d| d.child(widgets::muted(c, t("В этой сети ни одна программа не может принимать подключения", "No program can accept connections on this network"))))
+        .children(open.into_iter().map(row))
+        .when(show_closed && hidden > 0, |d| d.child(widgets::divider(c)).child(widgets::section_label(c, t("Без доступа в этой сети", "Not allowed on this network"))).children(closed.into_iter().map(row)))
+        .child(widgets::divider(c))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x_4()
+                .gap_y_2()
+                .when(hidden > 0, |d| {
+                    let label = if show_closed { tr!("Скрыть программы без доступа ({hidden})", "Hide programs without access ({hidden})") } else { tr!("Показать программы без доступа ({hidden})", "Show programs without access ({hidden})") };
+                    d.child(widgets::link(c, "fw-apps-closed", label).on_click(cx.listener(|this, _, _, cx| {
+                        this.firewall_closed_shown = !this.firewall_closed_shown;
+                        cx.notify();
+                    })))
+                })
+                .child(div().flex_1())
+                .child(widgets::link(c, "fw-windows", t("Приложения магазина и Windows", "Store apps and Windows")).on_click(cx.listener(|_, _, _, cx| cx.open_url(FIREWALL_URI)))),
+        )
+        .into_any_element()
+}
+
+/// Программы с разрешениями: сначала те, на которые стоит взглянуть. `None`, пока не известны
+/// все подписи: иначе список перестраивался бы на глазах.
+fn app_rows(state: &AppState) -> Option<Vec<AppRow<'_>>> {
+    let mut rows = Vec::new();
+    for app in state.firewall_apps.as_ref()?.apps.iter().filter(|a| a.presence != Presence::Missing) {
+        let signature = match app.presence {
+            Presence::Present => state.firewall_signatures.get(&(app.path.clone(), app.modified))?.clone(),
+            _ => SignatureStatus::Unknown,
+        };
+        if !app.is_windows(&signature) {
+            let (warn, about) = describe(app, &signature);
+            rows.push((warn, about, app));
+        }
+    }
+    rows.sort_by_key(|(warn, ..)| !warn);
+    Some(rows)
+}
+
+fn app_row(c: &ThemeColors, (warn, about, app): AppRow, network: Profile, pending: Option<&Request>, cx: &Context<MainView>) -> gpui::Stateful<gpui::Div> {
+    let on = app.accepts_in(network);
+    let request = Request::App { path: app.path.clone(), network, allow: !on };
+    let state = match (pending == Some(&request), app.denied_in(network)) {
+        (true, _) => Some(t("Ждёт вашего разрешения", "Waiting for your approval")),
+        // Запрет сильнее разрешения, а чужие запреты не снимаем: его кто-то поставил нарочно.
+        (_, true) => Some(t("Закрыта другим правилом", "Blocked by another rule")),
+        _ => None,
+    };
+    let free = pending.is_none() && !app.denied_in(network);
+    two_lines(c, app.name(), about, warn)
+        .id(SharedString::from(format!("fw-app-{}", app.path.display())))
+        .tooltip(super::tip(c, app.path.display().to_string()))
+        .gap_4()
+        .children(state.map(|s| div().flex_shrink_0().text_xs().text_color(c.text_muted).child(s)))
+        .child(widgets::switch(c, SharedString::from(format!("fw-app-on-{}", app.path.display())), on, free).when(free, |d| {
+            d.on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.change_firewall(request.clone(), cx))))
+        }))
+}
+
+/// Разрешения программ, которых больше нет на диске.
+fn leftovers_card(c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> Option<gpui::Div> {
+    let missing: Vec<String> = state.firewall_apps.as_ref()?.apps.iter().filter(|a| a.presence == Presence::Missing).map(FirewallApp::name).collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let (programs, pending) = (missing.len(), state.firewall_pending.as_ref());
+    let button = if pending == Some(&Request::RemoveMissing) {
+        widgets::muted(c, t("Ждёт вашего разрешения", "Waiting for your approval")).into_any_element()
+    } else {
+        widgets::button_icon(c, "fw-leftovers", Icon::Trash, t("Убрать правила", "Remove rules"), Tone::Neutral)
+            .when(pending.is_some(), |d| d.opacity(0.45))
+            .when(pending.is_none(), |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    this.confirm = Some(super::Confirm::FirewallRemoveMissing { programs });
+                    cx.notify();
+                }))
+            })
+            .into_any_element()
+    };
+    let title = tr!("Правила удалённых программ: {programs}", "Rules of deleted programs: {programs}");
+    Some(widgets::card(c).child(two_lines(c, title, names_summary(&missing), false).gap_4().child(button)))
+}
+
+/// Строка списка: название и пояснение под ним.
+fn two_lines(c: &ThemeColors, title: String, about: String, warn: bool) -> gpui::Div {
+    div().flex().items_center().child(
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .child(div().text_sm().truncate().text_color(c.text_primary).child(title))
+            .child(div().text_xs().truncate().text_color(if warn { c.status_warn } else { c.text_muted }).child(about)),
+    )
+}
+
+/// Что сказать о программе и стоит ли обратить на неё внимание. Сама по себе программа без
+/// подписи не подозрительна: таких много среди игр и небольших утилит.
+fn describe(app: &FirewallApp, signature: &SignatureStatus) -> (bool, String) {
+    let folder = app.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    match signature {
+        SignatureStatus::Valid { signer } => (false, format!("{signer} · {folder}")),
+        SignatureStatus::Unsigned if app.in_temp() => (true, tr!("Без подписи, во временной папке · {folder}", "Unsigned, in a temporary folder · {folder}")),
+        // Старая программа с истёкшим сертификатом — обычное дело, изменённый файл — нет.
+        SignatureStatus::Invalid { reason } => (!reason.contains("0x800B0101"), format!("{} · {folder}", format::signature(&SignatureStatus::Invalid { reason: reason.clone() }))),
+        SignatureStatus::Unsigned | SignatureStatus::Unknown => (false, format!("{} · {folder}", format::signature(signature))),
+    }
+}
+
+/// «updater.exe (43), game.exe, chat.exe и другие»: частые вперёд.
+fn names_summary(names: &[String]) -> String {
+    const SHOWN: usize = 4;
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for n in names {
+        match counts.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(n)) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((n, 1)),
+        }
+    }
+    counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let list: Vec<String> = counts.iter().take(SHOWN).map(|(n, count)| if *count > 1 { format!("{n} ({count})") } else { (*n).to_owned() }).collect();
+    let list = list.join(", ");
+    if counts.len() > SHOWN { tr!("{list} и другие", "{list} and others") } else { list }
+}
+
+fn profile_card(c: &ThemeColors, f: FirewallState, p: Profile, pending: Option<&Request>, cx: &Context<MainView>) -> impl IntoElement {
+    let (on, block) = (f.enabled(p), f.blocks_inbound(p));
+    let waiting = matches!(pending, Some(Request::Profile(q, _)) if *q == p);
+    let about = match (waiting, f.managed()) {
+        (true, _) => t("Ждёт вашего разрешения", "Waiting for your approval"),
+        (_, true) => t("Брандмауэром управляет политика организации: изменения здесь могут не подействовать.", "The firewall is managed by your organization's policy: changes here may have no effect."),
+        _ => t("На каждое изменение Windows спрашивает права администратора.", "Windows asks for administrator rights for every change."),
     };
     let row = |title: &'static str, hint: &'static str, switch: gpui::Stateful<gpui::Div>| {
         div()
@@ -213,40 +440,32 @@ fn profile_card(c: &ThemeColors, f: FirewallState, p: Profile, pending: Option<P
                 this.confirm = Some(super::Confirm::FirewallOff { profile: p });
                 cx.notify();
             } else {
-                this.state.update(cx, |s, cx| s.change_firewall(p, Change::Enabled(true), cx));
+                this.state.update(cx, |s, cx| s.change_firewall(Request::Profile(p, Change::Enabled(true)), cx));
             }
         }))
     });
     // У выключенного брандмауэра этот запрет не действует.
     let strict = widgets::switch(c, SharedString::from(format!("fw-block-{p:?}")), on && block, free && on)
-        .when(free && on, |d| d.on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.change_firewall(p, Change::BlockInbound(!block), cx)))));
-    let mark = match p {
-        Profile::Domain => Icon::Lock,
-        Profile::Private => Icon::Home,
-        Profile::Public => Icon::Globe,
-    };
+        .when(free && on, |d| d.on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.change_firewall(Request::Profile(p, Change::BlockInbound(!block)), cx)))));
+    let title = if on { t("Брандмауэр включён", "Firewall is on") } else { t("Брандмауэр выключен", "Firewall is off") };
     widgets::card(c)
-        .flex_1()
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(widgets::status_icon(c, mark, if on { Tone::Safe } else { Tone::Warn }, 26.))
-                .child(
-                    div().flex().flex_col().flex_1().min_w_0().child(widgets::heading(c, p.title())).child(
-                        div().flex().items_center().gap(px(6.)).text_xs().text_color(c.text_muted).child(widgets::dot(dot, 6.)).child(state),
-                    ),
-                ),
+                .child(widgets::status_icon(c, profile_icon(p), if on { Tone::Safe } else { Tone::Warn }, 26.))
+                .child(div().flex().flex_col().flex_1().min_w_0().child(widgets::heading(c, title)).child(connected(c, f, p))),
         )
-        .child(widgets::muted(c, about))
         .child(widgets::divider(c))
-        .child(row(t("Брандмауэр", "Firewall"), t("Проверяет входящие", "Filters incoming connections"), main))
+        .child(row(t("Брандмауэр", "Firewall"), t("Проверяет входящие подключения", "Filters incoming connections"), main))
         .child(row(
             t("Блокировать все входящие", "Block all incoming"),
-            t("Без исключений", "Even for allowed programs"),
+            t("Даже для разрешённых программ", "Even for allowed programs"),
             strict,
         ))
+        .child(widgets::divider(c))
+        .child(div().text_xs().text_color(c.text_muted).child(about))
 }
 
 fn connections(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainView>) -> AnyElement {
@@ -447,6 +666,23 @@ fn rules(view: &MainView, c: &ThemeColors, state: &AppState, cx: &Context<MainVi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leftovers_are_summed_up() {
+        let names = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        assert_eq!(names_summary(&names("a.exe b.exe B.exe")), "b.exe (2), a.exe");
+        assert!(names_summary(&names("a b c d e")).starts_with("a, b, c, d "));
+    }
+
+    #[test]
+    fn unsigned_program_is_not_alarming_by_itself() {
+        let app = |path: &str| crate::firewall::apps::FirewallApp::for_tests(path);
+        assert!(!describe(&app(r"D:\Games\game.exe"), &SignatureStatus::Unsigned).0);
+        assert!(describe(&app(r"C:\Users\u\AppData\Local\Temp\x.exe"), &SignatureStatus::Unsigned).0);
+        let invalid = |code: &str| SignatureStatus::Invalid { reason: format!("x ({code})") };
+        assert!(describe(&app(r"C:\a.exe"), &invalid("0x80096010")).0);
+        assert!(!describe(&app(r"C:\a.exe"), &invalid("0x800B0101")).0);
+    }
 
     #[test]
     fn parses_targets() {

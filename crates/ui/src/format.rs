@@ -240,6 +240,7 @@ pub fn alert_kind(k: AlertKind) -> &'static str {
         AlertKind::VirusTotalVerdict => "VirusTotal",
         AlertKind::DeviceHealth => t("Здоровье устройства", "Device health"),
         AlertKind::SelfProtection => t("Самозащита", "Self-protection"),
+        AlertKind::Firewall => t("Брандмауэр Windows", "Windows Firewall"),
         AlertKind::Other => t("Прочее", "Other"),
     }
 }

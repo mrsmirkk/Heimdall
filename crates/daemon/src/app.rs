@@ -242,6 +242,19 @@ pub async fn run(mut shutdown: watch::Receiver<bool>, service: bool) -> anyhow::
         let firewall = crate::firewall::FirewallService::new(fw, storage.clone(), Arc::clone(&config));
         tasks.spawn(firewall.run(Arc::clone(&intel), firewall_rx, shutdown.clone()));
 
+        // Брандмауэр самой Windows: следим за чужими изменениями. Без уведомлений
+        // реестра остаётся редкий опрос.
+        let (changed_tx, changed_rx) = mpsc::channel(1);
+        let policy_watch = win::firewall_watch::PolicyWatch::start(changed_tx)
+            .inspect_err(|e| tracing::warn!(error = %e, "уведомления об изменении брандмауэра недоступны"))
+            .ok();
+        let watcher = crate::firewall_watch::FirewallWatch::new(Box::new(win::firewall_watch::WinPolicySource), storage.clone(), alert_tx.clone());
+        let sd = shutdown.clone();
+        tasks.spawn(async move {
+            watcher.run(changed_rx, sd).await;
+            drop(policy_watch);
+        });
+
         let state = Arc::clone(&state);
         let sd = shutdown.clone();
         tasks.spawn(async move {

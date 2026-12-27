@@ -13,6 +13,8 @@ mod config;
 mod feed_updater;
 mod health;
 mod firewall;
+#[cfg(windows)]
+mod firewall_watch;
 mod intel;
 mod language;
 mod ipc;

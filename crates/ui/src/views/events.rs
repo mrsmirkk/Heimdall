@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{div, prelude::*, px, uniform_list, AnyElement, Context, SharedString, UniformListScrollHandle, Window};
-use heimdall_core::alert::{AlertAction, SecurityAlert, Severity};
+use heimdall_core::alert::{AlertAction, AlertKind, SecurityAlert, Severity};
 use heimdall_core::ipc::ProcessAction;
 use heimdall_core::time::Timestamp;
 use uuid::Uuid;
@@ -338,6 +338,14 @@ fn details_panel(c: &ThemeColors, a: &SecurityAlert, now: Timestamp, full: bool,
             cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.open_process(pid, cx))),
         ));
     }
+    if a.kind == AlertKind::Firewall {
+        actions = actions.child(widgets::small_button_icon(c, "alert-firewall", Icon::Globe, t("Параметры брандмауэра", "Firewall settings"), Tone::Neutral).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.network_tab = super::network::Tab::Firewall;
+                this.state.update(cx, |s, cx| s.navigate(crate::app::Screen::Network, cx));
+            }),
+        ));
+    }
     if decision {
         actions = actions.child(widgets::small_button_icon(c, "alert-keep", Icon::CheckCircle, t("Оставить замороженным", "Keep frozen"), Tone::Neutral).on_click(
             cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.acknowledge(id, cx))),
@@ -417,7 +425,7 @@ fn details_panel(c: &ThemeColors, a: &SecurityAlert, now: Timestamp, full: bool,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use heimdall_core::alert::{AlertKind, DedupKey};
+    use heimdall_core::alert::DedupKey;
 
     fn alert(severity: Severity, actions: Vec<AlertAction>) -> SecurityAlert {
         let mut a = SecurityAlert::new(severity, AlertKind::PotentialMiner, "t", DedupKey::Custom("t".into()), Timestamp(0));

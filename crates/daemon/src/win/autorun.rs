@@ -28,10 +28,14 @@ use heimdall_core::i18n::t;
 use heimdall_core::tr;
 // ───────────── Реестр ─────────────
 
-struct Key(HKEY);
+pub(super) struct Key(HKEY);
 
 impl Key {
-    fn open(root: HKEY, path: &str) -> Option<Key> {
+    pub(super) fn raw_handle(&self) -> HKEY {
+        self.0
+    }
+
+    pub(super) fn open(root: HKEY, path: &str) -> Option<Key> {
         let w = wide(path);
         let mut h: HKEY = std::ptr::null_mut();
         // SAFETY: путь NUL-терминирован; хэндл закрывается в Drop.
@@ -41,7 +45,7 @@ impl Key {
 
     /// Ключ для записи. `create` — создать, если его нет (ключи `StartupApproved`
     /// появляются только после первого выключения в Диспетчере задач).
-    fn open_write(root: HKEY, path: &str, create: bool) -> io::Result<Key> {
+    pub(super) fn open_write(root: HKEY, path: &str, create: bool) -> io::Result<Key> {
         let w = wide(path);
         let mut h: HKEY = std::ptr::null_mut();
         let access = KEY_SET_VALUE | KEY_QUERY_VALUE | KEY_WOW64_64KEY;
@@ -56,7 +60,7 @@ impl Key {
         if rc == ERROR_SUCCESS { Ok(Key(h)) } else { Err(code_error(rc)) }
     }
 
-    fn set_binary(&self, value: &str, data: &[u8]) -> io::Result<()> {
+    pub(super) fn set_binary(&self, value: &str, data: &[u8]) -> io::Result<()> {
         let w = wide(value);
         // SAFETY: имя NUL-терминировано, данные и длина передаются явно.
         let rc = unsafe { RegSetValueExW(self.0, w.as_ptr(), 0, REG_BINARY, data.as_ptr(), data.len() as u32) };
@@ -89,7 +93,7 @@ impl Key {
     }
 
     /// Строковые значения (REG_SZ / REG_EXPAND_SZ) ключа.
-    fn string_values(&self) -> Vec<(String, String)> {
+    pub(super) fn string_values(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         let mut name = vec![0u16; 16_384];
         let mut data = vec![0u8; 8 * 1024];
@@ -144,7 +148,7 @@ impl Key {
         }
     }
 
-    fn dword(&self, value: &str) -> Option<u32> {
+    pub(super) fn dword(&self, value: &str) -> Option<u32> {
         match self.raw(value)? {
             (REG_DWORD, buf) if buf.len() >= 4 => Some(u32::from_le_bytes(buf[..4].try_into().ok()?)),
             _ => None,

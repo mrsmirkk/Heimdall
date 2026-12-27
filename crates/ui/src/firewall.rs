@@ -2,10 +2,12 @@
 //!
 //! Читать его может любой, а менять — только администратор. Интерфейс работает без таких
 //! прав, поэтому на каждое изменение запускает себя с запросом UAC: `--firewall public off`.
-//! Повышенный процесс меняет одну настройку и сразу завершается. Служба здесь намеренно не
+//! Повышенный процесс выполняет одно действие ([`Request`]) и сразу завершается. Служба здесь намеренно не
 //! участвует: иначе любая программа пользователя могла бы попросить её выключить защиту.
 //!
 //! Правила самого Heimdall живут в WFP и от этих настроек не зависят.
+
+pub mod apps;
 
 use heimdall_core::i18n::t;
 use heimdall_core::tr;
@@ -14,7 +16,7 @@ use heimdall_core::tr;
 pub const WORKER_ARG: &str = "--firewall";
 
 /// Профиль сети, как его называет Windows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Profile {
     Domain,
     Private,
@@ -48,6 +50,10 @@ impl Profile {
             Profile::Public => "public",
         }
     }
+
+    fn from_arg(arg: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.arg() == arg)
+    }
 }
 
 /// Одно изменение настроек профиля.
@@ -70,14 +76,57 @@ impl Change {
         }
     }
 
-    /// Сообщение после удачного изменения.
-    pub fn done(self, p: Profile) -> String {
+    fn done(self, p: Profile) -> String {
         let title = p.title();
         match self {
             Change::Enabled(true) => tr!("{title}: брандмауэр включён", "{title}: firewall is on"),
             Change::Enabled(false) => tr!("{title}: брандмауэр выключен", "{title}: firewall is off"),
             Change::BlockInbound(true) => tr!("{title}: все входящие подключения блокируются", "{title}: all incoming connections are blocked"),
             Change::BlockInbound(false) => tr!("{title}: входящие подключения — по правилам Windows", "{title}: incoming connections follow the Windows rules"),
+        }
+    }
+}
+
+/// Одно действие с брандмауэром, для которого нужны права администратора.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    Profile(Profile, Change),
+    /// Открыть или закрыть программе входящие подключения в одной сети.
+    App { path: std::path::PathBuf, network: Profile, allow: bool },
+    /// Удалить разрешения программ, которых больше нет на диске.
+    RemoveMissing,
+}
+
+const APP_ARG: &str = "app";
+const REMOVE_MISSING_ARG: &str = "remove-missing";
+
+impl Request {
+    /// Аргументы повышенного процесса. `None` — путь нельзя передать без искажений.
+    fn command_line(&self) -> Option<String> {
+        Some(match self {
+            Request::Profile(p, c) => format!("{WORKER_ARG} {} {}", p.arg(), c.arg()),
+            Request::App { path, network, allow } => {
+                let path = path.to_str().filter(|p| !p.contains('"') && !p.ends_with('\\'))?;
+                format!("{WORKER_ARG} {APP_ARG} {} {} \"{path}\"", network.arg(), if *allow { "allow" } else { "deny" })
+            }
+            Request::RemoveMissing => format!("{WORKER_ARG} {REMOVE_MISSING_ARG}"),
+        })
+    }
+
+    /// Сообщение после удачного изменения.
+    pub fn done(&self) -> String {
+        match self {
+            Request::Profile(p, c) => c.done(*p),
+            Request::App { path, network, allow } => {
+                let network = network.title();
+                let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                if *allow {
+                    tr!("{network}: программе {name} разрешены входящие подключения", "{network}: {name} may accept incoming connections")
+                } else {
+                    tr!("{network}: программе {name} закрыты входящие подключения", "{network}: {name} can no longer accept incoming connections")
+                }
+            }
+            Request::RemoveMissing => t("Правила удалённых программ убраны", "Rules of deleted programs are removed").into(),
         }
     }
 }
@@ -90,33 +139,43 @@ mod code {
     pub const NOT_ELEVATED: i32 = 3;
     /// Записано, но действует групповая политика.
     pub const POLICY: i32 = 4;
+    /// Подходящих правил уже нет.
+    pub const NOTHING: i32 = 5;
 }
 
-fn parse(args: &[String]) -> Option<(Profile, Change)> {
-    let [profile, change] = args else { return None };
-    Some((Profile::ALL.into_iter().find(|p| p.arg() == profile)?, Change::ALL.into_iter().find(|c| c.arg() == change)?))
+fn parse(args: &[String]) -> Option<Request> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        [REMOVE_MISSING_ARG] => Some(Request::RemoveMissing),
+        [APP_ARG, network, word @ ("allow" | "deny"), path] if !path.is_empty() => {
+            Some(Request::App { path: path.into(), network: Profile::from_arg(network)?, allow: word == "allow" })
+        }
+        [profile, change] => Some(Request::Profile(Profile::from_arg(profile)?, Change::ALL.into_iter().find(|c| c.arg() == change)?)),
+        _ => None,
+    }
 }
 
 /// Повышенный процесс: `args` — то, что стоит после [`WORKER_ARG`].
 #[cfg(windows)]
 pub fn worker(args: &[String]) -> i32 {
-    let Some((profile, change)) = parse(args) else { return code::USAGE };
+    let Some(request) = parse(args) else { return code::USAGE };
     if !crate::setup::win::is_elevated() {
         return code::NOT_ELEVATED;
     }
-    apply(profile, change)
+    apply(&request)
 }
 
-/// Меняет настройку, при необходимости через запрос UAC. Ждёт ответа пользователя,
+/// Выполняет действие, при необходимости через запрос UAC. Ждёт ответа пользователя,
 /// поэтому вызывается из фонового потока. `Ok(false)` — пользователь отказался.
 #[cfg(windows)]
-pub fn change(profile: Profile, change: Change) -> Result<bool, String> {
+pub fn run(request: &Request) -> Result<bool, String> {
     use crate::setup::win::{Elevated, is_elevated, run_elevated};
     let code = if is_elevated() {
-        apply(profile, change)
+        apply(request)
     } else {
+        let args = request.command_line().ok_or_else(|| t("Путь программы содержит недопустимые символы", "The program path contains invalid characters").to_owned())?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        match run_elevated(&exe, &format!("{WORKER_ARG} {} {}", profile.arg(), change.arg())) {
+        match run_elevated(&exe, &args) {
             Ok(Elevated::Exited(c)) => c as i32,
             Ok(Elevated::Cancelled) => return Ok(false),
             Err(e) => return Err(tr!("Windows не запустила изменение с правами администратора: {e}", "Windows did not start the change with administrator rights: {e}")),
@@ -126,12 +185,13 @@ pub fn change(profile: Profile, change: Change) -> Result<bool, String> {
         code::OK => Ok(true),
         code::NOT_ELEVATED => Err(t("Нужны права администратора", "Administrator rights are required").into()),
         code::POLICY => Err(t("Брандмауэром управляет политика организации: изменение не подействует", "The firewall is managed by your organization's policy: the change has no effect").into()),
+        code::NOTHING => Err(t("Таких правил уже нет: список обновлён", "Those rules no longer exist: the list has been updated").into()),
         _ => Err(t("Windows не приняла изменение: служба брандмауэра остановлена или его заменяет другой сетевой экран", "Windows did not accept the change: the firewall service is stopped or replaced by another firewall").into()),
     }
 }
 
 #[cfg(not(windows))]
-pub fn change(_: Profile, _: Change) -> Result<bool, String> {
+pub fn run(_: &Request) -> Result<bool, String> {
     Err(t("Недоступно в этой системе", "Not available on this system").into())
 }
 
@@ -232,9 +292,24 @@ pub fn query() -> Option<FirewallState> {
     .ok()
 }
 
-/// Меняет настройку этим же процессом и перечитывает её: код из [`code`].
+/// Выполняет действие этим же процессом: код из [`code`].
 #[cfg(windows)]
-fn apply(profile: Profile, change: Change) -> i32 {
+fn apply(request: &Request) -> i32 {
+    let changed = match request {
+        Request::Profile(p, c) => return apply_profile(*p, *c),
+        Request::App { path, network, allow } => with_policy(|policy| apps::allow(policy, &path.to_string_lossy(), *network, *allow)),
+        Request::RemoveMissing => with_policy(apps::remove_missing),
+    };
+    match changed {
+        Ok(0) => code::NOTHING,
+        Ok(_) => code::OK,
+        Err(_) => code::FAILED,
+    }
+}
+
+/// Меняет настройку профиля и перечитывает её.
+#[cfg(windows)]
+fn apply_profile(profile: Profile, change: Change) -> i32 {
     use windows::Win32::NetworkManagement::WindowsFirewall::{NET_FW_MODIFY_STATE_GP_OVERRIDE, NET_FW_PROFILE_TYPE2};
     let kind = NET_FW_PROFILE_TYPE2(profile.bit());
     let result = with_policy(|policy| {
@@ -274,12 +349,22 @@ mod tests {
         let args = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
         for p in Profile::ALL {
             for c in Change::ALL {
-                assert_eq!(parse(&args(&format!("{} {}", p.arg(), c.arg()))), Some((p, c)));
+                assert_eq!(parse(&args(&format!("{} {}", p.arg(), c.arg()))), Some(Request::Profile(p, c)));
             }
         }
-        for bad in ["", "public", "public offf", "all off", "public off extra", r"C:\x off"] {
+        assert_eq!(parse(&args("remove-missing")), Some(Request::RemoveMissing));
+        assert_eq!(parse(&args(r"app public deny C:\x.exe")), Some(Request::App { path: r"C:\x.exe".into(), network: Profile::Public, allow: false }));
+        for bad in ["", "public", "public offf", "all off", "public off extra", r"C:\x off", "app", "app deny", r"app deny C:\x.exe", r"app public off C:\x.exe", r"app all deny C:\x.exe", r"app public deny C:\x.exe extra", "remove-missing now"] {
             assert_eq!(parse(&args(bad)), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_path_cannot_add_arguments() {
+        let app = |p: &str| Request::App { path: p.into(), network: Profile::Private, allow: true }.command_line();
+        assert_eq!(app(r"C:\My Apps\x.exe").unwrap(), r#"--firewall app private allow "C:\My Apps\x.exe""#);
+        assert_eq!(app(r#"C:\x.exe" off "#), None);
+        assert_eq!(app(r"C:\folder\"), None);
     }
 
     /// Без прав администратора ничего не меняется. Меняем на то, что и так стоит:
@@ -293,7 +378,7 @@ mod tests {
         let Some(before) = query() else { return };
         let same = Change::Enabled(before.enabled(Profile::Domain));
         assert_eq!(worker(&["domain".into(), same.arg().into()]), code::NOT_ELEVATED);
-        assert_ne!(apply(Profile::Domain, same), code::OK, "Windows сама не пускает без прав");
+        assert_ne!(apply(&Request::Profile(Profile::Domain, same)), code::OK, "Windows сама не пускает без прав");
         assert_eq!(query(), Some(before));
     }
 

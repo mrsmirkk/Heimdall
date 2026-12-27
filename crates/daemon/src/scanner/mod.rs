@@ -1379,6 +1379,15 @@ impl ScanService {
         Ok(report)
     }
 
+    /// Подписи нескольких программ, в том же порядке.
+    pub async fn signatures(&self, client: &ClientIdentity, paths: Vec<PathBuf>) -> Result<Vec<SignatureStatus>, IpcError> {
+        let token = client.token.clone().ok_or(IpcError::PermissionDenied { required: heimdall_core::ipc::Privilege::User })?;
+        if paths.len() > heimdall_core::ipc::MAX_SIGNATURE_PATHS {
+            return Err(IpcError::BadRequest(t("слишком много файлов в одном запросе", "too many files in one request").into()));
+        }
+        tokio::task::spawn_blocking(move || signatures_as(&token, &paths)).await.map_err(|e| IpcError::Internal(e.to_string()))
+    }
+
     /// Структура файла для инспектора: читается от имени клиента, как и при проверке.
     pub async fn inspect(&self, client: &ClientIdentity, path: PathBuf) -> Result<FileInspection, IpcError> {
         let token = client.token.clone().ok_or(IpcError::PermissionDenied { required: heimdall_core::ipc::Privilege::User })?;
@@ -1558,6 +1567,33 @@ fn user_profiles(_: Option<&str>) -> Vec<PathBuf> {
     Vec::new()
 }
 
+/// Проверяет подписи файлов от имени клиента.
+fn signatures_as(token: &crate::ipc::ClientToken, paths: &[PathBuf]) -> Vec<SignatureStatus> {
+    /// Проверка читает файл целиком: больше потоков только мешали бы работе диска.
+    const THREADS: usize = 4;
+    let check = |path: &PathBuf| {
+        check_path(path).ok()?;
+        // Файл, который клиенту не открыть, — «не проверено», а не «подпись неверна».
+        token.run_as(|| std::fs::File::open(path).is_ok().then(|| signature_of(path))).ok()?
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(vec![SignatureStatus::Unknown; paths.len()]);
+    std::thread::scope(|s| {
+        for _ in 0..THREADS.min(paths.len()) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(path) = paths.get(i) else { break };
+                    if let Some(status) = check(path) {
+                        results.lock().unwrap_or_else(|e| e.into_inner())[i] = status;
+                    }
+                }
+            });
+        }
+    });
+    results.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(windows)]
 fn signature_of(path: &Path) -> SignatureStatus {
     crate::win::signature::verify(path)
@@ -1648,6 +1684,21 @@ mod tests {
 
     fn hit(name: &str) -> ModuleVerdict {
         ModuleVerdict::Detected { name: name.into(), details: vec![] }
+    }
+
+    /// Ответ идёт в порядке запроса, а недоступный файл не выдаётся за неподписанный.
+    #[cfg(windows)]
+    #[test]
+    fn signatures_come_back_in_order() {
+        let token = crate::ipc::ClientToken::low_for_tests().unwrap();
+        let system = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
+        let mut paths = vec![system.join("no-such-program.exe"), PathBuf::from("relative.exe")];
+        paths.extend(["svchost.exe", "notepad.exe", "cmd.exe", "services.exe", "lsass.exe"].map(|n| system.join(n)));
+        let got = signatures_as(&token, &paths);
+        assert_eq!(got.len(), paths.len());
+        assert_eq!(got[..2], [SignatureStatus::Unknown, SignatureStatus::Unknown]);
+        assert!(got[2..].iter().all(|s| matches!(s, SignatureStatus::Valid { signer } if signer.starts_with("Microsoft"))), "{got:?}");
+        assert!(signatures_as(&token, &[]).is_empty());
     }
 
     #[test]

@@ -606,36 +606,89 @@ impl Tour<'_> {
     /// Вкладка «Брандмауэр Windows»: состояния, вопрос, размеры и светлая тема. Включать и
     /// менять ничего не нажимаем: за переключателями настоящий брандмауэр компьютера.
     async fn firewall(&mut self) {
-        use crate::firewall::{Change, FirewallState, Profile};
+        use crate::firewall::{Change, FirewallState, Profile, Request};
         use crate::views::network::Tab;
-        self.state(|s| s.screen = Screen::Network);
+        // Событие о чужом изменении: кнопка ведёт к плиткам сетей.
+        let first = self.state(|s| {
+            s.screen = Screen::Events;
+            s.selected_alert.replace(s.alerts[3].id)
+        });
+        self.wait(400).await;
+        self.shot("fw-event").await;
+        self.size(720.0, 620.0).await;
+        self.shot("fw-event-s").await;
+        self.size(1180.0, 760.0).await;
+        self.state(|s| (s.selected_alert, s.screen) = (first, Screen::Network));
         self.shot("fw-connections").await;
         self.window.update(self.cx, |v, _, cx| { v.network_tab = Tab::Firewall; cx.notify(); }).expect("окно открыто");
         self.wait(500).await;
         self.shot("fw").await;
-        self.state(|s| s.firewall = Some(Some(FirewallState::sample().with(Profile::Private, Change::Enabled(false)))));
-        self.state(|s| s.firewall_pending = Some(Profile::Public));
+        // Плитка общедоступной сети ведёт на её страницу.
+        self.click(1000.0, 400.0);
         self.wait(500).await;
-        self.shot("fw-off-pending").await;
-        self.state(|s| (s.firewall_pending, s.ui_config.theme.mode) = (None, ThemeMode::Light));
-        self.window.update(self.cx, |v, _, _| v.confirm = Some(Confirm::FirewallOff { profile: Profile::Public })).expect("окно открыто");
+        assert_eq!(self.state(|s| s.screen), Screen::Firewall(Profile::Public), "плитка не открыла страницу");
+        self.shot("fw-page-public").await;
+        self.state(|s| {
+            s.screen = Screen::Firewall(Profile::Private);
+            s.firewall = Some(Some(FirewallState::sample().with(Profile::Private, Change::Enabled(false))));
+            s.firewall_pending = Some(Request::Profile(Profile::Private, Change::Enabled(true)));
+        });
+        self.wait(500).await;
+        self.shot("fw-page-off-pending").await;
+        self.state(|s| (s.firewall_pending, s.screen, s.ui_config.theme.mode) = (None, Screen::Network, ThemeMode::Light));
+        self.wait(500).await;
+        self.shot("fw-light").await;
+        self.state(|s| (s.firewall, s.screen) = (Some(Some(FirewallState::sample())), Screen::Firewall(Profile::Private)));
+        self.wait(500).await;
+        self.shot("fw-page-light").await;
+        self.window.update(self.cx, |v, _, _| v.confirm = Some(Confirm::FirewallOff { profile: Profile::Private })).expect("окно открыто");
         self.wait(900).await;
         self.shot("fw-question").await;
         self.window.update(self.cx, |v, _, _| v.confirm = None).expect("окно открыто");
+        self.state(|s| (s.firewall, s.screen, s.ui_config.theme.mode) = (Some(None), Screen::Network, ThemeMode::Dark));
         self.wait(700).await;
-        self.shot("fw-light").await;
-        self.state(|s| (s.firewall, s.ui_config.theme.mode) = (Some(None), ThemeMode::Dark));
-        self.wait(300).await;
         self.shot("fw-unavailable").await;
         self.state(|s| s.firewall = Some(Some(FirewallState::sample())));
         for (w, h, name) in [(720.0, 520.0, "s"), (980.0, 640.0, "m"), (1900.0, 1000.0, "l")] {
             self.size(w, h).await;
             self.shot(&format!("fw-{name}")).await;
+            self.state(|s| s.screen = Screen::Firewall(Profile::Private));
+            self.wait(300).await;
+            self.shot(&format!("fw-page-{name}")).await;
+            self.wheel(w * 0.6, h - 60.0, 2000.0);
+            self.shot(&format!("fw-page-{name}-end")).await;
+            self.state(|s| s.screen = Screen::Network);
         }
         self.size(1180.0, 760.0).await;
         self.state(|s| s.ui_config.glass = GlassMode::Off);
         self.shot("fw-solid").await;
+        self.state(|s| s.screen = Screen::Firewall(Profile::Private));
+        self.wait(300).await;
+        self.shot("fw-page-solid").await;
         self.state(|s| s.ui_config.glass = GlassMode::Clear);
+        // Список развёрнут, одна программа ждёт ответа на запрос прав.
+        self.window.update(self.cx, |v, _, _| v.firewall_closed_shown = true).expect("окно открыто");
+        self.state(|s| {
+            let app = s.firewall_apps.as_ref().and_then(|l| l.apps.iter().find(|a| a.name() == "game.exe")).expect("пример").path.clone();
+            s.firewall_pending = Some(Request::App { path: app, network: Profile::Private, allow: false });
+        });
+        self.wait(500).await;
+        self.shot("fw-page-all").await;
+        self.wheel(800.0, 700.0, 2000.0);
+        self.shot("fw-page-all-end").await;
+        self.state(|s| (s.firewall_pending, s.screen) = (None, Screen::Network));
+        self.window.update(self.cx, |v, _, _| (v.confirm, v.firewall_closed_shown) = (Some(Confirm::FirewallRemoveMissing { programs: 6 }), false)).expect("окно открыто");
+        self.wait(900).await;
+        self.shot("fw-leftovers").await;
+        self.window.update(self.cx, |v, _, _| v.confirm = None).expect("окно открыто");
+        self.state(|s| {
+            s.firewall_signatures.clear();
+            s.screen = Screen::Firewall(Profile::Public);
+        });
+        self.wait(700).await;
+        self.shot("fw-page-loading").await;
+        self.state(firewall_apps);
+        self.state(|s| s.screen = Screen::Network);
         self.window.update(self.cx, |v, _, _| v.network_tab = Tab::Connections).expect("окно открыто");
     }
 
@@ -902,6 +955,37 @@ fn job(state: ScanJobState, scanned: u64) -> ScanJobStatus {
     }
 }
 
+/// Выдуманные программы брандмауэра с подписями.
+fn firewall_apps(s: &mut AppState) {
+    use crate::firewall::Profile::{Domain, Private, Public};
+    use crate::firewall::apps::{FirewallApp, FirewallApps, Presence};
+    let signed = |who: &str| SignatureStatus::Valid { signer: who.into() };
+    let all = [Domain, Private, Public];
+    let present = [
+        (r"C:\Program Files\Example\browser.exe", &all[1..], signed("Example Software Ltd.")),
+        (r"C:\Program Files\Sample Media\cast.exe", &all[..], signed("Sample Media GmbH")),
+        (r"C:\Users\user\AppData\Local\Programs\chat\chat.exe", &all[2..], signed("Example Software Ltd.")),
+        (r"D:\Games\Sample Game\game.exe", &all[..], SignatureStatus::Unsigned),
+        (r"C:\Users\user\AppData\Local\Temp\updater.exe", &all[2..], SignatureStatus::Unsigned),
+        (r"C:\Program Files\Example\launcher.exe", &all[..0], signed("Example Software Ltd.")),
+        (r"C:\Tools\old-player.exe", &all[1..2], SignatureStatus::Invalid { reason: format!("{} (0x800B0101)", t("сертификат просрочен", "certificate expired")) }),
+        (r"C:\Program Files\Sample Media\player.exe", &all[1..2], signed("Sample Media GmbH")),
+        (r"C:\Program Files\Example\sync.exe", &all[..], signed("Example Software Ltd.")),
+        (r"D:\Tools\torrent.exe", &all[2..], SignatureStatus::Unsigned),
+        (r"C:\Program Files\Sample Media\visualizer.exe", &all[1..2], signed("Sample Media GmbH")),
+    ];
+    let mut apps = Vec::new();
+    for (path, networks, signature) in present {
+        s.firewall_signatures.insert((path.into(), None), signature);
+        apps.push(FirewallApp::sample(path, networks, Presence::Present));
+    }
+    for i in 0..6 {
+        let name = ["webview.exe", "webview.exe", "webview.exe", "old-game.exe", "editor.exe", "webview.exe"][i];
+        apps.push(FirewallApp::sample(&format!(r"C:\Old\{i}\{name}"), &all, Presence::Missing));
+    }
+    s.firewall_apps = Some(FirewallApps { apps });
+}
+
 fn process(pid: u32, name: &str, signer: Option<&str>, cpu: f32, mb: u64, connections: u32, risk: u32) -> ProcessRow {
     let mut info = ProcessInfo::new(pid, name);
     info.exe_path = Some(format!(r"C:\Program Files\{}\{name}", name.trim_end_matches(".exe")).into());
@@ -1009,6 +1093,17 @@ fn sample() -> AppState {
         alert(Severity::Warning, AlertKind::MaliciousConnection, t("updater.exe соединяется с адресом из списка угроз", "updater.exe connects to an address on a threat list"), t("198.51.100.7:3333 · список «Feodo Tracker»", "198.51.100.7:3333 · Feodo Tracker list"), 3, false),
         alert(Severity::Warning, AlertKind::AutorunChanged, t("Новая программа в автозагрузке", "New program at startup"), t("ExampleSync добавлена в HKCU\\…\\Run", "ExampleSync was added to HKCU\\…\\Run"), 48, false),
         alert(Severity::Critical, AlertKind::YaraMatch, t("Файл помещён в карантин", "File moved to quarantine"), r"C:\Users\user\Downloads\setup_free.exe", 130, true),
+        alert(
+            Severity::Warning,
+            AlertKind::Firewall,
+            t("Программе открыт доступ из сети: helper.exe", "A program can now accept incoming connections: helper.exe"),
+            t(
+                "C:\\Users\\user\\AppData\\Local\\Temp\\helper.exe\nСети: все. Файл: без подписи\nКто изменил: C:\\Users\\user\\Downloads\\setup.exe\nЕсли вы этого не ожидали, закройте доступ на странице сети.",
+                "C:\\Users\\user\\AppData\\Local\\Temp\\helper.exe\nNetworks: all. File: unsigned\nChanged by: C:\\Users\\user\\Downloads\\setup.exe\nIf you did not expect this, remove the access on the network page.",
+            ),
+            160,
+            true,
+        ),
         alert(Severity::Info, AlertKind::FeedUpdate, t("Базы обновлены", "Databases updated"), t("Добавлено 312 записей", "312 entries added"), 200, true),
         alert(Severity::Info, AlertKind::DeviceHealth, t("Диск в порядке", "The disk is healthy"), t("Ресурс 97 %, 41 °C", "97% life left, 41 °C"), 700, true),
         alert(Severity::Warning, AlertKind::SelfProtection, t("Попытка остановить службу", "Attempt to stop the service"), t("Запрос отклонён", "The request was denied"), 1500, true),
@@ -1038,6 +1133,8 @@ fn sample() -> AppState {
     s.connections.extend((0..14).map(|i| connection(1200 + (i % 8) * 164, &format!("203.0.113.{}", 60 + i), 443, Some("example.org"))));
     s.rules = vec![FirewallRuleInfo { remote: "198.51.100.0".parse().expect("адрес"), prefix: 24, app: None, origin: FirewallRuleOrigin::User, active: true, created_at: ago(90) }];
     s.firewall = Some(Some(crate::firewall::FirewallState::sample()));
+    firewall_apps(&mut s);
+    s.freeze_firewall();
 
     s.baseline = vec![BaselineDiff::Added { entry: autorun("ExampleSync", 0, None, false, false).entry, detected_at: ago(48) }];
     let mut items = vec![autorun("ExampleSync", 0, None, false, false), autorun("OldTool", 2, None, false, true)];

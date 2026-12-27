@@ -384,6 +384,7 @@ pub async fn dispatch(
         ClientRequest::InspectFile { path } => {
             Ok(ResponseBody::Inspection(Box::new(state.scanner.inspect(client, path).await?)))
         }
+        ClientRequest::CheckSignatures { paths } => Ok(ResponseBody::Signatures(state.scanner.signatures(client, paths).await?)),
         ClientRequest::StartScan { target } => {
             Ok(ResponseBody::ScanJob(Some(Box::new(state.scanner.start(client, target).await?))))
         }

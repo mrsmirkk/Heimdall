@@ -36,6 +36,8 @@ pub enum AlertKind {
     DeviceHealth,
     /// Самозащита Heimdall: попытки остановить службу, изменить её или файлы программы.
     SelfProtection,
+    /// Брандмауэр Windows ослабили или программе открыли доступ из сети.
+    Firewall,
     Other,
 }
 

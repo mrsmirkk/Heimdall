@@ -28,9 +28,11 @@ telemetry, no account. It explains what it found and why, and leaves the decisio
   with a baseline, so a new entry is noticed. An ordinary update signed by the same publisher is
   accepted silently.
 - **Controls the network.** Shows connections by process, turns Windows Firewall on or off for
-  domain, private and public networks, and blocks an address, a subnet or a program through the
-  Windows Filtering Platform. Command-and-control addresses from the threat
-  lists are blocked automatically.
+  domain, private and public networks, shows which programs may accept incoming connections
+  on each of them, and blocks an address, a subnet or a program through the Windows Filtering
+  Platform. Command-and-control addresses from the threat lists are blocked automatically.
+- **Guards the firewall.** Tells you when something turns Windows Firewall off or opens access
+  for a program, and which program did it. Updates and your own changes stay quiet.
 - **Quarantines safely.** Files are stored encrypted and can be restored.
 - **Checks device health.** Battery wear, disk SMART data, faulty devices and kernel protection.
 

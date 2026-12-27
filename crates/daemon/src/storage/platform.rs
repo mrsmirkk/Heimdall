@@ -114,6 +114,19 @@ impl Storage {
         .await
     }
 
+    /// Последнее состояние брандмауэра Windows (MessagePack).
+    pub async fn firewall_watch(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        self.call(|c| Ok(c.query_row("SELECT state FROM firewall_watch WHERE id = 1", [], |r| r.get(0)).optional()?)).await
+    }
+
+    pub async fn set_firewall_watch(&self, state: Vec<u8>) -> anyhow::Result<()> {
+        self.call(move |c| {
+            c.execute("INSERT OR REPLACE INTO firewall_watch (id, state) VALUES (1, ?1)", [state])?;
+            Ok(())
+        })
+        .await
+    }
+
     // ───────────── Baseline ─────────────
 
     pub async fn active_baseline(&self) -> anyhow::Result<Option<StoredBaseline>> {

@@ -11,6 +11,7 @@ use heimdall_core::scoring::RiskLevel;
 use heimdall_core::tr;
 
 use super::{Confirm, MainView, processes};
+use crate::firewall::{Change, Request};
 use crate::app::AppState;
 use crate::format;
 use crate::glass::{self, Pane, Spring, Tuning, rubber_band};
@@ -144,6 +145,15 @@ fn text(q: &Confirm, state: &AppState) -> Text {
              компьютере. Блокировки самого Heimdall продолжат работать. Windows спросит права администратора.", "Windows will stop filtering incoming connections on these networks, and other devices will be able to reach programs on this computer. Heimdall's own blocks keep working. Windows will ask for administrator rights.")
                 .into(),
             t("Выключить", "Turn off"),
+        ),
+        Confirm::FirewallRemoveMissing { programs } => danger(
+            Icon::Trash,
+            t("Убрать лишние правила?", "Remove leftover rules?"),
+            Some(tr!("Удалённых программ: {programs}", "Deleted programs: {programs}")),
+            t("Из брандмауэра Windows будут удалены разрешения программ, которых больше нет на диске. Вернуть их нельзя, но \
+             если установить программу снова, она спросит разрешение заново. Windows спросит права администратора.", "Permissions of programs that are no longer on the disk will be deleted from Windows Firewall. They cannot be restored, but a program will ask again if you reinstall it. Windows will ask for administrator rights.")
+                .into(),
+            t("Убрать правила", "Remove rules"),
         ),
         Confirm::DeleteFeed { name, .. } => danger(
             Icon::Trash,
@@ -357,7 +367,8 @@ impl MainView {
             Confirm::AcceptBaseline { .. } => s.accept_baseline(cx),
             Confirm::DeleteAutorun { entry } => s.edit_autorun(&entry, heimdall_core::AutorunAction::Delete, cx),
             Confirm::BlockApp { path, .. } => s.block_app(path, cx),
-            Confirm::FirewallOff { profile } => s.change_firewall(profile, crate::firewall::Change::Enabled(false), cx),
+            Confirm::FirewallOff { profile } => s.change_firewall(Request::Profile(profile, Change::Enabled(false)), cx),
+            Confirm::FirewallRemoveMissing { .. } => s.change_firewall(Request::RemoveMissing, cx),
             Confirm::DeleteFeed { id, .. } => s.remove_feed(id, cx),
             Confirm::Quarantine { path, alert_id } => s.quarantine_file(path, alert_id, cx),
             Confirm::Restore { id, .. } => s.restore_quarantine(id, cx),
