@@ -32,16 +32,16 @@ demos/      отдельные пробные окна, в сборку прог
 
 Нужна 64-разрядная Windows; Heimdall разрабатывается и проверяется на Windows 11.
 
-1. Скачайте `heimdall-setup-0.1.1.exe` из [последнего выпуска](../../releases/latest).
+1. Скачайте `heimdall-setup-0.1.2.exe` из [последнего выпуска](../../releases/latest).
 2. Запустите его и подтвердите запрос прав администратора. Установщик пока не подписан,
    поэтому Windows может предупредить о неизвестном издателе: «Подробнее» → «Выполнить в любом
    случае».
 3. Если у вас есть ключ [abuse.ch](https://auth.abuse.ch/), введите его в «Настройках».
 
-Рядом с установщиком лежит `heimdall-setup-0.1.1.exe.sha256`. С ним можно сверить скачанный файл:
+Рядом с установщиком лежит `heimdall-setup-0.1.2.exe.sha256`. С ним можно сверить скачанный файл:
 
 ```powershell
-Get-FileHash .\heimdall-setup-0.1.1.exe
+Get-FileHash .\heimdall-setup-0.1.2.exe
 ```
 
 Дистрибутив — один файл, Visual C++ Redistributable не нужен. Установщик — это сам `heimdall.exe`
@@ -118,7 +118,7 @@ Get-FileHash .\heimdall-setup-0.1.1.exe
 развёртывания скриптом (код возврата — итог, `1` — нужна перезагрузка):
 
 ```powershell
-heimdall-setup-0.1.1.exe --quiet [--no-autostart] [--no-shortcut]
+heimdall-setup-0.1.2.exe --quiet [--no-autostart] [--no-shortcut]
 ```
 
 ```powershell

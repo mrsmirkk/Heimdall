@@ -146,7 +146,7 @@ impl Tour<'_> {
         self.shot("b-scan").await;
         self.state(|s| (s.scan_job, s.connection) = (None, Connection::Offline));
         self.shot("b-offline").await;
-        self.state(|s| s.connection = Connection::Online { daemon_version: "0.1.0".into() });
+        self.state(|s| s.connection = Connection::Online { daemon_version: heimdall_core::CORE_VERSION.into() });
 
         self.state(|s| s.screen = Screen::Events);
         self.wait(350).await;
@@ -731,7 +731,14 @@ impl Tour<'_> {
         self.size(1280.0, 800.0).await;
         self.point_at(700.0, 4.0);
         self.state(|s| s.scan_job = Some(job(ScanJobState::Completed, 98_000)));
-        for (screen, name) in [(Screen::Protection, "protection"), (Screen::Scanner, "scanner"), (Screen::Events, "events")] {
+        let pages = [
+            (Screen::Protection, "protection"),
+            (Screen::Scanner, "scanner"),
+            (Screen::Events, "events"),
+            (Screen::Firewall(crate::firewall::Profile::Private), "firewall"),
+            (Screen::Health, "health"),
+        ];
+        for (screen, name) in pages {
             self.state(|s| s.screen = screen);
             self.wait(900).await;
             let image = self.picture();
@@ -1061,10 +1068,10 @@ fn autorun(name: &str, class: usize, signer: Option<&str>, disabled: bool, missi
 
 fn sample() -> AppState {
     let mut s = AppState::offline(UiConfig::default(), ThemeRegistry::default());
-    s.connection = Connection::Online { daemon_version: "0.1.0".into() };
+    s.connection = Connection::Online { daemon_version: heimdall_core::CORE_VERSION.into() };
     let config = DaemonConfig::default();
     s.status = Some(DaemonStatus {
-        daemon_version: "0.1.0".into(),
+        daemon_version: heimdall_core::CORE_VERSION.into(),
         protection_active: true,
         started_at: ago(600),
         resources: DaemonResourceUsage { cpu_percent: 0.4, memory_bytes: 96 << 20, disk_bytes: 210 << 20 },

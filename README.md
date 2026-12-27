@@ -7,7 +7,7 @@ telemetry, no account. It explains what it found and why, and leaves the decisio
 
 ![Heimdall home page](docs/screenshots/home.jpg)
 
-> **Early version (0.1.1).** Heimdall has not been tested by independent labs, and its
+> **Early version (0.1.2).** Heimdall has not been tested by independent labs, and its
 > installer is not signed yet. Use it next to Microsoft Defender, not instead of it: Heimdall
 > does not turn Defender off.
 
@@ -40,6 +40,7 @@ telemetry, no account. It explains what it found and why, and leaves the decisio
 |---|---|
 | ![Threat protection](docs/screenshots/protection.jpg) | ![Scanner](docs/screenshots/scanner.jpg) |
 | ![Processes with a risk score](docs/screenshots/processes.jpg) | ![Events](docs/screenshots/events.jpg) |
+| ![Windows Firewall settings of one network](docs/screenshots/firewall.jpg) | ![Device health](docs/screenshots/health.jpg) |
 
 Thirteen color themes, each dark and light, plus your own in
 [TOML or JSON](docs/custom-theme.example.toml). The interface is in English and Russian and
@@ -78,16 +79,16 @@ things only:
 
 You need 64-bit Windows. Heimdall is developed and tested on Windows 11.
 
-1. Download `heimdall-setup-0.1.1.exe` from the [latest release](../../releases/latest).
+1. Download `heimdall-setup-0.1.2.exe` from the [latest release](../../releases/latest).
 2. Run it and confirm the administrator prompt. The installer is not signed yet, so Windows may
    warn you about an unknown publisher: choose **More info**, then **Run anyway**.
 3. Open Heimdall and add your [abuse.ch](https://auth.abuse.ch/) key in Settings, if you have one.
 
 To make sure the file is the one that was published, compare its SHA-256 with the
-`heimdall-setup-0.1.1.exe.sha256` file from the same release:
+`heimdall-setup-0.1.2.exe.sha256` file from the same release:
 
 ```powershell
-Get-FileHash .\heimdall-setup-0.1.1.exe
+Get-FileHash .\heimdall-setup-0.1.2.exe
 ```
 
 To update, run the newer installer. To remove Heimdall, use Windows Settings; quarantine and
@@ -96,7 +97,7 @@ settings in `C:\ProgramData\Heimdall` are kept unless you choose to delete them.
 Without a window, for example from a script run as administrator:
 
 ```powershell
-.\heimdall-setup-0.1.1.exe --quiet [--no-autostart] [--no-shortcut]
+.\heimdall-setup-0.1.2.exe --quiet [--no-autostart] [--no-shortcut]
 ```
 
 ## How it works
